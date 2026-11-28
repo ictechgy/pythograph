@@ -13,6 +13,7 @@ import pytest
 
 from pythograph.exchange import document as document_module
 from pythograph.routes import class_body as class_body_module
+from pythograph.routes.flask import converter_class as converter_class_module
 from pythograph.routes.flask import extract as flask_extract
 from pythograph.routes.flask import rules as rules_module
 from pythograph.routes.flask import view_methods as view_methods_module
@@ -23,7 +24,9 @@ from pythograph.routes.flask.rules import (
     rule_alternatives,
 )
 from pythograph.routes.pattern import MAX_ROUTE_SOURCE_LENGTH, Literal, Skeleton, Unconvertible, regex_param
-from pythograph.source.symbols import ProjectSymbol
+from pythograph.source.evaluate import Evaluator
+from pythograph.source.project import Project
+from pythograph.source.symbols import ProjectSymbol, SymbolTable
 from tests.conftest import (
     FIXTURES,
     GENERATED_AT,
@@ -2455,7 +2458,7 @@ def test_custom_converters_follow_werkzeug_part_isolating(make_project: Callable
         import builtins
         import os
         from flask import Flask
-        from werkzeug.routing import BaseConverter, PathConverter, UnicodeConverter
+        from werkzeug.routing import BaseConverter, PathConverter
         class DotPlus(BaseConverter):
             regex = ".+"
         class DotStar(BaseConverter):
@@ -2487,8 +2490,11 @@ def test_custom_converters_follow_werkzeug_part_isolating(make_project: Callable
             regex = ".+"
             part_isolating = False
             part_isolating = True
-        class Unicode(UnicodeConverter):
+        class InitOnly(BaseConverter):
             regex = ".+"
+            def __init__(self, map, *args):
+                super().__init__(map)
+                self.args = args
         class LastRegex(BaseConverter):
             regex = ".+"
             part_isolating = False
@@ -2503,7 +2509,7 @@ def test_custom_converters_follow_werkzeug_part_isolating(make_project: Callable
         app.url_map.converters.update({
             "dotplus": DotPlus, "dotstar": DotStar, "crossing": Crossing, "pathregex": PathRegex,
             "mixedin": MixedIn, "mixedincrossing": MixedInCrossing, "child": Child, "rederived": Rederived,
-            "notisolating": NotIsolating, "flipped": Flipped, "unicode": Unicode, "lastregex": LastRegex,
+            "notisolating": NotIsolating, "flipped": Flipped, "initonly": InitOnly, "lastregex": LastRegex,
             "blockfirst": BlockFirst, "withobject": WithObject,
         })
         @app.route("/a/<dotplus:x>")
@@ -2536,7 +2542,7 @@ def test_custom_converters_follow_werkzeug_part_isolating(make_project: Callable
         @app.route("/k/<flipped:x>")
         def k(x):
             pass
-        @app.route("/l/<unicode:x>")
+        @app.route("/l/<initonly:x>")
         def l(x):
             pass
         @app.route("/m/<lastregex:x>")
@@ -2616,8 +2622,7 @@ def test_custom_converter_part_isolating_that_may_change_is_unknown(
         import os
         from abc import ABCMeta
         from flask import Flask
-        from werkzeug.routing import BaseConverter, PathConverter
-        NAME = "part_" + "isolating"
+        from werkzeug.routing import BaseConverter, PathConverter, UnicodeConverter
         def keep(cls):
             return cls
         def make_converter():
@@ -2652,16 +2657,19 @@ def test_custom_converter_part_isolating_that_may_change_is_unknown(
             regex = ".+"
             def __init__(self, map, *args):
                 super().__init__(map)
+                self.configure()
+            def configure(self):
+                pass
         class BelowInit(MiddleInit):
             pass
         class Hooked(BaseConverter):
             def __init_subclass__(cls, **kwargs):
                 super().__init_subclass__(**kwargs)
-                setattr(cls, NAME, False)
+                cls.label = "hooked"
         class BelowHook(Hooked):
             regex = ".+"
         class NamespaceHook(BaseConverter):
-            vars()["__init_subclass__"] = classmethod(lambda cls, **kwargs: setattr(cls, NAME, False))
+            vars()["__init_subclass__"] = classmethod(lambda cls, **kwargs: None)
         class BelowNamespaceHook(NamespaceHook):
             regex = ".+"
         @keep
@@ -2672,6 +2680,8 @@ def test_custom_converter_part_isolating_that_may_change_is_unknown(
         class Foreign(BaseConverter, contextlib.ContextDecorator):
             regex = ".+"
         class BareObject(BaseConverter, object):
+            regex = ".+"
+        class Unicode(UnicodeConverter):
             regex = ".+"
         class SlashIsolated(BaseConverter):
             regex = "a/b"
@@ -2693,6 +2703,7 @@ def test_custom_converter_part_isolating_that_may_change_is_unknown(
             "meta": Meta, "foreign": Foreign, "bareobject": BareObject, "slashisolated": SlashIsolated,
             "slashmixed": SlashMixed,
             "letters": Letters, "dotplus": DotPlus, "external": PathConverter, "made": make_converter(),
+            "unicode": Unicode,
         })
         @app.route("/fromenv/<fromenv:x>")
         @app.route("/inblock/<inblock:x>")
@@ -2711,6 +2722,7 @@ def test_custom_converter_part_isolating_that_may_change_is_unknown(
             pass
         @app.route("/namespace/<namespace:x>")
         @app.route("/external/<external:x>")
+        @app.route("/unicode/<unicode:x>")
         @app.route("/made/<made:x>")
         def namespace(x):
             pass
@@ -2734,6 +2746,7 @@ def test_custom_converter_part_isolating_that_may_change_is_unknown(
     assert {row[1:3] for row in rows if row[3] == "app.py#namespace"} == {
         ("/namespace/<namespace:x>", True),
         ("/external/<external:x>", True),
+        ("/unicode/<unicode:x>", True),
         ("/made/<made:x>", True),
     }
     assert ("GET", "/slash/<slashisolated:x>", True, "app.py#slash") in rows
@@ -2743,13 +2756,140 @@ def test_custom_converter_part_isolating_that_may_change_is_unknown(
     assert all(row[2] for row in unknown)
     assert sorted(document["limitations"]) == sorted(  # type: ignore[arg-type]
         [
-            "route-coverage: 3 Flask rules are emitted as dynamic: "
+            "route-coverage: 11 Flask rules are emitted as dynamic: "
             "a custom Flask converter has a regex that is not a literal",
             "route-coverage: 2 Flask rules are emitted as dynamic: "
             "a part-isolating custom Flask converter regex contains /",
-            UNKNOWN_ISOLATION.format(count=13),
+            UNKNOWN_ISOLATION.format(count=6),
         ]
     )
+
+
+def test_custom_converter_regex_follows_the_converter_object(make_project: Callable[[dict[str, str]], Path]) -> None:
+    """Werkzeug는 만든 변환기 객체의 `regex`를 쓴다: 앞선 Werkzeug 기반이 가리거나 생성자가 바꿀 수 있으면 모른다.
+
+    리뷰가 찾은 결함이다(`671ec72`·`main`). `class A(PathConverter, M)`은 `PathConverter.regex`가 믹스인 `M`의
+    `[0-9]+`보다 앞서 `/r/a/b`를 받는데 `/r/{}`(`int`)로 냈고, `UnicodeConverter`·`AnyConverter` 하위 클래스는
+    `__init__`이 `self.regex`를 다시 정해 `/r/abc`(`[0-9]+` 아님)를 받거나 `any` 항목만 받는데 클래스 `regex`로 냈다.
+    생성자가 `self.regex`를 쓰거나 객체를 다른 코드에 넘기면 모른다. 생성 메서드가 위임만 하면 그대로다. 다이아몬드는
+    C3 순서로 정한다(`B(D, E)`·`C(D, F)`·`A(B, C)`의 실제 MRO는 A B C D E F라 `C.part_isolating = False`가 이긴다).
+    판정은 Flask 3.1.3 `test_client`다.
+    """
+    root = make_project(
+        {
+            **REQUIREMENTS,
+            "app.py": """
+        from flask import Flask
+        from werkzeug.routing import AnyConverter, BaseConverter, PathConverter, UnicodeConverter
+        class M:
+            regex = "[0-9]+"
+        class PathFirst(PathConverter, M):
+            pass
+        class BaseFirst(BaseConverter, M):
+            pass
+        class Unicode(UnicodeConverter):
+            regex = "[0-9]+"
+        class Any(AnyConverter):
+            regex = ".+"
+        class Assigned(BaseConverter):
+            regex = "[0-9]+"
+            def __init__(self, map, pattern="[a-z]+"):
+                super().__init__(map)
+                self.regex = pattern
+        class Delegated(BaseConverter):
+            regex = "[0-9]+"
+            def __init__(self, map, *args):
+                BaseConverter.__init__(self, map)
+                self.args = args
+        class D(BaseConverter):
+            pass
+        class E(BaseConverter):
+            regex = ".+"
+        class F(BaseConverter):
+            pass
+        class C(D, F):
+            part_isolating = False
+        class B(D, E):
+            pass
+        class Diamond(B, C):
+            pass
+        app = Flask(__name__, static_folder=None)
+        app.url_map.converters.update({
+            "pathfirst": PathFirst, "basefirst": BaseFirst, "unicode": Unicode, "any": Any,
+            "assigned": Assigned, "delegated": Delegated, "diamond": Diamond,
+        })
+        @app.route("/p/<pathfirst:x>")
+        @app.route("/b/<basefirst:x>")
+        @app.route("/u/<unicode:x>")
+        @app.route("/a/<any(abc, xyz):x>")
+        @app.route("/s/<assigned:x>")
+        def unknown(x):
+            pass
+        @app.route("/d/<delegated:x>")
+        def delegated(x):
+            pass
+        @app.route("/m/<diamond:x>")
+        def diamond(x):
+            pass
+    """,
+        }
+    )
+    document = routes_document(root)
+    rows = fact_rows(document)
+    assert {row[1:3] for row in rows if row[3] == "app.py#unknown"} == {
+        ("/p/<pathfirst:x>", True),
+        ("/b/<basefirst:x>", True),
+        ("/u/<unicode:x>", True),
+        ("/a/<any(abc, xyz):x>", True),
+        ("/s/<assigned:x>", True),
+    }
+    assert ("GET", "/d/{}", False, "app.py#delegated") in rows
+    assert facts_for(document, "/d/{}")[0]["paramConstraints"] == [{"kind": "int", "segment": 1}]
+    assert ("GET", "/m/{**}", False, "app.py#diamond") in rows
+    assert document["limitations"] == [
+        "route-coverage: 5 Flask rules are emitted as dynamic: "
+        "a custom Flask converter has a regex that is not a literal"
+    ]
+
+
+def test_custom_converter_attributes_stay_unknown_when_any_reading_is_unsound(
+    make_project: Callable[[dict[str, str]], Path],
+) -> None:
+    """`custom_converter`는 규칙 변환과 무관하게도 증명하지 못한 `part_isolating`·`regex`를 None으로 돌려준다.
+
+    `class A(UnicodeConverter, M)`에서 C3는 A, UnicodeConverter, M, BaseConverter라 `M.part_isolating = False`가
+    `BaseConverter`의 True보다 앞선다(물려받는 Werkzeug 변환기 뒤에 클래스가 있으면 모른다). Werkzeug 밖 외부 기반이
+    있으면 그 기반이 값을 정할 수 있다. 직접 등록한 Werkzeug 변환기는 표의 값이다.
+    """
+    root = make_project(
+        {
+            "app.py": """
+        import contextlib
+        from werkzeug.routing import BaseConverter, PathConverter, UnicodeConverter
+        class M(BaseConverter):
+            part_isolating = False
+        class AfterInherited(UnicodeConverter, M):
+            pass
+        class Foreign(BaseConverter, contextlib.ContextDecorator):
+            regex = ".+"
+        class Plain(BaseConverter):
+            regex = ".+"
+    """,
+        }
+    )
+    symbols = SymbolTable(Project.open(root.resolve()))
+    evaluator = Evaluator(symbols)
+    writes = converter_class_module.PartIsolatingWrites(anywhere=False, classes=frozenset())
+
+    def read(name: str) -> CustomConverter:
+        """모듈 수준 이름 하나를 변환기로 읽는다."""
+        return converter_class_module.custom_converter(symbols, evaluator, "app.py", ast.Name(name), writes)
+
+    assert read("AfterInherited") == CustomConverter(regex=None, part_isolating=None)
+    assert read("Foreign") == CustomConverter(regex=None, part_isolating=None)
+    assert read("Plain") == CustomConverter(regex=".+", part_isolating=True)
+    assert read("PathConverter") == CustomConverter(regex=None, part_isolating=False)
+    assert read("M") == CustomConverter(regex=None, part_isolating=False)
 
 
 @pytest.mark.parametrize(
@@ -2762,6 +2902,28 @@ def test_custom_converter_part_isolating_that_may_change_is_unknown(
         ("NAME = 'part_' + 'isolating'\nclass Holder:\n    Conv = Conv\nsetattr(Holder.Conv, NAME, False)", False),
         ("class Other(BaseConverter):\n    def __init__(self, map):\n        self.part_isolating = False", False),
         ("setattr(registry(), NAME, False)", False),
+        (
+            "def configure(klass, **kw):\n    for k, v in kw.items():\n        setattr(klass, k, v)\n"
+            "configure(Conv, part_isolating=False)",
+            False,
+        ),
+        (
+            "class Base(BaseConverter):\n    @classmethod\n    def configure(cls, **kw):\n"
+            "        for k, v in kw.items():\n            setattr(cls, k, v)",
+            False,
+        ),
+        ("NAME = 'part_' + 'isolating'\ntype.__setattr__(Conv, NAME, False)", False),
+        ("import builtins\nbuiltins.setattr(Conv, 'part_isolating', False)", False),
+        ("apply = setattr\napply(Conv, 'part_isolating', False)", False),
+        ("exec('Conv.part_isolating = False')", False),
+        ("NAME = 'part_' + 'isolating'\nAlias = Conv\nsetattr(Alias, NAME, False)", False),
+        ("class Model:\n    def eval(self):\n        pass\nModel().eval()", True),
+        ("import builtins\napply = builtins.setattr\napply(Conv, 'part_isolating', False)", False),
+        (
+            "class Other:\n    pass\ndef configure(Other, name):\n    setattr(Other, name, False)\n"
+            "configure(Conv, 'part_' + 'isolating')",
+            False,
+        ),
         ("class Other:\n    pass\nfor key in ('x',):\n    setattr(Other, key, 1)", True),
         ("REGISTRY = {}\nREGISTRY['part_isolating'] = False", True),
     ],
@@ -2771,9 +2933,12 @@ def test_part_isolating_written_outside_the_class_body_is_unknown(
 ) -> None:
     """클래스 본문 밖에서 `part_isolating`을 쓸 수 있으면 사용자 변환기의 값을 모른다.
 
-    그 이름의 속성 쓰기·리터럴 이름의 `setattr`·`__setattr__`·대상을 모르는 계산한 이름의 `setattr`는 모든 사용자
-    변환기를, 계산한 이름의 `setattr(X, …)`는 끝 이름이 `X`인 사슬 클래스의 변환기를 모르게 한다. 다른 대상의 계산한
-    이름 쓰기와 사전 열쇠는 닿지 않는다.
+    그 이름의 속성 쓰기, 리터럴 이름의 `setattr`·`builtins.setattr`·`__setattr__`, 값으로 넘긴 `setattr`,
+    `exec`·`eval`, 함수 안(매개변수·`cls` 대상)이나 대상을 모르는 계산한 이름의 쓰기, 계산한 이름의 `__setattr__`는 모든
+    사용자 변환기를, 모듈 맨 위의 계산한 이름 `setattr(X, …)`는 `X`가 풀린 모듈 수준 클래스(별칭 포함)의 변환기를 모르게
+    한다. 다른 클래스의 계산한 이름 쓰기, 사전 열쇠, `model.eval()` 같은 메서드는 닿지 않는다. 리뷰가 찾은 다섯
+    모양(매개변수·`cls`·계산한 `type.__setattr__`·`builtins.setattr`·별칭)은 `671ec72`에서 `{}`로 냈다(Werkzeug는 여러
+    세그먼트를 받는다).
     """
     root = make_project(
         {

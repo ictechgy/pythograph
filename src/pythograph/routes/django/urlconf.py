@@ -15,7 +15,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field, replace
 
-from pythograph.routes.classes import ClassInfo, analyze_class, class_attribute
+from pythograph.routes.classes import ClassInfo, analyze_class, class_attribute, instance_may_set
 from pythograph.routes.model import Location
 from pythograph.source.evaluate import Evaluator
 from pythograph.source.symbols import (
@@ -926,7 +926,10 @@ def converter_regex(symbols: SymbolTable, evaluator: Evaluator, path: str, node:
 
 
 def class_regex(evaluator: Evaluator, info: ClassInfo) -> str | None:
-    """분석한 변환기 클래스의 `regex` 클래스 속성을 문자열로 평가한다.
+    """분석한 변환기 클래스의 `regex`를 문자열로 평가한다.
+
+    프레임워크는 만든 변환기 객체의 `regex`를 읽으므로 사슬의 프로젝트 클래스가 본문 밖에서 그 값을 바꿀 수 있으면
+    (`instance_may_set`: 생성 메서드의 `self.regex = …`, 장식자, 기반 훅 등) 읽지 않는다.
 
     Args:
         evaluator: 상수 평가기.
@@ -936,7 +939,7 @@ def class_regex(evaluator: Evaluator, info: ClassInfo) -> str | None:
         정규식 문자열, 묶지 않았거나 읽지 못하면 None.
     """
     found = class_attribute(info, "regex")
-    if found is None or found[1] is None:
+    if found is None or found[1] is None or instance_may_set(info, "regex"):
         return None
     module_path, value = found
     return evaluator.string(module_path, value)

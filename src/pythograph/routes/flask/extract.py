@@ -590,9 +590,7 @@ class _Collector:
             쓰기 요약.
         """
         if self._part_isolating_writes is None:
-            indexes = [self.symbols.index(path) for path in self._files()]
-            trees = (index.module.tree for index in indexes if index is not None)
-            self._part_isolating_writes = scan_part_isolating_writes(trees)
+            self._part_isolating_writes = scan_part_isolating_writes(self.symbols, self._files())
         return self._part_isolating_writes
 
     def class_view_methods(self) -> ClassViewMethods:

@@ -543,16 +543,161 @@ def test_converter_and_lookup_attributes_follow_the_class_body(
         ("x = 1\nvars()['y'] = 2", {"x": None, NAMESPACE_WRITES: None}),
         ("x = 1\nz = [locals() for _ in ()]", {"x": "1", "z": "[locals() for _ in ()]"}),
         ("x = OUTER", {"x": "OUTER"}),
+        ("x = 1\nf = lambda self, y=(x := 2): y", {"x": None, "f": None}),
+        ("x = 1\ndef f(self, y: (x := 2)): pass", {"x": None, "f": None}),
+        ("x = 1\ny: (x := 2)", {"x": None}),
+        ("x = 1\nexec('x = 2', None)", {"x": None, NAMESPACE_WRITES: None}),
+        ("x = 1\nexec('x = 2', closure=None)", {"x": None, NAMESPACE_WRITES: None}),
+        ('x = 1\neval("(x := 2)")', {"x": None, NAMESPACE_WRITES: None}),
+        ("x = 1\nsys._getframe().f_locals['x'] = 2", {"x": None, NAMESPACE_WRITES: None}),
+        ("x = 1\nz = [0 for _ in vars().update(x=2) or ()]", {"x": None, "z": None, NAMESPACE_WRITES: None}),
+        ("x = 1\ndef f(self):\n    exec('y = 2')\n    return (w := 3)", {"x": "1", "f": None}),
         ("p = 'a'\nx = p", {"p": "'a'", "x": None}),
         ("x = p + 'b'\np = 'a'", {"x": None, "p": "'a'"}),
     ],
 )
 def test_class_body_values_follow_the_last_top_level_binding(body: str, expected: dict[str, str | None]) -> None:
-    """`class_body_values`: 이름마다 마지막 맨 위 묶음 문장이 값을 정하고, 다른 묶음·`global`·이름공간 쓰기는 모른다."""
+    """`class_body_values`: 이름마다 마지막 맨 위 묶음 문장이 값을 정하고, 다른 묶음·`global`·이름공간 쓰기는 모른다.
+
+    람다 기본값·매개변수 주석·값 없는 주석의 바다코끼리, 인자를 준 `exec`·`eval`·`sys._getframe()`, 첫 반복 대상의
+    `vars()`도 클래스 본문에서 평가한다(리뷰 N1, `671ec72`는 놓쳤다). 메서드 본문의 `exec`·바다코끼리는 보지 않는다.
+    """
     node = ast.parse("class C:\n" + "".join(f"    {line}\n" for line in body.splitlines())).body[0]
     assert isinstance(node, ast.ClassDef)
     values = classes_module.class_body_values(node)
     assert {name: None if value is None else ast.unparse(value) for name, value in values.items()} == expected
+
+
+def test_attribute_lookup_follows_c3_and_framework_bases(make_project: Callable[[dict[str, str]], Path]) -> None:
+    """클래스 속성 조회는 파이썬의 C3 MRO를 따르고, 프로젝트 클래스보다 앞선 프레임워크 클래스가 가릴 수 있으면 모른다.
+
+    리뷰가 찾은 결함이다(`671ec72`). 다이아몬드 `V(B, C)`·`B(D, E)`·`C(D, F)`에서 실제 MRO는 V B C D E F라 `C`의 POST만
+    받는데, 왼쪽 우선 깊이 우선 근사는 `E`의 GET을 냈다. `class V(View, M)`은 `View.http_method_names`(기본값)가 `M`보다
+    앞서 GET·POST·DELETE를 받는데 `M`의 GET만 냈다(한계 없음). 이제 `ANY`와 한계다. `class V(M, View)`는 `M`이 앞서
+    GET이다. 해석하지 못한 기반 뒤의 묶음도 그 기반이 가릴 수 있어 모른다. C3로 순서를 정할 수 없는 모순 계층(파이썬은
+    TypeError)은 모든 속성을 모른다. 판정은 Django 5.2.17 `_allowed_methods()`다.
+    """
+    root = _project(
+        make_project,
+        {
+            "site_pkg/urls.py": """
+            from django.urls import path
+            from site_pkg import views
+            urlpatterns = [
+                path("diamond/", views.Diamond.as_view()),
+                path("view-first/", views.ViewFirst.as_view()),
+                path("mixin-first/", views.MixinFirst.as_view()),
+                path("after-missing/", views.AfterMissing.as_view()),
+                path("broken/", views.Broken.as_view()),
+            ]
+        """,
+            "site_pkg/views.py": """
+            from django.views import View
+            class Handlers:
+                def get(self, request):
+                    pass
+                def post(self, request):
+                    pass
+                def delete(self, request):
+                    pass
+            class D(Handlers, View):
+                pass
+            class E(Handlers, View):
+                http_method_names = ["get"]
+            class F(Handlers, View):
+                pass
+            class C(D, F):
+                http_method_names = ["post"]
+            class B(D, E):
+                pass
+            class Diamond(B, C):
+                pass
+            class M:
+                http_method_names = ["get"]
+            class ViewFirst(View, M, Handlers):
+                pass
+            class MixinFirst(M, Handlers, View):
+                pass
+            class AfterMissing(Missing, M, Handlers, View):
+                pass
+            class P(Handlers, View):
+                http_method_names = ["get"]
+            class Q(P):
+                pass
+            class R(P):
+                pass
+            class X(Q, R):
+                pass
+            class Y(R, Q):
+                pass
+            class Broken(X, Y):
+                pass
+        """,
+        },
+    )
+    methods: dict[str, set[str]] = {}
+    for method, channel, _, _ in fact_rows(routes_document(root)):
+        methods.setdefault(str(channel), set()).add(str(method))
+    assert methods == {
+        "/diamond/": {"POST"},
+        "/view-first/": {"ANY"},
+        "/mixin-first/": {"GET"},
+        "/after-missing/": {"ANY"},
+        "/broken/": {"ANY"},
+    }
+
+
+def test_class_chain_matches_python_c3(make_project: Callable[[dict[str, str]], Path]) -> None:
+    """무작위 프로젝트 클래스 계층의 사슬이 파이썬이 만든 `__mro__`와 같고, 파이썬이 거부하는 계층은 순서를 모른다.
+
+    계층은 합성 코드로 만들어 이 테스트 안에서 실행한다(분석 대상 프로젝트를 실행하지 않는 제품 규칙과 무관하다).
+    """
+    random = Random(20261128)
+    files: dict[str, str] = {"pkg/__init__.py": ""}
+    for number in range(80):
+        lines: list[str] = []
+        names: list[str] = []
+        for index in range(random.randint(3, 8)):
+            name = f"K{index}"
+            bases = random.sample(names, min(len(names), random.choice((0, 1, 2, 2, 3))))
+            lines.append(f"class {name}({', '.join(bases)}):\n    pass\n")
+            names.append(name)
+        files[f"pkg/random{number}.py"] = "\n".join(lines)
+    root = make_project(files)
+    symbols = SymbolTable(Project.open(root.resolve()))
+    checked = rejected = 0
+    for path, source in files.items():
+        if path.endswith("__init__.py"):
+            continue
+        namespace: dict[str, object] = {}
+        for statement in ast.parse(source).body:
+            assert isinstance(statement, ast.ClassDef)
+            try:
+                exec(compile(ast.Module([statement], []), path, "exec"), namespace)
+            except TypeError:
+                namespace[statement.name] = None
+            info = analyze_class(symbols, symbols.resolve_name(path, statement.name))
+            assert info is not None
+            created = namespace[statement.name]
+            if created is None or any(
+                namespace.get(base.id) is None for base in statement.bases if isinstance(base, ast.Name)
+            ):
+                rejected += created is None
+                continue
+            assert isinstance(created, type)
+            assert info.order_known, (path, statement.name)
+            names = [
+                entry.node.name
+                for entry in info.chain
+                if isinstance(entry, ProjectSymbol) and isinstance(entry.node, ast.ClassDef)
+            ]
+            assert names == [cls.__name__ for cls in created.__mro__[:-1]], (path, statement.name)
+            checked += 1
+    assert checked > 200 and rejected > 0
+    unresolved = make_project({"two.py": "class V(MissingA, MissingB):\n    pass\n"})
+    two = SymbolTable(Project.open(unresolved.resolve()))
+    info = analyze_class(two, two.resolve_name("two.py", "V"))
+    assert info is not None and info.order_known and info.unknown_bases
 
 
 def test_class_body_values_are_remembered(
@@ -1404,8 +1549,11 @@ class C(A, B, Missing):
 
 def _reference_order(
     symbols: SymbolTable, symbol: ProjectSymbol, depth: int = 0, seen: frozenset[str] = frozenset()
-) -> list[ProjectSymbol | ExternalSymbol | None]:
-    """수정 전 `routes.classes._linearize`를 옮긴 오라클이다. 경로마다 기반 사슬을 다시 펴고 뒤에 다시 나온 것만 남긴다.
+) -> tuple[list[ProjectSymbol | ExternalSymbol | None], bool]:
+    """경로마다 기반 사슬을 다시 펴서 C3로 잇는 오라클이다(메모 없는 `routes.classes._Linearizer`).
+
+    병합에 실패하면 뒤에 다시 나온 것만 남긴 근사 순서와 False를 돌려준다. 해석 실패(None)는 하나의 잎이고, 기반
+    목록에서는 마지막 하나만 남긴다.
 
     Args:
         symbols: 이름 해석기.
@@ -1414,23 +1562,69 @@ def _reference_order(
         seen: 지금 경로의 조상 id.
 
     Returns:
-        클래스 목록(해석 실패는 None).
+        (클래스 목록(해석 실패는 None), C3로 정했는지).
     """
     if depth > classes_module.MAX_CLASS_DEPTH or symbol.id in seen:
-        return [None] if depth > classes_module.MAX_CLASS_DEPTH else []
+        return ([None] if depth > classes_module.MAX_CLASS_DEPTH else []), True
     node = symbol.node
     assert isinstance(node, ast.ClassDef)
-    order: list[ProjectSymbol | ExternalSymbol | None] = [symbol]
+    bases: list[list[ProjectSymbol | ExternalSymbol | None]] = []
+    consistent = True
     for base in node.bases:
         resolved = symbols.resolve_expr(symbol.path, base)
         if isinstance(resolved, ProjectSymbol) and isinstance(resolved.node, ast.ClassDef):
-            order.extend(_reference_order(symbols, resolved, depth + 1, seen | {symbol.id}))
-        elif isinstance(resolved, ExternalSymbol):
-            order.append(resolved)
+            order, valid = _reference_order(symbols, resolved, depth + 1, seen | {symbol.id})
+            bases.append(order)
+            consistent = consistent and valid
         else:
-            order.append(None)
-    keys = [entry.id if isinstance(entry, ProjectSymbol) else getattr(entry, "dotted", None) for entry in order]
-    return [entry for index, entry in enumerate(order) if keys[index] is None or keys[index] not in keys[index + 1 :]]
+            bases.append([resolved if isinstance(resolved, ExternalSymbol) else None])
+    heads = [order[0] for order in bases if order]
+    unknown = [index for index, head in enumerate(heads) if head is None]
+    heads = [head for index, head in enumerate(heads) if head is not None or index == unknown[-1]]
+    merged = _reference_c3([*bases, heads])
+    if merged is None:
+        flat = [symbol, *(entry for order in bases for entry in order)]
+        keys = [_reference_key(entry) for entry in flat]
+        return [entry for index, entry in enumerate(flat) if keys[index] not in keys[index + 1 :]], False
+    return [symbol, *merged], consistent
+
+
+def _reference_key(entry: ProjectSymbol | ExternalSymbol | None) -> str | None:
+    """오라클의 중복 판정 키다.
+
+    Args:
+        entry: 클래스.
+
+    Returns:
+        키.
+    """
+    return entry.id if isinstance(entry, ProjectSymbol) else getattr(entry, "dotted", None)
+
+
+def _reference_c3(
+    sequences: list[list[ProjectSymbol | ExternalSymbol | None]],
+) -> list[ProjectSymbol | ExternalSymbol | None] | None:
+    """교과서 그대로의 C3 병합이다(어느 목록의 꼬리에도 없는 첫 머리를 고른다).
+
+    Args:
+        sequences: 병합할 목록.
+
+    Returns:
+        병합 결과, 실패하면 None.
+    """
+    pending = [list(sequence) for sequence in sequences if sequence]
+    merged: list[ProjectSymbol | ExternalSymbol | None] = []
+    while pending:
+        for sequence in pending:
+            key = _reference_key(sequence[0])
+            if not any(key in [_reference_key(entry) for entry in other[1:]] for other in pending):
+                break
+        else:
+            return None
+        merged.append(sequence[0])
+        pending = [other[1:] if _reference_key(other[0]) == key else other for other in pending]
+        pending = [other for other in pending if other]
+    return merged
 
 
 def _reference_info(symbols: SymbolTable, symbol: ProjectSymbol) -> ClassInfo:
@@ -1443,15 +1637,8 @@ def _reference_info(symbols: SymbolTable, symbol: ProjectSymbol) -> ClassInfo:
     Returns:
         분석 결과.
     """
-    info = ClassInfo(symbol=symbol)
-    for entry in _reference_order(symbols, symbol):
-        if isinstance(entry, ProjectSymbol):
-            classes_module._add_project(symbols, info, entry)
-        elif isinstance(entry, ExternalSymbol):
-            classes_module._add_external(info, entry.dotted)
-        else:
-            info.unknown_bases = True
-    return info
+    order, consistent = _reference_order(symbols, symbol)
+    return classes_module.info_from_chain(symbols, symbol, tuple(order), consistent)
 
 
 def _random_hierarchy(random: Random) -> str:
@@ -1496,7 +1683,7 @@ def _module_classes(symbols: SymbolTable) -> list[ProjectSymbol]:
 
 
 def test_class_analysis_matches_the_path_by_path_reference(make_project: Callable[[dict[str, str]], Path]) -> None:
-    """상속 사슬을 (클래스, 깊이)마다 한 번 펴도 경로마다 다시 펴던 구현과 같은 분석 결과다.
+    """상속 사슬을 (클래스, 깊이)마다 한 번 펴도 경로마다 다시 펴 C3로 잇는 오라클과 같은 사슬·분석 결과다.
 
     다이아몬드·순환(자기 자신, 같은 깊이에서 경로마다 갈리는 순환, 깊이 상한을 넘는 순환)·깊이 절단·모르는 기반이 섞인
     무작위 계층과 손으로 고른 계층의 모든 모듈 수준 클래스를 비교한다. 클래스마다 새로 분석하므로 앞선 분석의 메모가
@@ -1510,7 +1697,12 @@ def test_class_analysis_matches_the_path_by_path_reference(make_project: Callabl
     found = _module_classes(symbols)
     assert len(found) > 800
     for symbol in found:
-        assert analyze_class(symbols, symbol) == _reference_info(symbols, symbol), symbol.id
+        info = analyze_class(symbols, symbol)
+        reference = _reference_info(symbols, symbol)
+        assert info == reference, symbol.id
+        assert info is not None and (info.chain, info.order_known) == (reference.chain, reference.order_known), (
+            symbol.id
+        )
 
 
 def test_class_lattice_resolves_each_class_once(

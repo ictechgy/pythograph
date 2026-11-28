@@ -4,9 +4,11 @@
 이름을 블록(`if`·`try`·`for`·`with`·`match`) 안에서 묶거나, 누적 대입·`del`·풀어 쓰는 대입·바다코끼리·import·
 `global`으로 묶으면 클래스 사전의 값은 실행 경로에 따라 달라지므로 그 이름을 모른다고 본다. Flask `methods` 판정
 (`flask/view_methods`)과 `analyze_class`가 모으는 클래스 속성 값(Django `http_method_names`, DRF lookup 속성, 변환기
-`regex`, `classes.class_body_values`)이 이 판정을 쓴다. 본문이 인자 없는 `vars()`·`locals()`나 인자 하나인 `exec(…)`를
-부르면 클래스 사전의 어떤 이름이든 바꿀 수 있으므로 모든 이름을 모른다(`NAMESPACE_WRITES`). 안쪽 함수·클래스·람다·내포
-식의 본문은 클래스 사전에 이름을 묶지 않으므로(메서드의 지역 변수 `methods`) 보지 않는다. 클래스 장식자가 받은 클래스를
+`regex`, `classes.class_body_values`)이 이 판정을 쓴다. 본문이 인자 없는 `vars()`·`locals()`, `exec(…)`·`eval(…)`,
+`sys._getframe()`·`inspect.currentframe()`을 부르면 클래스 사전의 어떤 이름이든 바꿀 수 있으므로 모든 이름을 모른다
+(`NAMESPACE_WRITES`). 안쪽 함수·클래스·람다·내포 식의 본문은 클래스 사전에 이름을 묶지 않으므로(메서드의 지역 변수
+`methods`) 보지 않지만, 그 정의가 둘러싼 범위에서 평가하는 부분(장식자, 기본값, 매개변수·반환 주석, 첫 반복 대상)과 값
+없는 주석 대입의 주석 식은 본다. 클래스 장식자가 받은 클래스를
 그대로 돌려주는지도 여기서 본다(`returns_its_argument`, Flask 클래스 뷰만 쓴다).
 """
 
@@ -21,6 +23,12 @@ NAMESPACE_WRITES = "*"
 
 #: 인자 없이 부르면 지금 이름공간(클래스 본문이면 클래스 사전)을 돌려주는 내장 함수다.
 _NAMESPACE_FUNCTIONS = frozenset({"vars", "locals"})
+
+#: 지금 이름공간에서 문자열 코드를 실행하는 내장 함수다.
+_CODE_RUNNERS = frozenset({"exec", "eval"})
+
+#: 실행 중인 프레임(클래스 본문이면 `f_locals`가 클래스 사전)을 돌려주는 함수다.
+_FRAME_FUNCTIONS = frozenset({"_getframe", "currentframe"})
 
 #: 본문이 따로 실행되는 정의다(그 안의 `return`·`raise`는 훅을 끝내지 않는다).
 _DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
@@ -122,21 +130,55 @@ def _bindings(node: ast.AST) -> Iterator[str]:
     """
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         yield node.name
-        outer: list[ast.AST] = [*node.decorator_list]
-        if isinstance(node, ast.ClassDef):
-            outer += [*node.bases, *node.keywords]
-        else:
-            outer += [*node.args.defaults, *(default for default in node.args.kw_defaults if default is not None)]
-        for child in outer:
+        for child in _outer_parts(node):
             yield from _bindings(child)
         return
-    if isinstance(node, _SCOPED_EXPRESSIONS):
+    if isinstance(node, ast.Lambda):
+        for child in _defaults(node.args):
+            yield from _bindings(child)
+        return
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        # 첫 `for`의 반복 대상만 둘러싼 범위에서 평가한다(`[x for x in vars().update(…) or ()]`).
+        yield from _bindings(node.generators[0].iter)
         return
     if isinstance(node, ast.AnnAssign) and node.value is None:
+        # 값 없는 주석은 이름을 묶지 않지만 주석 식은 클래스 본문에서 평가한다(`x: (y := 1)`).
+        yield from _bindings(node.annotation)
         return
     yield from _own_bindings(node)
     for child in ast.iter_child_nodes(node):
         yield from _bindings(child)
+
+
+def _outer_parts(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> list[ast.AST]:
+    """정의 노드에서 둘러싼 범위가 평가하는 부분(장식자, 기반·키워드, 기본값, 매개변수·반환 주석)을 돌려준다.
+
+    Args:
+        node: 함수·클래스 정의.
+
+    Returns:
+        노드 목록.
+    """
+    outer: list[ast.AST] = [*node.decorator_list]
+    if isinstance(node, ast.ClassDef):
+        return [*outer, *node.bases, *node.keywords]
+    arguments = node.args
+    parameters = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
+    parameters += [parameter for parameter in (arguments.vararg, arguments.kwarg) if parameter is not None]
+    annotations = [parameter.annotation for parameter in parameters if parameter.annotation is not None]
+    return [*outer, *_defaults(arguments), *annotations, *([node.returns] if node.returns is not None else [])]
+
+
+def _defaults(arguments: ast.arguments) -> list[ast.expr]:
+    """매개변수 기본값(둘러싼 범위에서 평가한다)을 돌려준다.
+
+    Args:
+        arguments: 매개변수 목록.
+
+    Returns:
+        기본값 식 목록.
+    """
+    return [*arguments.defaults, *(default for default in arguments.kw_defaults if default is not None)]
 
 
 def _own_bindings(node: ast.AST) -> Iterator[str]:
@@ -167,9 +209,11 @@ def _own_bindings(node: ast.AST) -> Iterator[str]:
 
 
 def _writes_namespace(node: ast.AST) -> bool:
-    """노드가 지금 이름공간을 돌려주거나 그 안에서 코드를 실행하는 호출인지 본다.
+    """노드가 지금 이름공간을 돌려주거나 그 안에서 코드를 실행하거나 실행 프레임을 꺼내는 호출인지 본다.
 
-    인자 없는 `vars()`·`locals()`, 전역·지역 사전을 주지 않은 `exec(code)`다.
+    인자 없는 `vars()`·`locals()`, 모든 `exec(…)`·`eval(…)`(`exec(code, None)`·`closure=None`도 지금 이름공간을 쓰고,
+    `eval`은 바다코끼리로 묶을 수 있다), `sys._getframe()`·`inspect.currentframe()`(클래스 프레임의 `f_locals`는 클래스
+    사전이다)이다. 넓게 잡는다.
 
     Args:
         node: 구문 노드.
@@ -177,11 +221,13 @@ def _writes_namespace(node: ast.AST) -> bool:
     Returns:
         맞으면 True.
     """
-    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.keywords:
+    if not isinstance(node, ast.Call):
         return False
-    if node.func.id in _NAMESPACE_FUNCTIONS:
-        return not node.args
-    return node.func.id == "exec" and len(node.args) == 1
+    func = node.func
+    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+    if isinstance(func, ast.Name) and name in _NAMESPACE_FUNCTIONS:
+        return not node.args and not node.keywords
+    return (isinstance(func, ast.Name) and name in _CODE_RUNNERS) or name in _FRAME_FUNCTIONS
 
 
 def calls_super_hook(hook: ast.FunctionDef | ast.AsyncFunctionDef, owner: str) -> bool:

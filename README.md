@@ -238,17 +238,23 @@ Flask builds them, from plain top-level assignments and definitions only: a `Met
 (`MethodView.__init_subclass__`), other classes use ordinary attribute lookup, which stops at `View.methods`, and a
 `None` or empty `methods` means `GET`. The cases above that this cannot prove are `ANY`; a base class name defined
 twice in one module still resolves to the last definition (see `docs/HTTP-ROUTES.md`). Class attributes that Django,
-DRF, and converter classes read (`http_method_names`, DRF lookup settings, a converter's `regex`) follow the class
-namespace Python builds: the first project class in the chain that binds the name wins, and in its body the last
-top-level statement that binds it decides. If that statement binds it another way (inside a block, `+=`, `del`,
-unpacking, import), or the name is declared `global`, or the value reads a name the class body binds, or the body
-calls `vars()`, `locals()` or `exec(code)`, the value is unknown: the view is `ANY` with a scoped `route-coverage:`,
-the DRF registration is counted instead of emitted, and the converter rule is `dynamic`. A custom Flask converter
-whose regular expression can match `/` matches a single path
-segment when Werkzeug makes it part-isolating (the default for a subclass whose own `regex` has no `/`) and no
-converter that is not part-isolating comes at or before that segment; when `part_isolating` cannot be proven (a value
-that is not a literal, a project `__init__`, `__new__` or base `__init_subclass__`, a class decorator or metaclass, a
-base outside Werkzeug, or code that writes `part_isolating` outside the class body), the rule is `dynamic` with a
+DRF, and converter classes read (`http_method_names`, DRF lookup settings, a converter's `regex`) are read only when the
+class chain and body prove them: the chain follows Python's C3 order (a hierarchy C3 rejects makes every attribute
+unknown), the first project class in it that binds the name wins unless a framework or unresolved base comes before it
+(`class V(View, M)` takes `View.http_method_names`, not `M`'s), and in that class's body the last top-level statement
+that binds the name decides. If that statement binds it another way (inside a block, `+=`, `del`, unpacking, import, a
+walrus in the body, a lambda default, or an annotation), or the name is declared `global`, or the value reads a name the
+class body binds, or the body calls `vars()`, `locals()`, `exec`, `eval`, or `sys._getframe()`, the value is unknown;
+a converter's `regex` is also unknown when its class has a decorator, a metaclass, a base `__init_subclass__`, or an
+`__init__` that may set `self.regex`. Unknown values make the view `ANY` with a scoped `route-coverage:`, count the DRF
+registration instead of emitting it, and make the converter rule `dynamic`. Writes outside the class body
+(`V.http_method_names = ...`) and project decorators or base hooks that set `http_method_names` or lookup settings are
+not seen. A custom Flask converter whose regular expression can match `/`
+matches a single path segment when Werkzeug makes it part-isolating (the default for a subclass whose own `regex` has
+no `/`) and no converter that is not part-isolating comes at or before that segment; when `part_isolating` cannot be
+proven (a value that is not a literal, a constructor or base hook that may change it, a class decorator or metaclass, a
+base outside Werkzeug, a Werkzeug base that sets `regex` per instance, or project code that may write `part_isolating`
+outside the class body, including computed `setattr` calls inside functions), the rule is `dynamic` with a
 `route-coverage:` limitation. Parameters, local assignments (including walrus targets),
 class-body assignments, and names an inner function rebinds through `nonlocal` hide outer apps, blueprints, and views
 of the same name, as in Python. `app.route(rule)(view)` and the method shortcuts
