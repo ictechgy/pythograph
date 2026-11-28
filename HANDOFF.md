@@ -8,7 +8,9 @@
 - **6차 개선 브랜치**: PR #36(5차 개선)이 `main` `2cabd5b`로 스쿼시 머지됐다(조정자 확인으로 그 `main` CI는 성공).
   `ccr-37904670-hxdjsx`를 그 커밋에서 다시 시작해 HANDOFF "남긴 것"의 Django `http_method_names` 두 번 대입(첫 대입을 읽는
   거짓 사실)과 같은 원인의 DRF lookup 속성·변환기 `regex`, 그 수정이 드러낸 Flask 사용자 변환기의 `part_isolating` 거짓
-  `{**}`를 고쳤다(아래 "6차 개선"). 아직 push하지 않았다(조정자가 올린다).
+  `{**}`를 고쳤다(아래 "6차 개선"). 조정자가 `671ec72`까지 올려 PR #37이 됐고, 실제 Flask 3.1.3·Django 5.2.19로 돌린 독립
+  리뷰(차단 1·고쳐야 할 것 3·사소한 것 2)를 그 다음 커밋들이 고쳤다(아래 "6차 개선 리뷰 반영"). 그 커밋들은 아직 push하지
+  않았다(조정자가 올린다).
 - 5차 개선(PR #36): Flask `MethodView` 상속 `methods` 누락과 같은 판정의 거짓 사실을 고쳤다(아래 "5차 개선"). 실제 Flask
   3.1.3으로 돌린 독립 리뷰(차단 0·고쳐야 할 것 4·사소한 것 3)와 재확인(차단 0·고쳐야 할 것 1·사소한 것 2)을 반영한 뒤
   머지됐다(아래 "5차 개선 리뷰 반영"·"5차 개선 재확인 반영").
@@ -108,6 +110,51 @@ HANDOFF "남긴 것"의 Django `http_method_names` 두 번 대입(사용자 결�
 - **이번에 하지 않은 것**: Flask 조건부 등록(사용자 결정), `url_map.add(Rule(...))`·Werkzeug `Map` 직접 사용 계수(새 한계 문장이
   필요해 별도 PR), 다시 묶인 기반 클래스 이름(이름 해석 문제, 별도 검토), 클래스 속성의 본문 밖 쓰기·장식자·메타클래스·훅
   (아래 "남긴 것"), 릴리스(관리자).
+
+### 6차 개선 리뷰 반영 (PR #37, `671ec72` 이후)
+
+실제 Flask 3.1.3·Werkzeug 3.1.9와 Django 5.2.19·DRF 3.18.3으로 돌린 독립 리뷰(차단 1·고쳐야 할 것 3·사소한 것 2)를
+고쳤다. 리뷰어 앱(Flask 31개 `s01`–`s25`·`t01`–`t06`, Django 12개 `e01`–`e12`)과 하네스를 그대로 다시 썼다(Django 오라클은
+5.2.17). "프레임워크 / `main` / `671ec72` / 이 판"이다.
+
+| 지적 | 재현 | 반영 |
+|---|---|---|
+| B1(차단): 클래스 본문 밖 `part_isolating` 쓰기를 놓침 | `configure(klass, **kw)`의 `setattr(klass, k, v)`, 프로젝트 기반 classmethod의 `setattr(cls, k, v)`, 계산한 이름의 `type.__setattr__(A, NAME, False)`, `builtins.setattr(A, 'part_isolating', False)`, `from conv import A as Conv; setattr(Conv, NAME, False)`: 모두 Werkzeug는 여러 세그먼트를 받음 / `{**}`(맞음) / `{}`(거짓, 한계 없음) / dynamic. 계산한 이름 쓰기를 대상 끝 이름이 사슬 클래스 이름과 같을 때만 묶었다 | `scan_part_isolating_writes`가 계산한 이름의 `setattr`을 모듈 맨 위에서 대상이 이름 해석기로 모듈 수준 프로젝트 클래스에 풀릴 때만 그 클래스(풀린 이름)에 묶고, 함수·클래스·람다·내포 식 안이나 풀리지 않는 대상은 모든 사용자 변환기에 닿게 한다. 계산한 이름의 `__setattr__`, 속성 모양 `setattr`·`delattr`(`builtins.setattr`), 값으로 넘긴 `setattr`(`apply = setattr`), `exec`·`eval`(`builtins.` 포함, `model.eval()` 같은 메서드는 아님)도 모든 변환기에 닿는다 |
+| S1: 근사 MRO의 다이아몬드 거짓 사실 | `D, E, F(BaseConverter)`, `E: regex='.+'`, `C(D, F): part_isolating=False`, `B(D, E)`, `A(B, C)`: 실제 MRO A B C D E F라 False / `{**}`(맞음) / `{}`(거짓) / `{**}`. 거울 사례(`s06`)는 `main`·`671ec72` 모두 거짓 `{**}`, 이 판은 `{}`(맞음). Django `e06`(다이아몬드 `http_method_names`)·DRF `e11`도 `main`·`671ec72`가 거짓 | `classes._Linearizer`가 사슬을 C3로 편다(외부 클래스·해석 실패는 기반을 모르는 잎, 해석 실패는 기반 목록에서 하나로 본다). 병합에 실패한 모순 계층(파이썬 TypeError)은 근사 순서와 `order_known=False`를 남기고 속성을 모두 모른다. 기반이 하나이거나 기반 사슬끼리 겹치지 않으면 병합 없이 잇고, 기반이 둘 이상인 클래스의 결과는 같은 이름 해석기의 호출들이 함께 기억한다(아래 성능). Flask `methods`·`part_isolating`·Django·DRF 속성이 모두 이 사슬을 쓴다 |
+| S2: 변환기 `regex`가 Werkzeug 기반을 무시 | `class A(PathConverter, M)`(`M.regex='[0-9]+'`): `/r/a/b` 200 / `{}` / `{}` / dynamic. `class A(UnicodeConverter): regex='[0-9]+'`: `/r/abc` 200 / `int` 제약 / `int` 제약 / dynamic. `class A(AnyConverter): regex='.+'`(`any(abc,xyz)`): `/r/qqq` 404 / `{**}` / `{}`(`.+`) / dynamic | 사슬에 Werkzeug 밖 외부 기반·해석 실패가 있거나 인스턴스마다 `self.regex`를 정하는 Werkzeug 변환기(`UnicodeConverter`·`AnyConverter`·`NumberConverter`·`IntegerConverter`·`FloatConverter`)가 있으면 `regex`를 모른다. 앞선 외부 클래스가 가리면 모른다(아래 S3). Django·Flask 변환기 모두 `classes.instance_may_set`으로 클래스 장식자·클래스 키워드·이름공간 쓰기·`__getattribute__`·기반 `__init_subclass__`·`self.regex`를 쓰거나 `setattr`·`exec`를 쓰거나 객체를 다른 호출에 넘기는 생성 메서드가 있으면 모른다(`super().__init__`·`Base.__init__(self, …)` 위임은 그대로). `part_isolating`도 같은 판정을 쓰고(전에는 모든 `__init__`을 모름으로 봤다), Werkzeug 변환기는 클래스 사전에 직접 둔 값만 쓴다(값을 물려받는 `UnicodeConverter` 등 뒤에 클래스가 있으면 모른다) |
+| S3: 문서의 과장, 앞선 프레임워크 클래스 | `class V(View, M)`(`M.http_method_names=['get']`): GET·POST·DELETE / GET / GET / `ANY`와 한계 | `classes.info_from_chain`이 투명하지 않은 외부 클래스(투명한 믹스인·표의 `mixin`·`ViewSetMixin` 제외)나 해석 실패 뒤의 프로젝트 클래스가 묶은 속성을 모른다고 둔다. README(영·한)·`docs/HTTP-ROUTES.md`·CHANGELOG를 코드가 하는 일과 남은 모양으로 고쳤다 |
+| N1: 이름공간 쓰기를 놓치는 모양 | 람다 기본값의 바다코끼리(`t06`): 여러 세그먼트 200 / `{}`(`[a-z]+`) / `{}`(`.+`) / dynamic. 3.13 매개변수 주석의 바다코끼리, `exec(code, None)`·`exec(code, closure=None)`, `eval("(regex := …)")` | `class_body._bindings`가 둘러싼 범위에서 평가하는 부분(장식자·기본값·매개변수·반환 주석·람다 기본값·첫 반복 대상·값 없는 주석의 주석 식)을 걷고, `_writes_namespace`가 모든 `exec`·`eval` 호출과 `sys._getframe()`·`inspect.currentframe()`을 이름공간 쓰기로 본다. 메서드 본문의 바다코끼리·`exec`는 보지 않는다(흔한 코드라 정밀도를 지나치게 잃는다) |
+| N2: 세지 않는 거짓 method | Django `e02`(다른 클래스를 돌려주는 프로젝트 클래스 장식자), `e03`(기반 `__init_subclass__`가 `cls.http_method_names`를 씀), `e12`(본문 밖 `V.http_method_names = …`): 세 판 모두 거짓 | 이번에는 고치지 않고 "남긴 것"에 적었다. 본문 밖 쓰기는 `part_isolating`처럼 프로젝트 전체를 보면 흔한 `setattr(self, k, v)` 때문에 거의 모든 클래스 뷰가 `ANY`가 되어 대상 묶기 설계가 필요하다 |
+
+- **회귀 테스트와 변이**: 새 테스트 `test_attribute_lookup_follows_c3_and_framework_bases`·`test_class_chain_matches_python_c3`
+  (무작위 계층 80개를 실제로 실행해 `__mro__`와 비교, 파이썬이 거부한 계층은 순서를 모름)·
+  `test_custom_converter_regex_follows_the_converter_object`·
+  `test_custom_converter_attributes_stay_unknown_when_any_reading_is_unsound`와 넓힌
+  `test_part_isolating_written_outside_the_class_body_is_unknown`(B1 다섯 모양과 값 `setattr`·`exec`·별칭·매개변수가 가린
+  클래스 이름)·`test_class_body_values_follow_the_last_top_level_binding`(N1 모양 9개)이 `671ec72` 코드에서 실패한다.
+  `test_class_analysis_matches_the_path_by_path_reference`의 오라클을 경로마다 다시 펴 C3로 잇는 것으로 바꾸고 사슬·순서
+  표시까지 비교한다(함께 쓰는 기억이 다른 클래스에서 시작한 분석을 바꾸지 않는지도 본다). 스크래치 사본의 변이 45개(앞선 판정
+  15개를 새 코드에 맞춘 것, B1 8개, S1–S3 16개, N1 6개)가 모두 하나 이상의 테스트에서 실패한다.
+- **다시 잰 적대적 입력**: 리뷰어 Flask 앱 31개에서 거짓·누락이 `main` 13·`671ec72` 12·이 판 2다(`t04`는 하네스가 함수 안 뷰
+  usr를 거르지 못해 손으로 판정했다: `main` `{**}` 거짓, 두 판 `{}`). 남은 둘은 `/`를 담은 정규식의 `{**}`(`s12`, 세 판
+  같음)와 `Map` 하위 클래스 앱(`s25`, 앱을 찾지 못한다는 문서 전체 한계, 세 판 같음)이다. 리뷰어 Django 앱 12개에서 `main` 7·
+  `671ec72` 6·이 판 3(N2의 `e02`·`e03`·`e12`, 세 판 같음)이다. 앞선 Flask 56개는 `main` 34·이 판 1(`c05`), Django 28개는
+  `main` 20·이 판 0이다. 네 집합 모두 `main`이 맞고 이 판이 틀린 사례는 없다. `main`이 맞고 이 판이 모름(한계로 셈)이 된
+  사례는 앞선 Flask 11개와 Django 1개 그대로이고, 리뷰어 집합에서는 Flask `s07`·`s09`(`main`의 `int` 제약은 실제로는 틀렸다,
+  `/r/abc` 200)뿐이다.
+- **실제 프로젝트**(`main` 대 `d2d7dda`, 같은 명령·고정 `--generated-at`, 같은 커밋으로 다시 복제): 앞선 12개 프로젝트의
+  `routes --role server` 72개 문서(`--framework auto|django|flask` × `--include-tests` 유무)가 종료 코드·표준 오류까지 바이트로
+  같고, healthchecks·CTFd의 `graph`도 바이트로 같다(graph도 `analyze_class`를 쓴다). 바뀐 모양을 쓰는 프로젝트가 없어 합성
+  오라클이 주된 근거라는 점은 그대로다.
+- **성능**(부하 평균 약 7–20, 사용자 CPU 초, `main` / 이 판, 두 번씩): Flask 깊이 30 사슬 6,000개 5.07–5.16 / 5.23–5.32, 격자
+  너비 8(240개) 1.26–1.32 / 0.82–0.83, Django 깊이 30 사슬 6,000개 2.85–3.14 / 3.10–3.11. 세 앱 모두 두 판의 문서가 바이트로
+  같다. C3를 처음 넣었을 때는 격자가 2.3배, 기억을 모든 클래스에 함께 쓰면 사슬이 1.2–1.45배였다(깊이마다 다른 키가 쌓인다).
+- **검증(`d2d7dda`)**: 3.13.18 전체 테스트 1830 passed, 4 skipped(`main`의 1770 + 새 60), 커버리지 94.36%(하한 90%,
+  `class_body.py`·`rules.py` 100%, `classes.py` 98%, `converter_class.py` 96%), 3.10.20·3.14.6 전체 테스트 모두 1830
+  passed, 4 skipped. ruff·format·mypy(`--platform` linux·win32·darwin) 통과, CLI 계약 0/2/64(개발 설치와 새 가상 환경에
+  설치한 wheel), 자기 분석 `graph --project .` `unparsedFiles` 0·표준 오류 0바이트, 라우트 오라클(`run_all.py`, Django
+  5.2.17·DRF 3.18.1·Flask 3.1.3) 정밀도 69/69·28/28(기록 파일 변화 없음), 라우트 golden 변화 없음. 3.11·3.12와 Windows·macOS는
+  CI만 확인한다. GLM 리뷰(`packet-ask`)는 이 환경에 없어 받지 못했다.
 
 ## 5차 개선 (2026-11-25, `main` `1b3812a` 기준)
 
@@ -883,7 +930,7 @@ CLI 계약 0/2/64, 자기 분석 `unparsedFiles` 0.
 | Flask 조건부 등록(결정 필요) | `docs/HTTP-ROUTES.md` 결정은 "조건부 등록은 decl이 아니라 스코프 있는 한계"인데 Flask 걷개는 `if`·`try` 블록 안 `@app.route`를 평범한 decl로 낸다(`if DEBUG:` 아래 `/debug`, 0.3.1부터). Django는 결정대로다. Flask도 결정대로 바꾸면 흔한 `if app.config[...]:` 등록이 사실에서 빠지므로 사용자 결정으로 남긴다. |
 | Flask `url_map.add(Rule(...))`(4차 개선) | Werkzeug `Rule`을 `app.url_map.add`로 직접 더한 규칙은 한계 없이 사라진다. 드물고 새 한계 문장이 필요해 남겼다. 같은 행에 있던 `MethodView` 상속 `methods` 누락은 5차 개선에서 고쳤다. |
 | Flask 클래스 뷰 methods의 남은 모양(5차 개선, 리뷰 반영 뒤) | 같은 모듈에서 다시 묶인 기반 클래스 이름(`class B`를 두 번 정의)은 마지막 정의로 푼다(0.3.1부터, 하위 클래스를 만들 때의 `B`가 아닐 수 있어 거짓 사실이 남는다 — 이번 수정은 맞는 method를 더했을 뿐 고치지 않았다. 이름 해석의 문제라 같은 `analyze_class`를 쓰는 Django·DRF에도 닿을 수 있다). 훅이 프로젝트 함수에 클래스를 넘겨 그 함수가 `methods`를 쓰는 경우(`_fix(cls)`)와 `decorators` 클래스 속성의 장식자가 옵션 속성을 다는 경우는 클래스 뷰 판정이 보지 않고 "묶지 못한 옵션 속성 쓰기" 한계만 센다(그 함수를 다른 곳에서 `@` 장식자로 쓰면 세지 않는다). 받은 클래스를 돌려주는 장식자가 클래스를 프로젝트 함수에 넘겨 쓰는 경우(`_set(cls)`)도 같다. 상속 깊이 32를 넘는 사슬은 아는 method + 한계다. 본문 밖 쓰기·장식자·메타클래스·블록 안 묶음·훅은 순서·조건을 따지지 않아 원래 맞던 사실도 `ANY`가 될 수 있다(넓게 잡는 쪽). |
-| 클래스 속성의 남은 모양(6차 개선) | `http_method_names`·DRF lookup·변환기 `regex`는 본문만 읽는다. 본문 밖 쓰기(`View.http_method_names = …`), 클래스 장식자·메타클래스·`__init_subclass__`가 쓰는 값, `__init__`이 쓰는 인스턴스 속성(`self.regex = …`)은 보지 않는다(Flask `methods`·`part_isolating`과 달리 계수하지 않음, 0.3.1부터). 블록 안에서 정의한 핸들러(`if FLAG: def post`)도 Django 핸들러 집합에 들어가지 않는다(누락). 프로젝트 밖 기반의 `regex`(Werkzeug `BaseConverter.regex = "[^/]+"`, `IntegerConverter` 등)는 읽지 않아 `regex`를 정의하지 않은 변환기는 dynamic이고, 사슬에서 프로젝트 클래스보다 앞선 Werkzeug 기반의 `regex`나 `UnicodeConverter`·`AnyConverter`의 인스턴스 `regex`가 이기는 경우에도 프로젝트 클래스의 `regex`를 쓴다(`part_isolating`인 세그먼트 안에서는 템플릿이 같고 `pattern` 정보만 다를 수 있다). Flask `methods`(`view_methods`)는 5차 개선의 순서를 보지 않는 판정 그대로다. |
+| 클래스 속성의 남은 모양(6차 개선, 리뷰 반영 뒤) | `http_method_names`·DRF lookup은 클래스 본문과 C3 사슬만 읽는다. 본문 밖 쓰기(`V.http_method_names = …`), 프로젝트 클래스 장식자(다른 클래스를 돌려주는 것 포함)·기반 `__init_subclass__`·메타클래스가 쓰는 값, 생성 메서드가 쓰는 `self.http_method_names`는 보지 않는다(리뷰 N2 `e02`·`e03`·`e12`, 0.3.1부터 거짓 method). 장식자·훅은 변환기 `regex`처럼 `instance_may_set`으로 모르게 할 수 있지만 Django 클래스 뷰에 흔한 프로젝트 밖 장식자(`method_decorator`)를 믿는 규칙과 함께 정해야 하고, 본문 밖 쓰기는 흔한 `setattr(self, k, v)`를 대상에 묶는 설계가 필요하다. 블록 안에서 정의한 핸들러(`if FLAG: def post`)도 Django 핸들러 집합에 들어가지 않는다(누락). 프로젝트 밖 기반의 `regex`(Werkzeug `BaseConverter.regex = "[^/]+"` 등)는 읽지 않아 `regex`를 정의하지 않은 변환기는 dynamic이다. Flask `methods`(`view_methods`)는 5차 개선의 순서를 보지 않는 묶음 판정 그대로다(사슬은 C3). |
 | `/`를 담은 변환기 정규식·항목(6차 개선) | `part_isolating`이 아니고 정규식에 `/`가 있는 변환기(`[a-z]+/[a-z]+`, Django 변환기 포함)는 정해진 세그먼트 수만 받지만 `{**}`로 낸다(넓게 잡는 쪽, 0.3.1부터). 정규식의 세그먼트 수를 세어 템플릿으로 펼치면 고칠 수 있다. Flask `any("a/b", c)`처럼 `/`를 담은 항목은 `AnyConverter`가 `part_isolating`이라 세그먼트 하나에 맞추므로 맞지 않는데(Flask 3.1.3 `/x/a/b` 404) `/x/a/b`를 사실로 낸다(거짓 사실, 0.3.1부터). `final`이 아닌 세그먼트의 `/` 담은 항목을 빼고 한계로 세면 고칠 수 있다. |
 
 ## 다음 할 일
