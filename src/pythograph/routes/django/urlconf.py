@@ -15,7 +15,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field, replace
 
-from pythograph.routes.classes import analyze_class
+from pythograph.routes.classes import ClassInfo, analyze_class, class_attribute, instance_may_set
 from pythograph.routes.model import Location
 from pythograph.source.evaluate import Evaluator
 from pythograph.source.symbols import (
@@ -908,7 +908,7 @@ class _ModuleInterpreter:
 
 
 def converter_regex(symbols: SymbolTable, evaluator: Evaluator, path: str, node: ast.expr) -> str | None:
-    """변환기 클래스의 `regex` 클래스 속성을 정적으로 읽는다(프로젝트 기반 클래스 포함).
+    """변환기 클래스의 `regex` 클래스 속성을 정적으로 읽는다(프로젝트 기반 클래스 포함, `class_attribute` 조회).
 
     Args:
         symbols: 이름 해석기.
@@ -922,9 +922,27 @@ def converter_regex(symbols: SymbolTable, evaluator: Evaluator, path: str, node:
     info = analyze_class(
         symbols, symbols.resolve_expr(path, node) if isinstance(node, (ast.Name, ast.Attribute)) else None
     )
-    if info is None or "regex" not in info.attributes:
+    return None if info is None else class_regex(evaluator, info)
+
+
+def class_regex(evaluator: Evaluator, info: ClassInfo) -> str | None:
+    """분석한 변환기 클래스의 `regex`를 문자열로 평가한다.
+
+    프레임워크는 만든 변환기 객체의 `regex`를 읽으므로 사슬의 프로젝트 클래스가 본문 밖에서 그 값을 바꿀 수 있으면
+    (`instance_may_set`: 생성 메서드의 `self.regex = …`, 장식자, 기반 훅 등) 읽지 않는다. 사슬에 해석하지 못한 기반이
+    있어도 읽지 않는다(그 기반은 프로젝트 클래스의 하위 클래스일 수 있어 C3에서 어디에 오는지 모른다).
+
+    Args:
+        evaluator: 상수 평가기.
+        info: 변환기 클래스 분석 결과.
+
+    Returns:
+        정규식 문자열, 묶지 않았거나 읽지 못하면 None.
+    """
+    found = class_attribute(info, "regex")
+    if found is None or found[1] is None or None in info.chain or instance_may_set(evaluator.symbols, info, "regex"):
         return None
-    module_path, value = info.attributes["regex"]
+    module_path, value = found
     return evaluator.string(module_path, value)
 
 

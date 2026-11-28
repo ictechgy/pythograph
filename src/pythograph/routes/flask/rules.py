@@ -7,6 +7,9 @@ Werkzeug 3.1.9 `werkzeug/routing/rules.py`(`_part_re`, `parse_converter_args`, `
 - 변환기: `default`·`string`(`[^/]{minlength,maxlength}`, 기본 minlength 1), `int`(`\\d+`, signed면 `-?`),
   `float`(`\\d+\\.\\d+`), `uuid`, `path`(`[^/].*?`, `/`를 넘음), `any(a, b)`(대안), 그리고
   `url_map.converters`에 등록한 사용자 변환기(클래스 `regex`).
+- 규칙은 `/`마다 부분으로 나뉘고, `part_isolating`인 변환기만 있는 부분은 요청 경로의 세그먼트 하나에 맞춘다(`/`를 넘지
+  못한다). `part_isolating`이 아닌 변환기(`path`, `/`를 담은 정규식의 사용자 변환기 등)를 만나면 그 부분부터 끝까지가
+  남은 경로 전체에 맞추는 정규식 하나다(`Rule._parse_rule`의 `final`, `matcher.py` `StateMachineMatcher.match`).
 """
 
 from __future__ import annotations
@@ -78,13 +81,31 @@ class ConverterArguments:
     keywords: dict[str, object]
 
 
-def rule_alternatives(rule: str, merge_slashes: bool, custom: dict[str, str | None]) -> list[Skeleton]:
+@dataclass(frozen=True)
+class CustomConverter:
+    """`url_map.converters`에 등록한 사용자 변환기 클래스의 속성.
+
+    Attributes:
+        regex: 클래스 `regex`(리터럴이 아니거나 모르면 None).
+        part_isolating: 클래스 `part_isolating`(`BaseConverter.__init_subclass__`가 정한 값 포함, 모르면 None).
+    """
+
+    regex: str | None
+    part_isolating: bool | None
+
+
+#: 기본 변환기 중 `part_isolating`이 아닌 것이다(Werkzeug 3.1.9 `PathConverter.part_isolating = False`, 나머지는
+#: `BaseConverter`의 True를 물려받는다).
+_CROSSING_DEFAULTS = frozenset({"path"})
+
+
+def rule_alternatives(rule: str, merge_slashes: bool, custom: dict[str, CustomConverter]) -> list[Skeleton]:
     """Werkzeug 규칙 문자열을 토큰열 대안으로 바꾼다.
 
     Args:
         rule: 접두사를 합친 전체 규칙(`/`로 시작).
         merge_slashes: 연속 `/`를 합칠지.
-        custom: 사용자 변환기 이름 → 정규식(모르면 None).
+        custom: 사용자 변환기 이름 → 클래스 속성.
 
     Returns:
         토큰열 대안(`any` 변환기를 펼친 결과).
@@ -98,15 +119,83 @@ def rule_alternatives(rule: str, merge_slashes: bool, custom: dict[str, str | No
     text = re.sub("/{2,}", "/", rule) if merge_slashes else rule
     check_source_length(text)
     check_literal_floor(_static_length(text))
-    alternatives: list[list[Token]] = [[]]
+    matches: list[re.Match[str]] = []
     position = 0
     while position < len(text):
         match = _PART.match(text, position)
         if match is None:
             raise Unconvertible("a Flask rule is malformed, which Werkzeug rejects")
-        alternatives = _extend(alternatives, _part_options(match, custom))
+        matches.append(match)
         position = match.end()
+    alternatives: list[list[Token]] = [[]]
+    for match, isolated in zip(matches, _isolation(matches, custom), strict=True):
+        alternatives = _extend(alternatives, _part_options(match, custom, isolated))
     return [tuple(alternative) for alternative in alternatives]
+
+
+def _isolation(matches: list[re.Match[str]], custom: dict[str, CustomConverter]) -> list[bool | None]:
+    """토큰마다 그 자리의 변환기가 세그먼트 하나에만 맞는지 정한다(Werkzeug `Rule._parse_rule`의 `final`).
+
+    `/`로 나뉜 부분(세그먼트) 하나에 `part_isolating`이 아닌 변환기가 있으면 그 부분과 뒤의 모든 부분은 남은 경로
+    전체에 맞춘다. 같은 부분의 앞쪽 변환기도 그렇다. `part_isolating`을 모르는 변환기가 있는 부분부터는 모른다(그
+    뒤에서 `part_isolating`이 아닌 변환기를 만나면 다시 확정이다).
+
+    Args:
+        matches: 규칙 토큰 매치(순서대로).
+        custom: 사용자 변환기.
+
+    Returns:
+        토큰마다 세그먼트 하나에 맞추면 True, 남은 경로 전체에 맞추면 False, 모르면 None(변환기가 아닌 토큰은 그
+        부분의 값).
+    """
+    states: list[bool | None] = []
+    isolated: bool | None = True
+    start = 0
+    for index, match in enumerate([*matches, None]):
+        if match is not None and match.group("slash") is None:
+            continue
+        part = matches[start:index]
+        isolated = _part_isolation(part, custom, isolated)
+        states.extend([isolated] * (len(part) + (match is not None)))
+        start = index + 1
+    return states
+
+
+def _part_isolation(
+    part: list[re.Match[str]], custom: dict[str, CustomConverter], previous: bool | None
+) -> bool | None:
+    """규칙 부분(세그먼트) 하나가 세그먼트 하나에만 맞는지 정한다.
+
+    Args:
+        part: 부분의 토큰 매치(`/` 제외).
+        custom: 사용자 변환기.
+        previous: 앞 부분의 판정.
+
+    Returns:
+        세그먼트 하나면 True, 남은 경로 전체면 False, 모르면 None.
+    """
+    own = [_converter_isolating(match, custom) for match in part if match.group("variable") is not None]
+    if previous is False or False in own:
+        return False
+    if previous is None or None in own:
+        return None
+    return True
+
+
+def _converter_isolating(match: re.Match[str], custom: dict[str, CustomConverter]) -> bool | None:
+    """변환기 토큰의 `part_isolating`을 돌려준다. 사용자 변환기가 같은 이름의 기본 변환기를 가린다.
+
+    Args:
+        match: 변환기 토큰 매치.
+        custom: 사용자 변환기.
+
+    Returns:
+        `part_isolating` 값, 모르면 None. 등록되지 않은 이름은 True다(변환이 그 규칙을 거부한다).
+    """
+    name = match.group("converter") or "default"
+    if name in custom:
+        return custom[name].part_isolating
+    return name not in _CROSSING_DEFAULTS
 
 
 def _static_length(text: str) -> int:
@@ -158,12 +247,13 @@ def _extend(alternatives: list[list[Token]], options: list[Skeleton]) -> list[li
     return [[*first, *second] for first in alternatives for second in options]
 
 
-def _part_options(match: re.Match[str], custom: dict[str, str | None]) -> list[Skeleton]:
+def _part_options(match: re.Match[str], custom: dict[str, CustomConverter], isolated: bool | None) -> list[Skeleton]:
     """규칙 토큰 하나의 선택지를 만든다.
 
     Args:
         match: `_PART` 매치.
         custom: 사용자 변환기.
+        isolated: 토큰이 있는 부분이 세그먼트 하나에만 맞는지(`_isolation`).
 
     Returns:
         선택지 목록.
@@ -174,7 +264,7 @@ def _part_options(match: re.Match[str], custom: dict[str, str | None]) -> list[S
         return [(Literal(match.group("static")),)]
     name = match.group("converter") or "default"
     arguments = parse_converter_arguments(match.group("arguments") or "")
-    return converter_options(name, arguments, custom)
+    return converter_options(name, arguments, custom, isolated)
 
 
 def parse_converter_arguments(text: str) -> ConverterArguments:
@@ -230,13 +320,17 @@ def _pythonize(value: str) -> object:
     return str(value)
 
 
-def converter_options(name: str, arguments: ConverterArguments, custom: dict[str, str | None]) -> list[Skeleton]:
+def converter_options(
+    name: str, arguments: ConverterArguments, custom: dict[str, CustomConverter], isolated: bool | None
+) -> list[Skeleton]:
     """변환기 하나를 토큰 선택지로 바꾼다.
 
     Args:
         name: 변환기 이름.
         arguments: 변환기 인자.
         custom: 사용자 변환기.
+        isolated: 변환기가 있는 부분이 세그먼트 하나에만 맞는지(모르면 None). 기본 변환기의 정규식은 `path`만 `/`와
+            맞으므로 사용자 변환기만 이 값을 쓴다.
 
     Returns:
         선택지 목록.
@@ -245,10 +339,7 @@ def converter_options(name: str, arguments: ConverterArguments, custom: dict[str
         Unconvertible: 알 수 없는 변환기·인자.
     """
     if name in custom:
-        regex = custom[name]
-        if regex is None:
-            raise Unconvertible("a custom Flask converter has a regex that is not a literal")
-        return [(regex_param(regex),)]
+        return [(_custom_param(custom[name], isolated),)]
     if name in ("default", "string"):
         return [(_string_param(arguments),)]
     if name == "int":
@@ -267,6 +358,35 @@ def converter_options(name: str, arguments: ConverterArguments, custom: dict[str
             raise ExpansionCapped("an any() converter expands to more than 16 templates")
         return [(Literal(item),) for item in items]
     raise Unconvertible("a Flask rule uses a converter that is not registered statically")
+
+
+def _custom_param(converter: CustomConverter, isolated: bool | None) -> Param:
+    """사용자 변환기 하나를 파라미터로 바꾼다.
+
+    정규식이 `/`와 맞을 수 있어도 세그먼트 하나에만 맞추는 부분이면 Werkzeug는 `/`가 없는 세그먼트에 그 정규식을
+    맞추므로(`regex = ".+"`인 `BaseConverter` 하위 클래스) `/`를 넘지 않는 `regex` 파라미터다. 정규식 원문에 `/`가
+    있으면 세그먼트가 담을 수 없는 글자를 요구할 수 있어 확정하지 않는다. 그런 부분인지 모르면 확정하지 않는다.
+
+    Args:
+        converter: 사용자 변환기 클래스 속성.
+        isolated: 변환기가 있는 부분이 세그먼트 하나에만 맞는지(모르면 None).
+
+    Returns:
+        파라미터.
+
+    Raises:
+        Unconvertible: 정규식이 리터럴이 아니거나 `/`를 넘는지 정할 수 없을 때.
+    """
+    if converter.regex is None:
+        raise Unconvertible("a custom Flask converter has a regex that is not a literal")
+    param = regex_param(converter.regex)
+    if not param.crosses_slash or isolated is False:
+        return param
+    if isolated is None:
+        raise Unconvertible("a custom Flask converter regex can match / and its part_isolating is not known")
+    if "/" in converter.regex:
+        raise Unconvertible("a part-isolating custom Flask converter regex contains /")
+    return Param(kind="regex", pattern=converter.regex, may_be_empty=param.may_be_empty, crosses_slash=False)
 
 
 def _string_param(arguments: ConverterArguments) -> Param:

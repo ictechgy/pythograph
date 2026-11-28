@@ -107,7 +107,7 @@
   그 아래 원시 스트림에 끝까지 쓰므로(짧은 쓰기는 남은 바이트로 다시 쓴다) 네 경우 모두 2이고 남는 바이트가 없다. 성공한
   출력의 바이트는 같고, 문서 전체를 한꺼번에 인코딩하지 않아 쓰는 동안의 할당 최고점도 줄었다(20 Mi 문자 문서
   20,971,893 B → 2,098,118 B). 주입한 스트림(라이브러리 호출)은 전처럼 그 스트림의 `write`로 쓴다.
-- Flask 클래스 뷰의 methods를 Flask가 만드는 대로 구한다(`routes/flask/view_methods.py`·`class_body.py`). 기반 클래스가
+- Flask 클래스 뷰의 methods를 Flask가 만드는 대로 구한다(`routes/flask/view_methods.py`·`routes/class_body.py`). 기반 클래스가
   `methods`를 정의하면 그 값만 내서, 하위 클래스가 정의하거나 상속한 핸들러(`class Child(Base): def put`)·믹스인 값·다른 기반
   값이 사실도 한계도 없이 빠졌다. 이제 본문이 `methods`를 정의하지 않은 `MethodView` 하위 클래스는 직접 기반의 값과
   `hasattr`인 핸들러의 합집합이다(`MethodView.__init_subclass__`, `docs/HTTP-ROUTES.md`에 적은 규칙은 그대로다). 값은 본문 맨
@@ -128,6 +128,42 @@
   본문이 비지 않은 리터럴 목록을 한 번 대입한 클래스와 사슬 어디에도 `methods` 정의·쓰기가 없는 클래스는 사슬에
   `__init_subclass__`·클래스 장식자·메타클래스·블록 안 묶음이 없으면 사실이 바뀌지 않는다. 같은 모듈에서 다시 묶인 기반
   클래스 이름은 여전히 마지막 정의로 풀어 거짓 사실이 남을 수 있다.
+- Django 클래스 뷰의 `http_method_names`, DRF viewset의 lookup 속성, `register_converter`·Flask `url_map.converters` 변환기
+  클래스의 `regex`를 본문의 첫 대입으로 읽고(`setdefault`) 사슬을 왼쪽 우선 깊이 우선 근사로 펴서 거짓 사실이 나왔다:
+  `http_method_names = ["get", "post"]` 뒤 `["get"]`인 뷰의 POST(Django는 405), 기반의 두 번째 대입을 쓰는 하위 클래스에서
+  빠진 GET·DELETE, `regex = "[0-9]+"` 뒤 `".+"`인 Django 변환기의 `{}`(실제는 `{**}`), `lookup_value_regex`를 `"[^/]+/[^/]+"`로
+  다시 대입한 viewset의 `/t/{}/`(실제는 `/t/{}/{}/`), 다이아몬드 계층에서 실제 MRO가 아닌 클래스의 값, `class V(View, M)`처럼
+  앞선 프레임워크 클래스가 가리는 믹스인 값(GET만 내고 POST·DELETE를 한계 없이 뺐다), `class A(PathConverter, M)`·
+  `UnicodeConverter`·`AnyConverter` 하위 클래스처럼 Werkzeug 기반이 정하는 `regex` 대신 클래스 `regex`로 낸 템플릿·제약. 이제
+  사슬을 파이썬처럼 C3로 펴고(모순 계층은 모든 속성을 모른다. 해석하지 못한 기반은 기반을 적은 자리마다 다른 클래스이고, 모듈이
+  묶지 않은 맨 `object`는 `builtins.object`, `Generic[T]`는 `typing.Generic`이다), 그 이름을 묶은 첫 프로젝트 클래스나 표의
+  프레임워크 값(`LogoutView.http_method_names`) 앞에 투명하지 않은 외부 클래스나 해석하지 못한 기반이 있으면 모르며, 한
+  본문에서는 그 이름을 묶는 마지막 맨 위 문장이 값을 정한다(`routes/classes.py` `class_body_values`, 규칙은
+  `docs/HTTP-ROUTES.md`). 그 문장이 블록 안 대입·누적 대입·`del`·풀어 쓰는 대입·바다코끼리(람다 기본값·주석 안
+  포함)·import이거나 이름을 `global`로 선언했거나 값이 본문이 묶는 이름을 읽거나(`PATTERN = …; regex = PATTERN`, 전에는 모듈
+  상수로 평가했다) 본문이 `vars()`·`locals()`·`exec`·`eval`·`sys._getframe()`을 부르면 값을 모른다. 변환기 `regex`는 클래스
+  장식자·메타클래스·기반 `__init_subclass__`, `return super().__new__(cls, …)`가 아닌 `__new__`, `self.regex`·
+  `self.__class__`를 쓰거나 객체를 다른 코드에 닿게 하는(메서드 호출, `super().setup()`, 묶인 메서드·property 읽기·쓰기, 인자로
+  넘기기, `me = self`, 사슬 밖 클래스의 `Helper.__init__(self)`) `__init__`이 있거나, 해석하지 못한 기반·Werkzeug 밖
+  기반·인스턴스마다 `regex`를 정하는 Werkzeug 변환기가 사슬에 있어도 모른다. 사슬 안 클래스로의 `__init__` 위임만 그대로 둔다.
+  모르면 뷰는 `ANY`와 템플릿 스코프의 `route-coverage:`, DRF 등록은 "lookup settings that are not literal" `route-coverage:`,
+  변환기 규칙은 dynamic이다. 앞 블록의 묶음 뒤에 맨 위 대입이 오면 그 대입의 값이다. 본문 밖 속성 쓰기,
+  `http_method_names`·lookup 속성을 쓰는 프로젝트 클래스 장식자·기반 훅·메타클래스, 생성 메서드가 쓰는
+  `self.http_method_names`는 전처럼 보지 않는다.
+- Flask 사용자 변환기의 정규식이 `/`와 맞으면(`regex = ".+"`·`".*"`·`r"\S+"`) `{**}`(`path` 제약)로 내서, Werkzeug 3.1.9가
+  `part_isolating`(자기 `regex`에 `/`가 없는 `BaseConverter` 하위 클래스의 기본값)으로 세그먼트 하나에만 맞추고 404로 거부하는
+  `/files/a/b`와도 맞췄다(Flask 3.1.3 `test_client`로 확인). 이제 `part_isolating`을 Werkzeug가 정하는 대로 구하고
+  (`routes/flask/converter_class.py`, C3 사슬에서 처음 클래스 사전에 값을 둔 클래스), 그 세그먼트와 앞 세그먼트에
+  `part_isolating`이 아닌 변환기(`path` 등)가 없으면 `/`를 넘지 않는 `regex` 파라미터(`{}`, 원문 `pattern`)로 낸다.
+  `PathConverter` 하위 클래스가 자기 `regex`를 정의한 경우도 그렇다. 값을 모르면 그 규칙은 dynamic과
+  `route-coverage:`("its part_isolating is not known")다: 리터럴이 아닌 값, 사슬의 프로젝트 클래스가 값을 바꿀 수 있음(장식자·
+  메타클래스·이름공간 쓰기·`__getattribute__`·기반 `__init_subclass__`·`self.part_isolating`을 쓰거나 객체를 넘기는 생성 메서드),
+  Werkzeug 밖 기반, 값을 물려받는 Werkzeug 변환기 뒤의 클래스, 프로젝트 어디서든 클래스 본문 밖에서 `part_isolating`을 쓸 수
+  있는 코드(그 이름의 속성 쓰기, 리터럴·계산한 이름의 `setattr`·`builtins.setattr`·`__setattr__`, 값으로 넘긴 `setattr`,
+  `exec`·`eval`. 모듈 맨 위에서 대상이 모듈 수준 프로젝트 클래스로 풀리는 계산한 이름의 `setattr`만 그 클래스에 묶고(import
+  별칭은 풀린 클래스), 함수 안의 매개변수·`cls` 대상과 `T = A` 같은 대입 별칭 대상의 쓰기는 모든 변환기에 닿는다).
+  `part_isolating`인데 정규식에 `/`가 있으면 dynamic이다. `/`와 맞지 않는 정규식과 `part_isolating = False`인 변환기는 전과
+  같다. 위 첫 대입 수정만 하면 `regex = "[^/]+"` 뒤 `".+"`인 변환기가 맞던 `{}`에서 거짓 `{**}`가 되므로 함께 고쳤다.
 
 ### Changed
 

@@ -35,14 +35,14 @@ import ast
 import builtins
 from types import EllipsisType
 
-from pythograph.routes.classes import ClassInfo, class_chain, framework_class, own_assignment
-from pythograph.routes.flask.class_body import (
+from pythograph.routes.class_body import (
     NAMESPACE_WRITES,
     calls_super_hook,
     irregular_names,
     returns_class_decorator,
     returns_its_argument,
 )
+from pythograph.routes.classes import ClassInfo, class_chain, framework_class, own_assignment
 from pythograph.routes.flask.view_options import stores_options
 from pythograph.source.evaluate import literal_value
 from pythograph.source.symbols import ExternalSymbol, ProjectSymbol, SymbolTable

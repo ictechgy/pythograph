@@ -156,7 +156,8 @@ Flask 3.1.3, Werkzeug 3.1.9). The full table with source files is in [docs/HTTP-
   format-suffix variants, `format_suffix_patterns`, `APIView`, generic views, and viewsets.
 - **Flask**: `Flask(...)` and `Blueprint(...)` objects at module level or in app factories, `@route`,
   `@get`/`@post`/`@put`/`@delete`/`@patch`, `add_url_rule`, `register_blueprint` (nested, `url_prefix`),
-  `MethodView`/`View`, Werkzeug converters (`string`, `int`, `float`, `uuid`, `path`, `any`, custom),
+  `MethodView`/`View`, Werkzeug converters (`string`, `int`, `float`, `uuid`, `path`, `any`, custom, with
+  `part_isolating`),
   `strict_slashes`, and `merge_slashes`.
 
 ### How facts are built
@@ -236,7 +237,30 @@ Flask builds them, from plain top-level assignments and definitions only: a `Met
 `methods` in its body gets the union of its direct bases' `methods` and the handler names it has
 (`MethodView.__init_subclass__`), other classes use ordinary attribute lookup, which stops at `View.methods`, and a
 `None` or empty `methods` means `GET`. The cases above that this cannot prove are `ANY`; a base class name defined
-twice in one module still resolves to the last definition (see `docs/HTTP-ROUTES.md`). Parameters, local assignments (including walrus targets),
+twice in one module still resolves to the last definition (see `docs/HTTP-ROUTES.md`). Class attributes that Django,
+DRF, and converter classes read (`http_method_names`, DRF lookup settings, a converter's `regex`) are read only when the
+class chain and body prove them: the chain follows Python's C3 order (a hierarchy C3 rejects makes every attribute
+unknown; each unresolved base is a distinct unknown class, a bare `object` the module never binds is `builtins.object`,
+and `Generic[T]` is `typing.Generic`), the first project class in it that binds the name wins unless a framework or
+unresolved base comes before it (`class V(View, M)` takes `View.http_method_names`, not `M`'s; a framework value such as
+`LogoutView.http_method_names` is likewise unknown behind such a base), and in that class's body the last top-level
+statement that binds the name decides. If that statement binds it another way (inside a block, `+=`, `del`, unpacking,
+import, a walrus in the body, a lambda default, or an annotation), or the name is declared `global`, or the value reads
+a name the class body binds, or the body calls `vars()`, `locals()`, `exec`, `eval`, or `sys._getframe()`, the value is
+unknown; a converter's `regex` is also unknown when its chain has an unresolved base or a class in it has a decorator, a
+metaclass, a base `__init_subclass__`, a `__new__` other than `return super().__new__(cls, ...)`, or an `__init__` that
+may set `self.regex` or `self.__class__` or lets the object reach other code (a method call on it, `super().setup()`,
+reading a method or property of a project class in the chain, passing it, or binding it to another name; only delegating
+to the `__init__` of a class in the chain is allowed). Unknown values make the view `ANY` with a scoped
+`route-coverage:`, count the DRF registration instead of emitting it, and make the converter rule `dynamic`. Writes
+outside the class body (`V.http_method_names = ...`) and project decorators or base hooks that set `http_method_names`
+or lookup settings are not seen. A custom Flask converter whose regular expression can match `/`
+matches a single path segment when Werkzeug makes it part-isolating (the default for a subclass whose own `regex` has
+no `/`) and no converter that is not part-isolating comes at or before that segment; when `part_isolating` cannot be
+proven (a value that is not a literal, a constructor or base hook that may change it, a class decorator or metaclass, a
+base outside Werkzeug, a Werkzeug base that sets `regex` per instance, or project code that may write `part_isolating`
+outside the class body, including computed `setattr` calls inside functions), the rule is `dynamic` with a
+`route-coverage:` limitation. Parameters, local assignments (including walrus targets),
 class-body assignments, and names an inner function rebinds through `nonlocal` hide outer apps, blueprints, and views
 of the same name, as in Python. `app.route(rule)(view)` and the method shortcuts
 called the same way (also nested) are emitted like `add_url_rule`; registrations in class bodies and methods and inside

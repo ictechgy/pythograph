@@ -14,6 +14,7 @@ import pytest
 
 from pythograph.exchange.order import order_problem
 from pythograph.routes import classes as classes_module
+from pythograph.routes.class_body import NAMESPACE_WRITES
 from pythograph.routes.classes import ClassInfo, analyze_class
 from pythograph.routes.django import extract as extract_module
 from pythograph.routes.django.extract import DEFAULT_CONVERTERS, route_to_regex
@@ -334,6 +335,513 @@ def test_auth_views(make_project: Callable[[dict[str, str]], Path]) -> None:
         ("GET", "/reset/done/", False, None),
     } == rows
     assert not any("views accept methods" in text for text in document["limitations"])  # type: ignore[union-attr]
+
+
+#: 세 핸들러를 정의하는 클래스 뷰 본문 조각이다(속성 사례의 본문 뒤에 붙인다).
+THREE_HANDLERS = """
+                def get(self, request):
+                    pass
+                def post(self, request):
+                    pass
+                def delete(self, request):
+                    pass
+"""
+
+
+def test_class_attributes_follow_the_class_body(make_project: Callable[[dict[str, str]], Path]) -> None:
+    """`http_method_names`는 파이썬이 클래스 사전을 만드는 대로 읽는다(Django 6.1.3 `_allowed_methods()`로 확인).
+
+    같은 이름을 묶는 마지막 맨 위 문장이 이긴다(전에는 첫 대입이 이겨 GET만 받는 `Twice`에 거짓 POST를, 기반의 두 번째
+    대입을 쓰는 `Child`에서 GET·DELETE를 한계 없이 뺐다). 앞 블록의 묶음은 뒤 맨 위 대입이 덮는다. 마지막 묶음이 블록
+    안·누적 대입·`del`·풀어 쓰기·import이거나 이름을 `global`로 선언했거나 본문이 이름공간을 쓰면 값을 모르므로 `ANY`와
+    한계다. 이름공간을 쓴 기반보다 하위 클래스의 맨 위 대입이 앞서고, 이름공간을 쓴 하위 클래스는 기반의
+    대입을 가릴 수 있다. 메서드 지역 변수·안쪽 클래스는 묶음이 아니다.
+    """
+    cases = {
+        "Twice": ['http_method_names = ["get", "post"]', 'http_method_names = ["get"]'],
+        "Annotated": ['http_method_names = ["get"]', 'http_method_names: list = ["delete"]'],
+        "Targets": ['http_method_names = ["get"]', 'http_method_names = other = ["post"]'],
+        "BlockFirst": ["if FLAG:", '    http_method_names = ["post"]', 'http_method_names = ["get"]'],
+        "Local": [
+            'http_method_names = ["get"]',
+            "def helper(self):",
+            '    http_method_names = ["post"]',
+            "    return http_method_names",
+            "class Meta:",
+            '    http_method_names = ["post"]',
+        ],
+        "BlockLast": ['http_method_names = ["get", "post"]', "if FLAG:", '    http_method_names = ["get"]'],
+        "Augmented": ['http_method_names = ["get"]', 'http_method_names += ["post"]'],
+        "Deleted": ['http_method_names = ["get"]', "del http_method_names"],
+        "Unpacked": ['http_method_names = ["get"]', 'http_method_names, other = ["post"], 1'],
+        "Imported": ['http_method_names = ["get"]', "from os import sep as http_method_names"],
+        "Declared": ["global http_method_names", 'http_method_names = ["get"]'],
+        "Captured": ["ns = vars()", 'http_method_names = ["get"]', 'ns["http_method_names"] = ["post"]'],
+    }
+    views = "".join(
+        f"            class {name}(View):\n" + "".join(f"                {line}\n" for line in lines) + THREE_HANDLERS
+        for name, lines in cases.items()
+    )
+    root = _project(
+        make_project,
+        {
+            "site_pkg/urls.py": "from django.urls import path\nfrom site_pkg import views\nurlpatterns = [\n"
+            + "".join(
+                f'    path("{name.lower()}/", views.{name}.as_view()),\n'
+                for name in [*cases, "Child", "Shadowed", "NamespacedChild"]
+            )
+            + '    path("logout/", views.Logout.as_view()),\n]\n',
+            "site_pkg/views.py": """
+            import os
+            from django.contrib.auth.views import LogoutView
+            from django.views import View
+            FLAG = os.environ.get("FLAG")
+            class Base(View):
+                http_method_names = ["post"]
+                http_method_names = ["get", "post", "delete"]
+            """
+            + THREE_HANDLERS
+            + """
+            class Child(Base):
+                pass
+            class Namespaced(View):
+                vars()["http_method_names"] = ["post"]
+            """
+            + THREE_HANDLERS
+            + """
+            class Shadowed(Namespaced):
+                http_method_names = ["get"]
+            class Plain(View):
+                http_method_names = ["get"]
+            """
+            + THREE_HANDLERS
+            + """
+            class NamespacedChild(Plain):
+                vars()["http_method_names"] = ["post"]
+            class Logout(LogoutView):
+                if FLAG:
+                    http_method_names = ["get", "post"]
+                def get(self, request):
+                    pass
+"""
+            + views,
+        },
+    )
+    document = routes_document(root)
+    methods: dict[str, set[str]] = {}
+    for method, channel, _, _ in fact_rows(document):
+        methods.setdefault(str(channel), set()).add(str(method))
+    assert methods == {
+        "/twice/": {"GET"},
+        "/annotated/": {"DELETE"},
+        "/targets/": {"POST"},
+        "/blockfirst/": {"GET"},
+        "/local/": {"GET"},
+        "/child/": {"GET", "POST", "DELETE"},
+        "/shadowed/": {"GET"},
+        "/namespacedchild/": {"ANY"},
+        "/blocklast/": {"ANY"},
+        "/augmented/": {"ANY"},
+        "/deleted/": {"ANY"},
+        "/unpacked/": {"ANY"},
+        "/imported/": {"ANY"},
+        "/declared/": {"ANY"},
+        "/captured/": {"ANY"},
+        "/logout/": {"ANY"},
+    }
+
+
+def test_converter_and_lookup_attributes_follow_the_class_body(
+    make_project: Callable[[dict[str, str]], Path],
+) -> None:
+    """변환기 `regex`와 DRF lookup 속성도 마지막 맨 위 묶음을 읽는다(Django 6.1.3 resolver·DRF 3.18.3 router로 확인).
+
+    첫 대입을 읽어 `.+`로 바꾼 변환기를 `{}`로, `[^/]+/[^/]+`로 바꾼 lookup을 `{}` 하나로 한계 없이 냈다. 블록 안에서
+    다시 묶으면 값을 모르므로 dynamic·불투명 등록 한계다. 값 식이 본문이 묶는 이름을 읽으면
+    (`PATTERN = …; regex = PATTERN`) 클래스 사전의 그 이름이 모듈 상수를 가리므로 모듈 상수 `.+`를 읽어 `{**}`로 내지
+    않고 dynamic이다. 사슬에 해석하지 못한 기반이 있으면 그 기반의 `regex`가 앞설 수 있어 dynamic이다(리뷰 S-A `g01`:
+    `675cefd`는 `ObjectMixin`의 `[0-9]+`로 `/i/{}/`(`int`)를 냈지만 `make()` 결과의 `[a-z]+/[a-z]+`가 앞선다).
+    해석하지 못한 기반이 사슬 뒤에 와도 그 기반이 프로젝트 클래스의 하위 클래스면 실제 C3에서 그 클래스 앞에 온다
+    (`LateSub`의 MRO는 LateSub, MidDigits, Sub, Digits라 `Digits`의 `[0-9]+`가 아니라 `Sub`의 `[a-z]+/[a-z]+`).
+    """
+    root = _project(
+        make_project,
+        {
+            "site_pkg/urls.py": """
+            from django.urls import include, path, register_converter
+            from rest_framework.routers import SimpleRouter
+            from site_pkg import views
+            register_converter(views.Rest, "rest")
+            register_converter(views.Blocked, "blocked")
+            register_converter(views.Shadowed, "shadowed")
+            register_converter(views.AfterCall, "aftercall")
+            register_converter(views.LateSub, "latesub")
+            router = SimpleRouter()
+            router.register("twice", views.Twice, basename="twice")
+            router.register("block", views.Block, basename="block")
+            urlpatterns = [path("f/<rest:x>", views.page), path("g/<blocked:x>", views.page),
+                           path("h/<shadowed:x>", views.page), path("i/<aftercall:x>/", views.page),
+                           path("j/<latesub:x>/", views.page),
+                           path("", include(router.urls))]
+        """,
+            "site_pkg/views.py": """
+            import os
+            from rest_framework import viewsets
+            class Rest:
+                regex = "[0-9]+"
+                regex = ".+"
+            class Blocked:
+                regex = "[0-9]+"
+                if os.environ.get("FLAG"):
+                    regex = ".+"
+            PATTERN = ".+"
+            class Shadowed:
+                PATTERN = "[0-9]+"
+                regex = PATTERN
+            def make():
+                class Made:
+                    regex = "[a-z]+/[a-z]+"
+                return Made
+            class FromCall(make()):
+                pass
+            class ObjectMixin(object):
+                regex = "[0-9]+"
+            class AfterCall(FromCall, ObjectMixin):
+                pass
+            class Digits:
+                regex = "[0-9]+"
+            def make_sub():
+                class Sub(Digits):
+                    regex = "[a-z]+/[a-z]+"
+                return Sub
+            class MidDigits(Digits):
+                pass
+            class LateSub(MidDigits, make_sub()):
+                pass
+            class Twice(viewsets.ViewSet):
+                lookup_value_regex = "[0-9]+"
+                lookup_value_regex = "[^/]+/[^/]+"
+                def retrieve(self, request, pk=None):
+                    pass
+            class Block(viewsets.ViewSet):
+                lookup_value_regex = "[0-9]+"
+                if os.environ.get("FLAG"):
+                    lookup_value_regex = "[^/]+/[^/]+"
+                def retrieve(self, request, pk=None):
+                    pass
+            def page(request, x):
+                pass
+        """,
+        },
+    )
+    document = routes_document(root)
+    rows = fact_rows(document)
+    assert ("ANY", "/f/{**}", False, "site_pkg/views.py#page") in rows
+    assert ("ANY", "f/<rest:x>", True, "site_pkg/views.py#page") not in rows
+    assert next(row for row in rows if "g/" in str(row[1]))[2] is True
+    assert next(row for row in rows if "h/" in str(row[1]))[2] is True
+    assert next(row for row in rows if "i/" in str(row[1]))[2] is True
+    assert next(row for row in rows if "j/" in str(row[1]))[2] is True
+    assert ("GET", "/twice/{}/{}/", False, "site_pkg/views.py#Twice.retrieve") in rows
+    assert not any(str(row[1]).startswith("/block") for row in rows)
+    limitations = document["limitations"]
+    assert any("lookup settings that are not literal" in text for text in limitations)  # type: ignore[union-attr]
+    assert any("converter has a regex that is not a literal" in text for text in limitations)  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("x = 1\nx = 2", {"x": "2"}),
+        ("x: int = 1\nx = 2\ny: int", {"x": "2"}),
+        ("x = y = 1", {"x": "1", "y": "1"}),
+        ("x = 1\ndef x(self): pass", {"x": None}),
+        ("def x(self): pass\nx = 1", {"x": "1"}),
+        ("x = 1\nclass x: pass", {"x": None}),
+        ("if c:\n    x = 1\nx = 2", {"x": "2"}),
+        ("x = 2\nif c:\n    x = 1", {"x": None}),
+        ("x = 1\nx += 1", {"x": None}),
+        ("x = 1\ndel x", {"x": None}),
+        ("x = 1\nx, y = 1, 2", {"x": None, "y": None}),
+        ("x = 1\n(x := 2)", {"x": None}),
+        ("x = 1\nfor x in (): pass", {"x": None}),
+        ("x = 1\nimport os as x", {"x": None}),
+        ("global x\nx = 1", {"x": None}),
+        ("x = 1\nglobal y", {"x": "1", "y": None}),
+        ("x = 1\ndef f(self):\n    x = 2\n    global z", {"x": "1", "f": None}),
+        ("x = 1\nvars()['y'] = 2", {"x": None, NAMESPACE_WRITES: None}),
+        ("x = 1\nz = [locals() for _ in ()]", {"x": "1", "z": "[locals() for _ in ()]"}),
+        ("x = OUTER", {"x": "OUTER"}),
+        ("x = 1\nf = lambda self, y=(x := 2): y", {"x": None, "f": None}),
+        ("x = 1\ndef f(self, y: (x := 2)): pass", {"x": None, "f": None}),
+        ("x = 1\ny: (x := 2)", {"x": None}),
+        ("x = 1\nexec('x = 2', None)", {"x": None, NAMESPACE_WRITES: None}),
+        ("x = 1\nexec('x = 2', closure=None)", {"x": None, NAMESPACE_WRITES: None}),
+        ('x = 1\neval("(x := 2)")', {"x": None, NAMESPACE_WRITES: None}),
+        ("x = 1\nsys._getframe().f_locals['x'] = 2", {"x": None, NAMESPACE_WRITES: None}),
+        ("x = 1\nz = [0 for _ in vars().update(x=2) or ()]", {"x": None, "z": None, NAMESPACE_WRITES: None}),
+        ("x = 1\ndef f(self):\n    exec('y = 2')\n    return (w := 3)", {"x": "1", "f": None}),
+        ("p = 'a'\nx = p", {"p": "'a'", "x": None}),
+        ("x = p + 'b'\np = 'a'", {"x": None, "p": "'a'"}),
+    ],
+)
+def test_class_body_values_follow_the_last_top_level_binding(body: str, expected: dict[str, str | None]) -> None:
+    """`class_body_values`: 이름마다 마지막 맨 위 묶음 문장이 값을 정하고, 다른 묶음·`global`·이름공간 쓰기는 모른다.
+
+    람다 기본값·매개변수 주석·값 없는 주석의 바다코끼리, 인자를 준 `exec`·`eval`·`sys._getframe()`, 첫 반복 대상의
+    `vars()`도 클래스 본문에서 평가한다(리뷰 N1, `671ec72`는 놓쳤다). 메서드 본문의 `exec`·바다코끼리는 보지 않는다.
+    """
+    node = ast.parse("class C:\n" + "".join(f"    {line}\n" for line in body.splitlines())).body[0]
+    assert isinstance(node, ast.ClassDef)
+    values = classes_module.class_body_values(node)
+    assert {name: None if value is None else ast.unparse(value) for name, value in values.items()} == expected
+
+
+def test_attribute_lookup_follows_c3_and_framework_bases(make_project: Callable[[dict[str, str]], Path]) -> None:
+    """클래스 속성 조회는 파이썬의 C3 MRO를 따르고, 프로젝트 클래스보다 앞선 프레임워크 클래스가 가릴 수 있으면 모른다.
+
+    리뷰가 찾은 결함이다(`671ec72`). 다이아몬드 `V(B, C)`·`B(D, E)`·`C(D, F)`에서 실제 MRO는 V B C D E F라 `C`의 POST만
+    받는데, 왼쪽 우선 깊이 우선 근사는 `E`의 GET을 냈다. `class V(View, M)`은 `View.http_method_names`(기본값)가 `M`보다
+    앞서 GET·POST·DELETE를 받는데 `M`의 GET만 냈다(한계 없음). 이제 `ANY`와 한계다. `class V(M, View)`는 `M`이 앞서
+    GET이다. 해석하지 못한 기반 뒤의 묶음도 그 기반이 가릴 수 있어 모른다. 해석하지 못한 기반은 자리마다 다른 클래스다
+    (리뷰 S-A `f03`: `675cefd`는 `make()` 결과와 맨 `object`를 한 클래스로 합쳐 `ObjectMixin`의 POST·DELETE를 냈지만
+    실제 MRO는 `Made`의 기반이 앞서 GET만 받는다). 해석하지 못한 기반 뒤의 표 값(`LogoutView`)도 모른다. C3로 순서를
+    정할 수 없는 모순 계층(파이썬은 TypeError)은 모든 속성을 모른다. 판정은 Django 5.2.17 `_allowed_methods()`다.
+    """
+    root = _project(
+        make_project,
+        {
+            "site_pkg/urls.py": """
+            from django.urls import path
+            from site_pkg import views
+            urlpatterns = [
+                path("diamond/", views.Diamond.as_view()),
+                path("view-first/", views.ViewFirst.as_view()),
+                path("mixin-first/", views.MixinFirst.as_view()),
+                path("after-missing/", views.AfterMissing.as_view()),
+                path("after-call/", views.AfterCall.as_view()),
+                path("logout-after-call/", views.LogoutAfterCall.as_view()),
+                path("broken/", views.Broken.as_view()),
+            ]
+        """,
+            "site_pkg/views.py": """
+            from django.contrib.auth.views import LogoutView
+            from django.views import View
+            class Handlers:
+                def get(self, request):
+                    pass
+                def post(self, request):
+                    pass
+                def delete(self, request):
+                    pass
+            class D(Handlers, View):
+                pass
+            class E(Handlers, View):
+                http_method_names = ["get"]
+            class F(Handlers, View):
+                pass
+            class C(D, F):
+                http_method_names = ["post"]
+            class B(D, E):
+                pass
+            class Diamond(B, C):
+                pass
+            class M:
+                http_method_names = ["get"]
+            class ViewFirst(View, M, Handlers):
+                pass
+            class MixinFirst(M, Handlers, View):
+                pass
+            class AfterMissing(Missing, M, Handlers, View):
+                pass
+            def make():
+                class Made(View):
+                    http_method_names = ["get"]
+                return Made
+            class Made(make()):
+                pass
+            class ObjectMixin(object):
+                http_method_names = ["post", "delete"]
+            class AfterCall(Made, ObjectMixin, Handlers):
+                pass
+            class LogoutAfterCall(make(), LogoutView):
+                def get(self, request):
+                    pass
+            class P(Handlers, View):
+                http_method_names = ["get"]
+            class Q(P):
+                pass
+            class R(P):
+                pass
+            class X(Q, R):
+                pass
+            class Y(R, Q):
+                pass
+            class Broken(X, Y):
+                pass
+        """,
+        },
+    )
+    methods: dict[str, set[str]] = {}
+    for method, channel, _, _ in fact_rows(routes_document(root)):
+        methods.setdefault(str(channel), set()).add(str(method))
+    assert methods == {
+        "/diamond/": {"POST"},
+        "/view-first/": {"ANY"},
+        "/mixin-first/": {"GET"},
+        "/after-missing/": {"ANY"},
+        "/after-call/": {"ANY"},
+        "/logout-after-call/": {"ANY"},
+        "/broken/": {"ANY"},
+    }
+
+
+def test_class_chain_matches_python_c3(make_project: Callable[[dict[str, str]], Path]) -> None:
+    """무작위 클래스 계층의 사슬이 파이썬이 만든 `__mro__`와 같고, 파이썬이 거부하는 계층은 순서를 모른다.
+
+    기반에는 프로젝트 클래스와 함께 이름 해석기가 풀지 못하는 호출 결과(`make()`, 호출마다 다른 클래스)와 맨 `object`를
+    섞는다. 해석하지 못한 기반은 기반을 적은 자리마다 다른 잎이라 그 위치까지 `__mro__`와 같아야 한다(리뷰 S-A:
+    `675cefd`는 모든 해석 실패와 맨 `object`를 한 잎으로 합쳐 프로젝트 믹스인을 그 앞에 두었다). 계층은 합성 코드로
+    만들어 이 테스트 안에서 실행한다(분석 대상 프로젝트를 실행하지 않는 제품 규칙과 무관하다).
+    """
+    random = Random(20261128)
+    files: dict[str, str] = {"pkg/__init__.py": ""}
+    for number in range(80):
+        lines = ["def make():\n    return type('Made', (), {})\n"]
+        names: list[str] = []
+        for index in range(random.randint(3, 8)):
+            name = f"K{index}"
+            bases = random.sample(names, min(len(names), random.choice((0, 1, 2, 2, 3))))
+            if random.random() < 0.3:
+                bases.insert(random.randint(0, len(bases)), "make()")
+            if random.random() < 0.15:
+                bases.append("object")
+            lines.append(f"class {name}({', '.join(bases)}):\n    pass\n")
+            names.append(name)
+        files[f"pkg/random{number}.py"] = "\n".join(lines)
+    root = make_project(files)
+    symbols = SymbolTable(Project.open(root.resolve()))
+    checked = rejected = unknown = 0
+    for path, source in files.items():
+        if path.endswith("__init__.py"):
+            continue
+        namespace: dict[str, object] = {}
+        for statement in ast.parse(source).body:
+            try:
+                exec(compile(ast.Module([statement], []), path, "exec"), namespace)
+            except TypeError:
+                namespace[getattr(statement, "name", "")] = None
+            if not isinstance(statement, ast.ClassDef):
+                continue
+            info = analyze_class(symbols, symbols.resolve_name(path, statement.name))
+            assert info is not None
+            created = namespace[statement.name]
+            if created is None or any(
+                namespace.get(base.id) is None
+                for base in statement.bases
+                if isinstance(base, ast.Name) and base.id != "object"
+            ):
+                rejected += created is None
+                continue
+            assert isinstance(created, type)
+            assert info.order_known, (path, statement.name)
+            ours = [
+                entry.node.name if isinstance(entry, ProjectSymbol) and isinstance(entry.node, ast.ClassDef) else "?"
+                for entry in info.chain
+                if not isinstance(entry, ExternalSymbol)
+            ]
+            truth = ["?" if cls.__name__ == "Made" else cls.__name__ for cls in created.__mro__[:-1]]
+            assert ours == truth, (path, statement.name)
+            checked += 1
+            unknown += "?" in truth
+    assert checked > 200 and rejected > 0 and unknown > 50
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("def __init__(self):\n    self.other = self.regex", False),
+        ("def __init__(self):\n    self.callbacks = [self.to_url]", False),
+        ("def __init__(self):\n    register(self.setup)\ndef setup(self):\n    pass", True),
+        ("def __init__(self):\n    self.mode = 1\nmode = property(lambda self: 0, configure)", True),
+        ("def __init__(self):\n    Base.__init__(self)", False),
+        ("def __init__(self):\n    mod.Base.__init__(self)", False),
+        ("def __init__(self):\n    super(Conv, self).__init__()", False),
+        ("def __init__(self):\n    Base().__init__(self)", True),
+        ("def __init__(self):\n    Base = Other\n    Base.__init__(self)", True),
+        ("def __init__(self):\n    Base.__init__(self, key=1)", True),
+        ("def __init__(self):\n    import helper as super\n    super(Conv, self).__init__()", True),
+        ("def __init__(self):\n    global super\n    super(Conv, self).__init__()", True),
+        (
+            "def __init__(self):\n    try:\n        pass\n    except Exception as super:\n        pass\n"
+            "    super(Conv, self).__init__()",
+            True,
+        ),
+        (
+            "def __init__(self, value):\n    match value:\n        case {**super}:\n            pass\n"
+            "    super(Conv, self).__init__()",
+            True,
+        ),
+        ("def __init__(self):\n    del self.regex", True),
+        ("def __init__(self):\n    vars(self)", True),
+        ("def __init__(self):\n    if self is None:\n        pass", True),
+        ('def __new__(cls, *args, **kwargs):\n    """Doc."""\n    return super().__new__(cls, *args, **kwargs)', False),
+        ("def __new__(cls, value):\n    return super().__new__(cls, value + 1)", True),
+        ("def __new__(cls):\n    made = super().__new__(cls)\n    return made", True),
+        ("def __new__():\n    return super().__new__()", True),
+        ("def __new__(cls, super):\n    return super().__new__(cls)", True),
+        ("__init__ = make()", True),
+    ],
+)
+def test_instance_may_set_follows_constructor_shapes(
+    make_project: Callable[[dict[str, str]], Path], body: str, expected: bool
+) -> None:
+    """생성 메서드 모양마다 만든 객체의 속성을 바꿀 수 있는지 판정한다(`instance_may_set`, 리뷰 S-B).
+
+    `self`는 속성 읽기·쓰기와 사슬 안 클래스로의 생성 메서드 위임(`mod.Base.__init__(self)` 포함)에만 쓸 수 있다.
+    사슬의 프로젝트 클래스가 함수·서술자일 수 있는 값으로 묶은 이름은 읽기(묶인 메서드)·쓰기(property 설정자)도 넘긴다.
+    위임 대상이 호출 결과이거나 함수 안에서 다시 묶은 이름이거나 키워드 인자를 받으면, 함수가 `super`를 묶으면(import·
+    `global`·`except … as`·`match` 포함) 객체를 넘긴다고 본다. `__new__`는 `return super().__new__(cls, …)`(나머지
+    인자는 이름) 하나만 그대로다.
+    """
+    member = "\n".join("    " + line for line in body.splitlines())
+    root = make_project(
+        {
+            "pkg/__init__.py": "",
+            "pkg/mod.py": "class Base:\n    pass\n",
+            "pkg/conv.py": "from pkg import mod\nfrom pkg.mod import Base\nclass Other:\n    pass\n"
+            f"class Conv(Base):\n    regex = '[0-9]+'\n{member}\n",
+        }
+    )
+    symbols = SymbolTable(Project.open(root.resolve()))
+    info = analyze_class(symbols, symbols.resolve_name("pkg/conv.py", "Conv"))
+    assert info is not None
+    assert classes_module.instance_may_set(symbols, info, "regex") is expected
+
+
+def test_class_body_values_are_remembered(
+    make_project: Callable[[dict[str, str]], Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """같은 클래스가 여러 등록의 사슬에 나와도 본문 판정(`class_body_values`)은 클래스마다 한 번이다.
+
+    등록마다 사슬의 모든 본문을 다시 걸어 깊이 30 사슬 6,000개를 등록한 프로젝트가 1.7배 느려졌다.
+    """
+    calls: list[str] = []
+    original = classes_module._body_values
+
+    def counting(node: ast.ClassDef) -> dict[str, ast.expr | None]:
+        calls.append(node.name)
+        return original(node)
+
+    monkeypatch.setattr(classes_module, "_body_values", counting)
+    depth = 20
+    views = "from django.views import View\nclass V0(View):\n    def get(self, request):\n        pass\n"
+    views += "".join(f"class V{i}(V{i - 1}):\n    name = {i}\n" for i in range(1, depth))
+    urls = "from django.urls import path\nfrom site_pkg import views\nurlpatterns = [\n"
+    urls += "".join(f'    path("v{i}/", views.V{i}.as_view()),\n' for i in range(depth)) + "]\n"
+    root = _project(make_project, {"site_pkg/views.py": views, "site_pkg/urls.py": urls})
+    assert len(routes_document(root)["facts"]) == depth  # type: ignore[arg-type]
+    assert sorted(calls) == sorted(f"V{i}" for i in range(depth))
 
 
 def test_generic_base_views_and_template_mixins(make_project: Callable[[dict[str, str]], Path]) -> None:
@@ -1160,8 +1668,11 @@ class C(A, B, Missing):
 
 def _reference_order(
     symbols: SymbolTable, symbol: ProjectSymbol, depth: int = 0, seen: frozenset[str] = frozenset()
-) -> list[ProjectSymbol | ExternalSymbol | None]:
-    """수정 전 `routes.classes._linearize`를 옮긴 오라클이다. 경로마다 기반 사슬을 다시 펴고 뒤에 다시 나온 것만 남긴다.
+) -> tuple[list[object], bool]:
+    """경로마다 기반 사슬을 다시 펴서 C3로 잇는 오라클이다(메모 없는 `routes.classes._Linearizer`).
+
+    병합에 실패하면 뒤에 다시 나온 것만 남긴 근사 순서와 False를 돌려준다. 해석하지 못한 기반(깊이 상한 포함)은 기반을
+    적은 자리(클래스 id, 순번)마다 다른 잎 `("?", id, 순번)`이다. 다시 묶지 않은 맨 `object`는 `builtins.object`다.
 
     Args:
         symbols: 이름 해석기.
@@ -1170,23 +1681,69 @@ def _reference_order(
         seen: 지금 경로의 조상 id.
 
     Returns:
-        클래스 목록(해석 실패는 None).
+        (클래스 목록(해석 실패는 자리 잎), C3로 정했는지).
     """
     if depth > classes_module.MAX_CLASS_DEPTH or symbol.id in seen:
-        return [None] if depth > classes_module.MAX_CLASS_DEPTH else []
+        return ([None] if depth > classes_module.MAX_CLASS_DEPTH else []), True
     node = symbol.node
     assert isinstance(node, ast.ClassDef)
-    order: list[ProjectSymbol | ExternalSymbol | None] = [symbol]
-    for base in node.bases:
+    bases: list[list[object]] = []
+    consistent = True
+    for index, base in enumerate(node.bases):
         resolved = symbols.resolve_expr(symbol.path, base)
+        if resolved is None and isinstance(base, ast.Name) and base.id == "object":
+            resolved = ExternalSymbol("builtins.object")
         if isinstance(resolved, ProjectSymbol) and isinstance(resolved.node, ast.ClassDef):
-            order.extend(_reference_order(symbols, resolved, depth + 1, seen | {symbol.id}))
-        elif isinstance(resolved, ExternalSymbol):
-            order.append(resolved)
+            order, valid = _reference_order(symbols, resolved, depth + 1, seen | {symbol.id})
+            bases.append([("?", symbol.id, index)] if order == [None] else order)
+            consistent = consistent and valid
         else:
-            order.append(None)
-    keys = [entry.id if isinstance(entry, ProjectSymbol) else getattr(entry, "dotted", None) for entry in order]
-    return [entry for index, entry in enumerate(order) if keys[index] is None or keys[index] not in keys[index + 1 :]]
+            bases.append([resolved if isinstance(resolved, ExternalSymbol) else ("?", symbol.id, index)])
+    heads = [order[0] for order in bases if order]
+    merged = _reference_c3([*bases, heads])
+    if merged is None:
+        flat = [symbol, *(entry for order in bases for entry in order)]
+        keys = [_reference_key(entry) for entry in flat]
+        return [entry for index, entry in enumerate(flat) if keys[index] not in keys[index + 1 :]], False
+    return [symbol, *merged], consistent
+
+
+def _reference_key(entry: object) -> object:
+    """오라클의 중복 판정 키다(해석 실패 잎은 그 자체).
+
+    Args:
+        entry: 클래스.
+
+    Returns:
+        키.
+    """
+    if isinstance(entry, ProjectSymbol):
+        return entry.id
+    return entry.dotted if isinstance(entry, ExternalSymbol) else entry
+
+
+def _reference_c3(sequences: list[list[object]]) -> list[object] | None:
+    """교과서 그대로의 C3 병합이다(어느 목록의 꼬리에도 없는 첫 머리를 고른다).
+
+    Args:
+        sequences: 병합할 목록.
+
+    Returns:
+        병합 결과, 실패하면 None.
+    """
+    pending = [list(sequence) for sequence in sequences if sequence]
+    merged: list[object] = []
+    while pending:
+        for sequence in pending:
+            key = _reference_key(sequence[0])
+            if not any(key in [_reference_key(entry) for entry in other[1:]] for other in pending):
+                break
+        else:
+            return None
+        merged.append(sequence[0])
+        pending = [other[1:] if _reference_key(other[0]) == key else other for other in pending]
+        pending = [other for other in pending if other]
+    return merged
 
 
 def _reference_info(symbols: SymbolTable, symbol: ProjectSymbol) -> ClassInfo:
@@ -1199,15 +1756,9 @@ def _reference_info(symbols: SymbolTable, symbol: ProjectSymbol) -> ClassInfo:
     Returns:
         분석 결과.
     """
-    info = ClassInfo(symbol=symbol)
-    for entry in _reference_order(symbols, symbol):
-        if isinstance(entry, ProjectSymbol):
-            classes_module._add_project(symbols, info, entry)
-        elif isinstance(entry, ExternalSymbol):
-            classes_module._add_external(info, entry.dotted)
-        else:
-            info.unknown_bases = True
-    return info
+    order, consistent = _reference_order(symbols, symbol)
+    chain = tuple(entry if isinstance(entry, (ProjectSymbol, ExternalSymbol)) else None for entry in order)
+    return classes_module.info_from_chain(symbols, symbol, chain, consistent)
 
 
 def _random_hierarchy(random: Random) -> str:
@@ -1252,7 +1803,7 @@ def _module_classes(symbols: SymbolTable) -> list[ProjectSymbol]:
 
 
 def test_class_analysis_matches_the_path_by_path_reference(make_project: Callable[[dict[str, str]], Path]) -> None:
-    """상속 사슬을 (클래스, 깊이)마다 한 번 펴도 경로마다 다시 펴던 구현과 같은 분석 결과다.
+    """상속 사슬을 (클래스, 깊이)마다 한 번 펴도 경로마다 다시 펴 C3로 잇는 오라클과 같은 사슬·분석 결과다.
 
     다이아몬드·순환(자기 자신, 같은 깊이에서 경로마다 갈리는 순환, 깊이 상한을 넘는 순환)·깊이 절단·모르는 기반이 섞인
     무작위 계층과 손으로 고른 계층의 모든 모듈 수준 클래스를 비교한다. 클래스마다 새로 분석하므로 앞선 분석의 메모가
@@ -1266,7 +1817,12 @@ def test_class_analysis_matches_the_path_by_path_reference(make_project: Callabl
     found = _module_classes(symbols)
     assert len(found) > 800
     for symbol in found:
-        assert analyze_class(symbols, symbol) == _reference_info(symbols, symbol), symbol.id
+        info = analyze_class(symbols, symbol)
+        reference = _reference_info(symbols, symbol)
+        assert info == reference, symbol.id
+        assert info is not None and (info.chain, info.order_known) == (reference.chain, reference.order_known), (
+            symbol.id
+        )
 
 
 def test_class_lattice_resolves_each_class_once(
