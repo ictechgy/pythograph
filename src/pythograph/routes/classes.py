@@ -42,6 +42,32 @@ _FrameworkClass = tuple[str, frozenset[str]]
 #: 펼친 상속 사슬의 항목: 프로젝트 클래스, 외부 클래스, 해석 실패(None).
 _Entry = ProjectSymbol | ExternalSymbol | None
 
+
+@dataclass(frozen=True)
+class _Unresolved:
+    """사슬을 펴는 동안 해석하지 못한 기반 하나를 가리키는 표식(밖으로는 None이 된다).
+
+    해석하지 못한 기반은 서로 다른 클래스일 수 있으므로(`class B(make())`와 `class M(object)`의 기반) C3 병합에서
+    기반을 적은 자리(클래스 id, 기반 순번)마다 다른 클래스로 본다. 같은 자리는 기억한 사슬을 다시 써도 같은 표식이다.
+
+    Attributes:
+        owner: 기반을 적은 클래스 id(깊이·다시 펴는 상한으로 멈춘 시작 클래스는 빈 문자열).
+        index: 기반 순번.
+    """
+
+    owner: str
+    index: int
+
+
+#: 사슬을 펴는 동안의 항목이다(해석 실패는 자리마다 다른 `_Unresolved`).
+_Item = ProjectSymbol | ExternalSymbol | _Unresolved
+
+#: 이름 해석기가 풀지 않는 내장 기반 이름과 그 외부 점 경로다(다시 묶지 않았을 때만).
+_BUILTIN_BASES = {"object": "builtins.object"}
+
+#: 첨자로 적어도(`Generic[T]`) `__mro_entries__`가 그 클래스 자신을 돌려주는 외부 기반이다.
+_SUBSCRIPTED_BASES = frozenset({"typing.Generic"})
+
 #: 클래스 속성 하나의 묶음: (정의한 모듈 경로, 값 식). 값을 정적으로 읽을 수 없게 묶였으면 값 식이 None이다.
 AttributeBinding = tuple[str, ast.expr | None]
 
@@ -278,7 +304,7 @@ def analyze_class(symbols: SymbolTable, symbol: Symbol | None) -> ClassInfo | No
     if not isinstance(symbol, ProjectSymbol) or not isinstance(symbol.node, ast.ClassDef):
         return None
     order = _Linearizer(symbols).order(symbol)
-    return info_from_chain(symbols, symbol, order.entries, order.consistent)
+    return info_from_chain(symbols, symbol, order.public(), order.consistent)
 
 
 def info_from_chain(
@@ -309,7 +335,7 @@ def info_from_chain(
         if isinstance(entry, ProjectSymbol):
             _add_project(symbols, info, entry, shadowed)
         elif isinstance(entry, ExternalSymbol):
-            _add_external(info, entry.dotted)
+            _add_external(info, entry.dotted, shadowed)
             shadowed = shadowed or shadows_attributes(entry.dotted)
         else:
             info.unknown_bases = True
@@ -344,20 +370,29 @@ class _Order:
     때만 결과를 다시 쓴다.
 
     Attributes:
-        entries: 펼친 클래스 목록(해석 실패는 None).
+        entries: 펼친 클래스 목록(해석 실패는 자리마다 다른 `_Unresolved`).
         checked: 펼치며 순환 가드를 확인한 클래스 id.
         skipped: checked 중 이 단계 바깥(조상)이라 건너뛴 id.
         consistent: 이 단계와 그 아래 모든 단계의 C3 병합이 성공했는지.
     """
 
-    entries: tuple[_Entry, ...]
+    entries: tuple[_Item, ...]
     checked: frozenset[str] = frozenset()
     skipped: frozenset[str] = frozenset()
     consistent: bool = True
 
+    def public(self) -> tuple[_Entry, ...]:
+        """해석 실패 표식을 None으로 바꾼 사슬을 돌려준다(`ClassInfo.chain` 모양).
 
-#: 해석 실패 하나로 끝나는 펼침이다(깊이 상한을 넘었거나 다시 펴는 상한을 넘었다).
-_UNKNOWN_ORDER = _Order((None,))
+        Returns:
+            클래스 목록(해석 실패는 None).
+        """
+        return tuple(None if isinstance(entry, _Unresolved) else entry for entry in self.entries)
+
+
+#: 해석 실패 하나로 끝나는 펼침이다(깊이 상한을 넘었거나 다시 펴는 상한을 넘었다). 기반 자리에서 쓰면 그 자리의
+#: 표식으로 바꾼다(`_Linearizer._base`).
+_UNKNOWN_ORDER = _Order((_Unresolved("", -1),))
 
 #: 이름 해석기 → (클래스, 깊이) → 펼친 결과다. 한 추출의 여러 `analyze_class` 호출이 함께 쓴다(약한 참조).
 _ORDERS: weakref.WeakKeyDictionary[SymbolTable, dict[tuple[ProjectSymbol, int], _Order]] = weakref.WeakKeyDictionary()
@@ -466,26 +501,70 @@ class _Linearizer:
         parts = [_Order((symbol,), frozenset({symbol.id}))]
         self._active.add(symbol.id)
         try:
-            parts += [self._base(symbol, base, depth) for base in node.bases]
+            parts += [self._base(symbol, index, base, depth) for index, base in enumerate(node.bases)]
         finally:
             self._active.discard(symbol.id)
         return _joined(parts, symbol.id)
 
-    def _base(self, symbol: ProjectSymbol, base: ast.expr, depth: int) -> _Order:
-        """기반 식 하나를 펼친다: 프로젝트 클래스면 그 사슬, 외부 클래스면 그것 하나, 모르면 해석 실패 하나.
+    def _base(self, symbol: ProjectSymbol, index: int, base: ast.expr, depth: int) -> _Order:
+        """기반 식 하나를 펼친다: 프로젝트 클래스면 그 사슬, 외부 클래스면 그것 하나, 모르면 그 자리의 해석 실패 하나.
 
         Args:
             symbol: 기반을 적은 클래스.
+            index: 기반 순번.
             base: 기반 식.
             depth: 기반을 적은 클래스의 깊이.
 
         Returns:
             펼친 결과.
         """
-        resolved = self.symbols.resolve_expr(symbol.path, base)
+        resolved = self._resolve_base(symbol.path, base)
         if isinstance(resolved, ProjectSymbol) and isinstance(resolved.node, ast.ClassDef):
-            return self._linearize(resolved, depth + 1)
-        return _Order((resolved if isinstance(resolved, ExternalSymbol) else None,))
+            order = self._linearize(resolved, depth + 1)
+            return _Order((_Unresolved(symbol.id, index),)) if order is _UNKNOWN_ORDER else order
+        if isinstance(resolved, ExternalSymbol):
+            return _Order((resolved,))
+        return _Order((_Unresolved(symbol.id, index),))
+
+    def _resolve_base(self, path: str, base: ast.expr) -> Symbol | None:
+        """기반 식을 푼다. 모듈이 묶지 않은 맨 `object`는 `builtins.object`, `Generic[T]`는 `typing.Generic`이다.
+
+        Args:
+            path: 기반을 적은 모듈 경로.
+            base: 기반 식.
+
+        Returns:
+            해석 결과, 모르면 None.
+        """
+        if isinstance(base, ast.Subscript):
+            value = self.symbols.resolve_expr(path, base.value)
+            return value if isinstance(value, ExternalSymbol) and value.dotted in _SUBSCRIPTED_BASES else None
+        if isinstance(base, ast.Name) and base.id in _BUILTIN_BASES and _unbound_builtin(self.symbols, path, base.id):
+            return ExternalSymbol(_BUILTIN_BASES[base.id])
+        return self.symbols.resolve_expr(path, base)
+
+
+def _unbound_builtin(symbols: SymbolTable, path: str, name: str) -> bool:
+    """모듈 수준 이름이 내장 이름 그대로인지 본다.
+
+    모듈이 그 이름을 어떻게든 묶지 않고(조건부 대입·반복 변수·`global` 선언·이름공간 쓰기 포함, `ModuleIndex.rebound`),
+    `*` import가 가리지 않아야 한다. 읽지 못한 모듈이면 모른다.
+
+    Args:
+        symbols: 이름 해석기.
+        path: 이름을 쓰는 모듈의 경로.
+        name: 이름.
+
+    Returns:
+        내장 이름 그대로면 True.
+    """
+    index = symbols.index(path)
+    return (
+        index is not None
+        and symbols.resolve_name(path, name) is None
+        and not index.rebound(name)
+        and not symbols.star_blocked(path, name)
+    )
 
 
 def _joined(parts: list[_Order], own: str) -> _Order:
@@ -513,7 +592,7 @@ def _joined(parts: list[_Order], own: str) -> _Order:
     return _Order(tuple(entries), checked, skipped, consistent)
 
 
-def _merged_bases(bases: list[list[_Entry]]) -> list[_Entry] | None:
+def _merged_bases(bases: list[list[_Item]]) -> list[_Item] | None:
     """기반 사슬들을 C3로 병합한다. 기반이 하나이거나 기반 사슬끼리 겹치는 클래스가 없으면 차례로 이은 것과 같다.
 
     Args:
@@ -529,8 +608,8 @@ def _merged_bases(bases: list[list[_Entry]]) -> list[_Entry] | None:
     return flat if len(set(keys)) == len(keys) else _c3_merge([*bases, _heads(bases)])
 
 
-def _heads(bases: list[list[_Entry]]) -> list[_Entry]:
-    """C3 병합의 기반 목록을 만든다. 해석 실패는 서로 다른 모르는 클래스일 수 있어 마지막 하나만 남긴다.
+def _heads(bases: list[list[_Item]]) -> list[_Item]:
+    """C3 병합의 기반 목록을 만든다(해석 실패는 자리마다 다른 클래스다).
 
     같은 클래스를 두 번 적은 기반(`class E(C, D, C)`)은 그대로 두어 병합이 실패한다(파이썬도 TypeError다).
 
@@ -540,15 +619,13 @@ def _heads(bases: list[list[_Entry]]) -> list[_Entry]:
     Returns:
         기반 목록.
     """
-    heads = [sequence[0] for sequence in bases if sequence]
-    last_unknown = max((index for index, head in enumerate(heads) if head is None), default=-1)
-    return [head for index, head in enumerate(heads) if head is not None or index == last_unknown]
+    return [sequence[0] for sequence in bases if sequence]
 
 
-def _c3_merge(sequences: list[list[_Entry]]) -> list[_Entry] | None:
+def _c3_merge(sequences: list[list[_Item]]) -> list[_Item] | None:
     """C3 병합: 어느 목록의 꼬리에도 없는 첫 머리를 차례로 고른다. 고를 머리가 없으면 None이다.
 
-    해석 실패(None)는 하나의 잎으로 본다. 꼬리 등장 수를 세어 두고 머리가 바뀔 때만 고쳐 목록 길이 합 × 목록 수에
+    해석 실패는 자리마다 다른 잎이다. 꼬리 등장 수를 세어 두고 머리가 바뀔 때만 고쳐 목록 길이 합 × 목록 수에
     끝난다.
 
     Args:
@@ -558,13 +635,13 @@ def _c3_merge(sequences: list[list[_Entry]]) -> list[_Entry] | None:
         병합한 목록, 병합할 수 없으면 None.
     """
     pending = [sequence for sequence in sequences if sequence]
-    tails: dict[str | None, int] = {}
+    tails: dict[str, int] = {}
     for sequence in pending:
         for entry in sequence[1:]:
             key = _class_key(entry)
             tails[key] = tails.get(key, 0) + 1
     positions = [0] * len(pending)
-    merged: list[_Entry] = []
+    merged: list[_Item] = []
     while True:
         alive = [index for index, sequence in enumerate(pending) if positions[index] < len(sequence)]
         if not alive:
@@ -583,11 +660,11 @@ def _c3_merge(sequences: list[list[_Entry]]) -> list[_Entry] | None:
                     tails[_class_key(sequence[positions[index]])] -= 1
 
 
-def _keep_last(order: list[_Entry]) -> list[_Entry]:
-    """같은 클래스가 여러 번 나오면 마지막 위치만 남긴다. 해석 실패(None)도 마지막 하나만 남긴다.
+def _keep_last(order: list[_Item]) -> list[_Item]:
+    """같은 클래스가 여러 번 나오면 마지막 위치만 남긴다(C3 병합에 실패한 근사 순서).
 
-    `analyze_class`는 None을 만나면 표식(`unknown_bases`)만 켜므로 None의 개수·위치는 결과를 바꾸지 않는다. None을 모두
-    남기면 해석 실패가 있는 다이아몬드 격자에서 단계마다 두 배로 불어난다. 뒤에서부터 한 번 훑어 길이에 선형이다.
+    해석 실패는 기반 자리마다 하나라 다이아몬드 격자에서도 자리 수 이상으로 불어나지 않는다. 뒤에서부터 한 번 훑어
+    길이에 선형이다.
 
     Args:
         order: 펼친 목록.
@@ -595,8 +672,8 @@ def _keep_last(order: list[_Entry]) -> list[_Entry]:
     Returns:
         정리한 목록.
     """
-    seen: set[str | None] = set()
-    kept: list[_Entry] = []
+    seen: set[str] = set()
+    kept: list[_Item] = []
     for entry in reversed(order):
         key = _class_key(entry)
         if key not in seen:
@@ -606,28 +683,30 @@ def _keep_last(order: list[_Entry]) -> list[_Entry]:
     return kept
 
 
-def _class_key(entry: ProjectSymbol | ExternalSymbol | None) -> str | None:
-    """중복 판정용 키를 만든다.
+def _class_key(entry: _Item) -> str:
+    """중복 판정용 키를 만든다(해석 실패는 기반 자리마다 다른 키).
 
     Args:
         entry: 클래스.
 
     Returns:
-        키 또는 None.
+        키.
     """
     if isinstance(entry, ProjectSymbol):
         return entry.id
     if isinstance(entry, ExternalSymbol):
         return entry.dotted
-    return None
+    return f"?{entry.owner}#{entry.index}"
 
 
-def _add_external(info: ClassInfo, dotted: str) -> None:
+def _add_external(info: ClassInfo, dotted: str, shadowed: bool = False) -> None:
     """외부 기반 클래스의 이름을 표에서 더한다. 표에 없으면 확정 불가로 표시한다.
 
     Args:
         info: 채울 결과.
         dotted: 외부 점 경로.
+        shadowed: 사슬에서 이 클래스 앞에 속성을 가릴 수 있는 외부 클래스·해석 실패가 있는지(그러면 표의 속성 값도
+            모른다).
     """
     if dotted in TRANSPARENT_MIXINS:
         return
@@ -641,7 +720,7 @@ def _add_external(info: ClassInfo, dotted: str) -> None:
     methods = FRAMEWORK_HTTP_METHOD_NAMES.get(dotted)
     if methods is not None and NAMESPACE_WRITES not in info.attributes:
         value = ast.List(elts=[ast.Constant(method) for method in methods], ctx=ast.Load())
-        info.attributes.setdefault("http_method_names", (dotted, value))
+        info.attributes.setdefault("http_method_names", (dotted, None if shadowed else value))
 
 
 def _add_project(symbols: SymbolTable, info: ClassInfo, symbol: ProjectSymbol, shadowed: bool = False) -> None:
@@ -848,7 +927,7 @@ def class_chain(symbols: SymbolTable, symbol: ProjectSymbol) -> tuple[_Entry, ..
     Returns:
         클래스 목록(외부 클래스는 `ExternalSymbol`, 해석 실패는 None).
     """
-    return _Linearizer(symbols).order(symbol).entries
+    return _Linearizer(symbols).order(symbol).public()
 
 
 def own_assignment(node: ast.ClassDef, name: str) -> ast.expr | None:
@@ -881,23 +960,28 @@ _DYNAMIC_WRITERS = frozenset(
 )
 
 
-def instance_may_set(info: ClassInfo, name: str) -> bool:
+def instance_may_set(symbols: SymbolTable, info: ClassInfo, name: str) -> bool:
     """사슬의 프로젝트 클래스가 클래스 본문 맨 위 묶음 밖에서 속성 `name`의 값을 바꿀 수 있는지 본다.
 
     프레임워크는 만든 객체의 속성을 읽는다(Django `register_converter`의 `converter.regex`, Werkzeug의
     `convobj.regex`·`convobj.part_isolating`). 다음이면 바꿀 수 있다고 본다: 클래스 장식자·클래스 키워드(메타클래스
     등), 이름공간 쓰기, `__getattribute__` 정의, 기반 프로젝트 클래스의 `__init_subclass__`(등록한 클래스 자신의 훅은
-    그 하위 클래스에만 돈다), 그 속성을 쓰거나 `setattr`·`__dict__`·`exec`를 쓰거나 첫 매개변수(`self`)를 다른 호출에
-    넘기거나 그 메서드를 부르는(`super().__init__`·`Base.__init__(self, …)` 위임은 제외) `__init__`·`__new__`, 맨 위
-    함수 정의가 아닌 방법으로 묶은 생성 메서드.
+    그 하위 클래스에만 돈다), 맨 위 함수 정의가 아닌 방법으로 묶은 생성 메서드, `return super().__new__(cls, …)` 위임이
+    아닌 `__new__`(다른 객체를 돌려줄 수 있다), 그 속성이나 `__class__`를 쓰거나 `setattr`·`__dict__`·`exec`를 쓰거나
+    첫 매개변수(`self`)를 다른 호출에 넘기거나 그 메서드를 부르는 `__init__`. 넘겨도 되는 호출은 사슬 안 클래스로의
+    생성 메서드 위임(`super().__init__(…)`, `super(<사슬 클래스>, self)`, `<사슬 클래스>.__init__(self, …)`)뿐이다
+    (사슬 밖 클래스의 `Helper.__init__(self)`는 그 클래스가 속성을 쓸 수 있다).
 
     Args:
+        symbols: 이름 해석기.
         info: 클래스 분석 결과.
         name: 속성 이름.
 
     Returns:
         바꿀 수 있으면 True.
     """
+    chain = frozenset(_class_key(entry) for entry in info.chain if entry is not None)
+    members = _active_members(info.chain)
     for position, entry in enumerate(info.chain):
         if not isinstance(entry, ProjectSymbol) or not isinstance(entry.node, ast.ClassDef):
             continue
@@ -912,9 +996,46 @@ def instance_may_set(info: ClassInfo, name: str) -> bool:
             if constructor not in values:
                 continue
             function = _own_function(node, constructor)
-            if constructor in irregular or function is None or _may_write(function, name):
+            if constructor in irregular or function is None:
+                return True
+            context = _Constructor(symbols, entry.path, function, chain, members, _local_names(function))
+            if constructor == "__new__" and not _delegates_new(context):
+                return True
+            if constructor == "__init__" and _may_write(context, name):
                 return True
     return False
+
+
+@dataclass(frozen=True)
+class _Constructor:
+    """판정할 생성 메서드와 그 문맥.
+
+    Attributes:
+        symbols: 이름 해석기.
+        path: 정의한 모듈 경로.
+        function: `__init__`·`__new__` 정의.
+        chain: 사슬 안 클래스의 중복 판정 키(`_class_key`).
+        members: 사슬의 프로젝트 클래스가 함수·서술자일 수 있는 값으로 묶은 이름(`_active_members`).
+        local: 함수 안(안쪽 정의 포함)에서 묶은 이름(`_local_names`).
+    """
+
+    symbols: SymbolTable
+    path: str
+    function: ast.FunctionDef | ast.AsyncFunctionDef
+    chain: frozenset[str]
+    members: frozenset[str]
+    local: frozenset[str]
+
+    def builtin(self, name: str) -> bool:
+        """이름이 이 함수에서 내장 이름 그대로인지 본다(함수와 모듈이 묶지 않았다).
+
+        Args:
+            name: 이름.
+
+        Returns:
+            내장 이름이면 True.
+        """
+        return name not in self.local and _unbound_builtin(self.symbols, self.path, name)
 
 
 def _own_function(node: ast.ClassDef, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
@@ -934,51 +1055,246 @@ def _own_function(node: ast.ClassDef, name: str) -> ast.FunctionDef | ast.AsyncF
     return found
 
 
-def _may_write(function: ast.FunctionDef | ast.AsyncFunctionDef, name: str) -> bool:
-    """생성 메서드가 만든 객체의 속성 `name`을 쓸 수 있는지 본다(안쪽 정의 포함, 넓게 잡는다).
+#: 읽거나 써도 코드를 실행하지 않는(서술자가 될 수 없는) 클래스 본문 값 식이다.
+_PLAIN_VALUES = (ast.Constant, ast.JoinedStr, ast.List, ast.Tuple, ast.Set, ast.Dict)
+
+
+def _active_members(chain: tuple[_Entry, ...]) -> frozenset[str]:
+    """사슬의 프로젝트 클래스 본문이 함수·서술자일 수 있는 값으로 묶은 이름을 모은다.
+
+    그 이름을 객체에서 읽으면 묶인 메서드가 나오고(`register(self.setup)`), 읽거나 쓰면 property 같은 서술자의 코드가
+    객체를 받아 돈다. 리터럴 값(`regex = "[0-9]+"`)만 아니라고 본다.
 
     Args:
-        function: `__init__`·`__new__` 정의.
+        chain: 클래스 사슬.
+
+    Returns:
+        이름 집합.
+    """
+    return frozenset(
+        name
+        for entry in chain
+        if isinstance(entry, ProjectSymbol) and isinstance(entry.node, ast.ClassDef)
+        for name, value in class_body_values(entry.node).items()
+        if not isinstance(value, _PLAIN_VALUES)
+    )
+
+
+def _local_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+    """함수 안(안쪽 정의 포함, 넓게 잡는다)에서 묶거나 `global`·`nonlocal`로 선언한 이름을 모은다.
+
+    Args:
+        function: 함수 정의.
+
+    Returns:
+        이름 집합.
+    """
+    names: set[str] = set()
+    for node in ast.walk(function):
+        if isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node is not function:
+            names.add(node.name)
+        elif isinstance(node, ast.alias):
+            names.add(node.asname or node.name.split(".")[0])
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+    return frozenset(names)
+
+
+def _first_parameter(function: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+    """함수의 첫 위치 매개변수 이름을 돌려준다.
+
+    Args:
+        function: 함수 정의.
+
+    Returns:
+        이름, 없으면 None.
+    """
+    arguments = [*function.args.posonlyargs, *function.args.args]
+    return arguments[0].arg if arguments else None
+
+
+def _delegates_new(constructor: _Constructor) -> bool:
+    """`__new__`가 `return super().__new__(cls, …)` 하나뿐인 위임인지 본다(문서 문자열은 건너뛴다).
+
+    Args:
+        constructor: `__new__` 정의와 문맥.
+
+    Returns:
+        위임이면 True.
+    """
+    function = constructor.function
+    body = function.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        body = body[1:]
+    own = _first_parameter(function)
+    if len(body) != 1 or not isinstance(body[0], ast.Return) or own is None:
+        return False
+    call = body[0].value
+    return (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == "__new__"
+        and _is_super_call(constructor, call.func.value)
+        and bool(call.args)
+        and isinstance(call.args[0], ast.Name)
+        and call.args[0].id == own
+        and all(_plain_argument(argument) for argument in [*call.args[1:], *(item.value for item in call.keywords)])
+    )
+
+
+def _plain_argument(node: ast.expr) -> bool:
+    """인자가 이름이나 이름을 푼 것(`*args`)인지 본다.
+
+    Args:
+        node: 인자 식.
+
+    Returns:
+        그렇다면 True.
+    """
+    return isinstance(node.value if isinstance(node, ast.Starred) else node, ast.Name)
+
+
+def _is_super_call(constructor: _Constructor, node: ast.expr) -> bool:
+    """식이 인자 없는 내장 `super()` 호출인지 본다.
+
+    Args:
+        constructor: 식이 있는 생성 메서드와 문맥(`super`를 다시 묶으면 내장이 아니다).
+        node: 식.
+
+    Returns:
+        그렇다면 True.
+    """
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "super"
+        and not node.args
+        and not node.keywords
+        and constructor.builtin("super")
+    )
+
+
+def _may_write(constructor: _Constructor, name: str) -> bool:
+    """생성 메서드가 만든 객체의 속성 `name`을 쓸 수 있는지 본다(안쪽 정의 포함, 넓게 잡는다).
+
+    어떤 객체든 그 속성·`__class__`를 쓰거나 지우면, 이름을 계산해 쓰거나 코드를 실행할 수 있는 이름을 쓰면, 만든
+    객체가 빠져나가면(`_escapes`) 쓸 수 있다고 본다.
+
+    Args:
+        constructor: 생성 메서드와 문맥.
         name: 속성 이름.
 
     Returns:
         쓸 수 있으면 True.
     """
-    arguments = [*function.args.posonlyargs, *function.args.args]
-    own = arguments[0].arg if arguments else None
+    function = constructor.function
+    own = _first_parameter(function)
+    parents = {child: node for node in ast.walk(function) for child in ast.iter_child_nodes(node)}
     for node in ast.walk(function):
         if isinstance(node, ast.Attribute) and (
-            (node.attr == name and isinstance(node.ctx, (ast.Store, ast.Del))) or node.attr in _DYNAMIC_WRITERS
+            (node.attr in (name, "__class__") and isinstance(node.ctx, (ast.Store, ast.Del)))
+            or node.attr in _DYNAMIC_WRITERS
         ):
             return True
         if isinstance(node, ast.Name) and node.id in _DYNAMIC_WRITERS:
             return True
-        if isinstance(node, ast.Call) and own is not None and _passes_instance(node, own):
+        if isinstance(node, ast.Name) and node.id == own and _escapes(constructor, node, parents):
+            return True
+        if _builtin_super(constructor, node) and not _constructor_lookup(parents.get(node)):
             return True
     return False
 
 
-def _passes_instance(call: ast.Call, own: str) -> bool:
-    """호출이 만든 객체를 다른 코드에 넘기는지 본다(`self.setup()`, `configure(self)`).
+def _escapes(constructor: _Constructor, node: ast.Name, parents: dict[ast.AST, ast.AST]) -> bool:
+    """첫 매개변수(`self`)를 쓴 자리가 만든 객체를 다른 코드에 넘기는지 본다.
 
-    `super().__init__(…)`·`Base.__init__(self, …)` 같은 생성 메서드 위임은 넘기지 않는 것으로 본다(사슬의 프로젝트
-    생성 메서드는 따로 보고, Werkzeug 기반의 생성 메서드는 호출자가 따로 본다).
+    넘기지 않는 자리는 사슬의 프로젝트 클래스가 함수·서술자일 수 있는 값으로 묶지 않은 속성의 읽기·쓰기(`self.x`,
+    `self.x = …`; 쓴 속성 이름은 `_may_write`가 따로 본다)와 사슬 안 클래스로의 생성 메서드 위임
+    (`<사슬 클래스>.__init__(self, …)`, `super(<사슬 클래스>, self)`)뿐이다. 메서드 호출(`self.setup()`), 묶인 메서드
+    읽기(`register(self.setup)`), property 같은 서술자 읽기·쓰기, 다른 호출의 인자(`configure(self)`, 사슬 밖
+    `Helper.__init__(self)`), 다른 이름에 묶기(`me = self`), 목록·람다·비교 등 그 밖의 자리는 모두 넘긴다고 본다.
 
     Args:
-        call: 호출 식.
-        own: 첫 매개변수 이름.
+        constructor: 생성 메서드와 문맥.
+        node: 첫 매개변수 이름을 쓴 자리.
+        parents: 함수 안 노드 → 부모 노드.
 
     Returns:
         넘기면 True.
     """
-    func = call.func
-    if isinstance(func, ast.Attribute) and func.attr in _CONSTRUCTORS:
-        return False
-    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == own:
+    parent = parents.get(node)
+    if isinstance(parent, ast.Attribute):
+        call = parents.get(parent)
+        return (isinstance(call, ast.Call) and call.func is parent) or parent.attr in constructor.members
+    if not isinstance(parent, ast.Call) or parent.keywords:
         return True
-    values = [*call.args, *(keyword.value for keyword in call.keywords)]
-    values = [value.value if isinstance(value, ast.Starred) else value for value in values]
-    return any(isinstance(value, ast.Name) and value.id == own for value in values)
+    func = parent.func
+    if _builtin_super(constructor, parent):
+        return not (len(parent.args) == 2 and parent.args[1] is node and _in_chain(constructor, parent.args[0]))
+    if isinstance(func, ast.Attribute) and func.attr in _CONSTRUCTORS and parent.args and parent.args[0] is node:
+        return not _in_chain(constructor, func.value)
+    return True
+
+
+def _builtin_super(constructor: _Constructor, node: ast.AST) -> bool:
+    """노드가 내장 `super(…)` 호출인지 본다(인자 수는 묻지 않는다).
+
+    Args:
+        constructor: 생성 메서드와 문맥.
+        node: 노드.
+
+    Returns:
+        그렇다면 True.
+    """
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "super"
+        and constructor.builtin("super")
+    )
+
+
+def _constructor_lookup(node: ast.AST | None) -> bool:
+    """노드가 생성 메서드 이름을 읽는 속성 접근(`….__init__`, `….__new__`)인지 본다.
+
+    `super(…)` 결과는 만든 객체에 묶인 대리자라 그 밖의 속성(`super().setup()`)은 객체를 그 메서드에 넘긴다.
+
+    Args:
+        node: `super(…)` 호출의 부모 노드.
+
+    Returns:
+        그렇다면 True.
+    """
+    return isinstance(node, ast.Attribute) and node.attr in _CONSTRUCTORS and isinstance(node.ctx, ast.Load)
+
+
+def _in_chain(constructor: _Constructor, node: ast.expr) -> bool:
+    """식이 사슬 안 클래스로 풀리는지 본다(함수 안에서 다시 묶은 이름은 풀지 않는다).
+
+    Args:
+        constructor: 생성 메서드와 문맥.
+        node: 식.
+
+    Returns:
+        사슬 안 클래스면 True.
+    """
+    if not isinstance(node, (ast.Name, ast.Attribute)):
+        return False
+    root: ast.expr = node
+    while isinstance(root, ast.Attribute):
+        root = root.value
+    if not isinstance(root, ast.Name) or root.id in constructor.local:
+        return False
+    resolved = constructor.symbols.resolve_expr(constructor.path, node)
+    return isinstance(resolved, (ProjectSymbol, ExternalSymbol)) and _class_key(resolved) in constructor.chain
 
 
 def class_attribute(info: ClassInfo, name: str) -> AttributeBinding | None:

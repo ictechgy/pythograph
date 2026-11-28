@@ -929,7 +929,8 @@ def class_regex(evaluator: Evaluator, info: ClassInfo) -> str | None:
     """분석한 변환기 클래스의 `regex`를 문자열로 평가한다.
 
     프레임워크는 만든 변환기 객체의 `regex`를 읽으므로 사슬의 프로젝트 클래스가 본문 밖에서 그 값을 바꿀 수 있으면
-    (`instance_may_set`: 생성 메서드의 `self.regex = …`, 장식자, 기반 훅 등) 읽지 않는다.
+    (`instance_may_set`: 생성 메서드의 `self.regex = …`, 장식자, 기반 훅 등) 읽지 않는다. 사슬에 해석하지 못한 기반이
+    있어도 읽지 않는다(그 기반은 프로젝트 클래스의 하위 클래스일 수 있어 C3에서 어디에 오는지 모른다).
 
     Args:
         evaluator: 상수 평가기.
@@ -939,7 +940,7 @@ def class_regex(evaluator: Evaluator, info: ClassInfo) -> str | None:
         정규식 문자열, 묶지 않았거나 읽지 못하면 None.
     """
     found = class_attribute(info, "regex")
-    if found is None or found[1] is None or instance_may_set(info, "regex"):
+    if found is None or found[1] is None or None in info.chain or instance_may_set(evaluator.symbols, info, "regex"):
         return None
     module_path, value = found
     return evaluator.string(module_path, value)

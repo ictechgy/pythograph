@@ -135,16 +135,21 @@
   다시 대입한 viewset의 `/t/{}/`(실제는 `/t/{}/{}/`), 다이아몬드 계층에서 실제 MRO가 아닌 클래스의 값, `class V(View, M)`처럼
   앞선 프레임워크 클래스가 가리는 믹스인 값(GET만 내고 POST·DELETE를 한계 없이 뺐다), `class A(PathConverter, M)`·
   `UnicodeConverter`·`AnyConverter` 하위 클래스처럼 Werkzeug 기반이 정하는 `regex` 대신 클래스 `regex`로 낸 템플릿·제약. 이제
-  사슬을 파이썬처럼 C3로 펴고(모순 계층은 모든 속성을 모른다), 그 이름을 묶은 첫 프로젝트 클래스 앞에 투명하지 않은 외부
-  클래스나 해석하지 못한 기반이 있으면 모르며, 한 본문에서는 그 이름을 묶는 마지막 맨 위 문장이 값을 정한다(`routes/classes.py`
-  `class_body_values`, 규칙은 `docs/HTTP-ROUTES.md`). 그 문장이 블록 안 대입·누적 대입·`del`·풀어 쓰는 대입·바다코끼리(람다
-  기본값·주석 안 포함)·import이거나 이름을 `global`로 선언했거나 값이 본문이 묶는 이름을 읽거나(`PATTERN = …; regex = PATTERN`,
-  전에는 모듈 상수로 평가했다) 본문이 `vars()`·`locals()`·`exec`·`eval`·`sys._getframe()`을 부르면 값을 모른다. 변환기
-  `regex`는 클래스 장식자·메타클래스·기반 `__init_subclass__`·`self.regex`를 바꿀 수 있는 생성 메서드가 있거나, Werkzeug 밖
-  기반이나 인스턴스마다 `regex`를 정하는 Werkzeug 변환기가 사슬에 있어도 모른다. 모르면 뷰는 `ANY`와 템플릿 스코프의
-  `route-coverage:`, DRF 등록은 "lookup settings that are not literal" `route-coverage:`, 변환기 규칙은 dynamic이다. 앞 블록의
-  묶음 뒤에 맨 위 대입이 오면 그 대입의 값이다. 본문 밖 속성 쓰기, `http_method_names`·lookup 속성을 쓰는 프로젝트 클래스
-  장식자·기반 훅·메타클래스, 생성 메서드가 쓰는 `self.http_method_names`는 전처럼 보지 않는다.
+  사슬을 파이썬처럼 C3로 펴고(모순 계층은 모든 속성을 모른다. 해석하지 못한 기반은 기반을 적은 자리마다 다른 클래스이고, 모듈이
+  묶지 않은 맨 `object`는 `builtins.object`, `Generic[T]`는 `typing.Generic`이다), 그 이름을 묶은 첫 프로젝트 클래스나 표의
+  프레임워크 값(`LogoutView.http_method_names`) 앞에 투명하지 않은 외부 클래스나 해석하지 못한 기반이 있으면 모르며, 한
+  본문에서는 그 이름을 묶는 마지막 맨 위 문장이 값을 정한다(`routes/classes.py` `class_body_values`, 규칙은
+  `docs/HTTP-ROUTES.md`). 그 문장이 블록 안 대입·누적 대입·`del`·풀어 쓰는 대입·바다코끼리(람다 기본값·주석 안
+  포함)·import이거나 이름을 `global`로 선언했거나 값이 본문이 묶는 이름을 읽거나(`PATTERN = …; regex = PATTERN`, 전에는 모듈
+  상수로 평가했다) 본문이 `vars()`·`locals()`·`exec`·`eval`·`sys._getframe()`을 부르면 값을 모른다. 변환기 `regex`는 클래스
+  장식자·메타클래스·기반 `__init_subclass__`, `return super().__new__(cls, …)`가 아닌 `__new__`, `self.regex`·
+  `self.__class__`를 쓰거나 객체를 다른 코드에 닿게 하는(메서드 호출, `super().setup()`, 묶인 메서드·property 읽기·쓰기, 인자로
+  넘기기, `me = self`, 사슬 밖 클래스의 `Helper.__init__(self)`) `__init__`이 있거나, 해석하지 못한 기반·Werkzeug 밖
+  기반·인스턴스마다 `regex`를 정하는 Werkzeug 변환기가 사슬에 있어도 모른다. 사슬 안 클래스로의 `__init__` 위임만 그대로 둔다.
+  모르면 뷰는 `ANY`와 템플릿 스코프의 `route-coverage:`, DRF 등록은 "lookup settings that are not literal" `route-coverage:`,
+  변환기 규칙은 dynamic이다. 앞 블록의 묶음 뒤에 맨 위 대입이 오면 그 대입의 값이다. 본문 밖 속성 쓰기,
+  `http_method_names`·lookup 속성을 쓰는 프로젝트 클래스 장식자·기반 훅·메타클래스, 생성 메서드가 쓰는
+  `self.http_method_names`는 전처럼 보지 않는다.
 - Flask 사용자 변환기의 정규식이 `/`와 맞으면(`regex = ".+"`·`".*"`·`r"\S+"`) `{**}`(`path` 제약)로 내서, Werkzeug 3.1.9가
   `part_isolating`(자기 `regex`에 `/`가 없는 `BaseConverter` 하위 클래스의 기본값)으로 세그먼트 하나에만 맞추고 404로 거부하는
   `/files/a/b`와도 맞췄다(Flask 3.1.3 `test_client`로 확인). 이제 `part_isolating`을 Werkzeug가 정하는 대로 구하고
@@ -155,10 +160,10 @@
   메타클래스·이름공간 쓰기·`__getattribute__`·기반 `__init_subclass__`·`self.part_isolating`을 쓰거나 객체를 넘기는 생성 메서드),
   Werkzeug 밖 기반, 값을 물려받는 Werkzeug 변환기 뒤의 클래스, 프로젝트 어디서든 클래스 본문 밖에서 `part_isolating`을 쓸 수
   있는 코드(그 이름의 속성 쓰기, 리터럴·계산한 이름의 `setattr`·`builtins.setattr`·`__setattr__`, 값으로 넘긴 `setattr`,
-  `exec`·`eval`. 모듈 맨 위에서 대상이 모듈 수준 프로젝트 클래스로 풀리는 계산한 이름의 `setattr`만 그 클래스에 묶고, 함수
-  안의 매개변수·`cls` 대상 쓰기는 모든 변환기에 닿는다). `part_isolating`인데 정규식에 `/`가 있으면 dynamic이다. `/`와 맞지
-  않는 정규식과 `part_isolating = False`인 변환기는 전과 같다. 위 첫 대입 수정만 하면 `regex = "[^/]+"` 뒤 `".+"`인 변환기가
-  맞던 `{}`에서 거짓 `{**}`가 되므로 함께 고쳤다.
+  `exec`·`eval`. 모듈 맨 위에서 대상이 모듈 수준 프로젝트 클래스로 풀리는 계산한 이름의 `setattr`만 그 클래스에 묶고(import
+  별칭은 풀린 클래스), 함수 안의 매개변수·`cls` 대상과 `T = A` 같은 대입 별칭 대상의 쓰기는 모든 변환기에 닿는다).
+  `part_isolating`인데 정규식에 `/`가 있으면 dynamic이다. `/`와 맞지 않는 정규식과 `part_isolating = False`인 변환기는 전과
+  같다. 위 첫 대입 수정만 하면 `regex = "[^/]+"` 뒤 `".+"`인 변환기가 맞던 `{}`에서 거짓 `{**}`가 되므로 함께 고쳤다.
 
 ### Changed
 

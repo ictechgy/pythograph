@@ -54,7 +54,7 @@ _INSTANCE_REGEX = frozenset(
 _WERKZEUG_MODULE = "werkzeug.routing"
 
 #: 사슬에 있어도 값을 바꾸지 않는 외부 기반 클래스다.
-_TRANSPARENT_BASES = frozenset({"builtins.object", "object"})
+_TRANSPARENT_BASES = frozenset({"builtins.object", "object", "typing.Generic"})
 
 #: 클래스 본문 밖에서 쓰는지 찾는 속성 이름이다.
 _PART_ISOLATING = "part_isolating"
@@ -339,7 +339,7 @@ def _part_isolating(symbols: SymbolTable, evaluator: Evaluator, info: ClassInfo)
     """
     if isinstance(info.symbol, ExternalSymbol):
         return werkzeug_part_isolating(info.symbol.dotted)
-    if not info.order_known or not _plain_chain(info) or instance_may_set(info, _PART_ISOLATING):
+    if not info.order_known or not _plain_chain(info) or instance_may_set(symbols, info, _PART_ISOLATING):
         return None
     for position, entry in enumerate(info.chain):
         if isinstance(entry, ExternalSymbol):
@@ -396,7 +396,7 @@ def _converter_subclass(symbols: SymbolTable, symbol: ProjectSymbol) -> bool:
 
 
 def _plain_chain(info: ClassInfo) -> bool:
-    """사슬이 프로젝트 클래스와 Werkzeug 변환기(와 `object`)로만 되어 있고 Werkzeug 변환기가 있는지 본다.
+    """사슬이 프로젝트 클래스와 Werkzeug 변환기(와 `object`·`Generic`)로만 되어 있고 Werkzeug 변환기가 있는지 본다.
 
     Args:
         info: 프로젝트 변환기 클래스 분석 결과.
@@ -420,8 +420,8 @@ def _plain_chain(info: ClassInfo) -> bool:
 def _regex_readable(info: ClassInfo) -> bool:
     """만든 변환기 객체의 `regex`가 클래스 속성 조회 값과 같다고 볼 수 있는지 본다.
 
-    사슬 순서를 C3로 정했고, 사슬의 외부 클래스가 Werkzeug 변환기(인스턴스의 `regex`를 정하지 않는 것)나 `object`뿐이며
-    해석하지 못한 기반이 없을 때다. 프로젝트 클래스의 장식자·생성 메서드 등은 `class_regex`가 본다.
+    사슬 순서를 C3로 정했고, 사슬의 외부 클래스가 Werkzeug 변환기(인스턴스의 `regex`를 정하지 않는 것)나 `object`·
+    `Generic`뿐이며 해석하지 못한 기반이 없을 때다. 프로젝트 클래스의 장식자·생성 메서드 등은 `class_regex`가 본다.
 
     Args:
         info: 변환기 클래스 분석 결과.

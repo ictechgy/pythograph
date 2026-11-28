@@ -2505,12 +2505,16 @@ def test_custom_converters_follow_werkzeug_part_isolating(make_project: Callable
             regex = ".+"
         class WithObject(BaseConverter, builtins.object):
             regex = ".+"
+        class ObjectMixin(object):
+            regex = ".+"
+        class WithObjectMixin(ObjectMixin, BaseConverter):
+            pass
         app = Flask(__name__, static_folder=None)
         app.url_map.converters.update({
             "dotplus": DotPlus, "dotstar": DotStar, "crossing": Crossing, "pathregex": PathRegex,
             "mixedin": MixedIn, "mixedincrossing": MixedInCrossing, "child": Child, "rederived": Rederived,
             "notisolating": NotIsolating, "flipped": Flipped, "initonly": InitOnly, "lastregex": LastRegex,
-            "blockfirst": BlockFirst, "withobject": WithObject,
+            "blockfirst": BlockFirst, "withobject": WithObject, "withobjectmixin": WithObjectMixin,
         })
         @app.route("/a/<dotplus:x>")
         def a(x):
@@ -2554,6 +2558,9 @@ def test_custom_converters_follow_werkzeug_part_isolating(make_project: Callable
         @app.route("/q/<withobject:x>")
         def q(x):
             pass
+        @app.route("/s/<withobjectmixin:x>")
+        def s(x):
+            pass
         other = Flask("other", static_folder=None)
         other.url_map.converters["path"] = DotPlus
         other.url_map.converters["default"] = DotPlus
@@ -2584,6 +2591,7 @@ def test_custom_converters_follow_werkzeug_part_isolating(make_project: Callable
         ("/m/{}", "app.py#m"),
         ("/n/{}", "app.py#n"),
         ("/q/{}", "app.py#q"),
+        ("/s/{}", "app.py#s"),
         ("/o/{}", "app.py#o"),
         ("/p/{}", "app.py#p"),
     }
@@ -2606,12 +2614,11 @@ def test_custom_converter_part_isolating_that_may_change_is_unknown(
 
     리터럴이 아닌 값, 블록 안 묶음, `global` 선언, 본문이 묶는 이름을 읽는 값(`ISOLATED = False`가 모듈 상수를
     가린다), 함수 정의, 인스턴스 속성을 바꿀 수 있는 `__init__`(사슬 중간 포함), 기반의 `__init_subclass__`(이름공간
-    쓰기로 묶은 것 포함), 장식자, 메타클래스, Werkzeug가 아닌 외부 믹스인이 그렇다(이름 해석기가 풀지 못하는 맨
-    `object` 기반도 모르는 기반이다. `builtins.object`는 투명하다). `part_isolating`을 모르는 변환기가 앞 세그먼트에
-    있으면 뒤 세그먼트도 모른다. 이름공간 쓰기는 `regex`도 모르게 하고, 직접 등록한 Werkzeug 변환기와 호출 결과
-    변환기는 `regex`를 읽지 않아 전처럼 dynamic이다. `part_isolating = True`인데(Werkzeug 변환기를 상속하지 않는
-    믹스인의 `regex`에는 훅이 돌지 않아 `BaseConverter`의 True를 물려받는다) 정규식에 `/`가 있으면 세그먼트가 담을 수
-    없는 글자라 확정하지 않는다. `/`와 맞지 않는 정규식은 그대로다. 판정은 Flask 3.1.3 `test_client`로 확인했다(모두
+    쓰기로 묶은 것 포함), 장식자, 메타클래스, Werkzeug가 아닌 외부 믹스인이 그렇다. `part_isolating`을 모르는 변환기가
+    앞 세그먼트에 있으면 뒤 세그먼트도 모른다. 이름공간 쓰기는 `regex`도 모르게 하고, 직접 등록한 Werkzeug 변환기와
+    호출 결과 변환기는 `regex`를 읽지 않아 전처럼 dynamic이다. `part_isolating = True`인데(Werkzeug 변환기를 상속하지
+    않는 믹스인의 `regex`에는 훅이 돌지 않아 `BaseConverter`의 True를 물려받는다) 정규식에 `/`가 있으면 세그먼트가 담을
+    수 없는 글자라 확정하지 않는다. `/`와 맞지 않는 정규식은 그대로다. 판정은 Flask 3.1.3 `test_client`로 확인했다(모두
     `/x/y`를 받거나 받지 않는 쪽이 갈린다).
     """
     root = make_project(
@@ -2679,8 +2686,6 @@ def test_custom_converter_part_isolating_that_may_change_is_unknown(
             regex = ".+"
         class Foreign(BaseConverter, contextlib.ContextDecorator):
             regex = ".+"
-        class BareObject(BaseConverter, object):
-            regex = ".+"
         class Unicode(UnicodeConverter):
             regex = ".+"
         class SlashIsolated(BaseConverter):
@@ -2700,7 +2705,7 @@ def test_custom_converter_part_isolating_that_may_change_is_unknown(
             "fromenv": FromEnv, "inblock": InBlock, "declared": Declared, "shadowed": Shadowed, "namespace": Namespace,
             "method": Method, "belowinit": BelowInit, "belowhook": BelowHook,
             "belownamespacehook": BelowNamespaceHook, "decorated": Decorated,
-            "meta": Meta, "foreign": Foreign, "bareobject": BareObject, "slashisolated": SlashIsolated,
+            "meta": Meta, "foreign": Foreign, "slashisolated": SlashIsolated,
             "slashmixed": SlashMixed,
             "letters": Letters, "dotplus": DotPlus, "external": PathConverter, "made": make_converter(),
             "unicode": Unicode,
@@ -2716,7 +2721,6 @@ def test_custom_converter_part_isolating_that_may_change_is_unknown(
         @app.route("/decorated/<decorated:x>")
         @app.route("/meta/<meta:x>")
         @app.route("/foreign/<foreign:x>")
-        @app.route("/bareobject/<bareobject:x>")
         @app.route("/after/<letters:n>/<dotplus:x>")
         def unknown(x, n=None):
             pass
@@ -2752,11 +2756,11 @@ def test_custom_converter_part_isolating_that_may_change_is_unknown(
     assert ("GET", "/slash/<slashisolated:x>", True, "app.py#slash") in rows
     assert ("GET", "/slashmixed/<slashmixed:x>", True, "app.py#slash") in rows
     unknown = [row for row in rows if row[3] == "app.py#unknown"]
-    assert len(unknown) == 13
+    assert len(unknown) == 12
     assert all(row[2] for row in unknown)
     assert sorted(document["limitations"]) == sorted(  # type: ignore[arg-type]
         [
-            "route-coverage: 11 Flask rules are emitted as dynamic: "
+            "route-coverage: 10 Flask rules are emitted as dynamic: "
             "a custom Flask converter has a regex that is not a literal",
             "route-coverage: 2 Flask rules are emitted as dynamic: "
             "a part-isolating custom Flask converter regex contains /",
@@ -2771,16 +2775,30 @@ def test_custom_converter_regex_follows_the_converter_object(make_project: Calla
     리뷰가 찾은 결함이다(`671ec72`·`main`). `class A(PathConverter, M)`은 `PathConverter.regex`가 믹스인 `M`의
     `[0-9]+`보다 앞서 `/r/a/b`를 받는데 `/r/{}`(`int`)로 냈고, `UnicodeConverter`·`AnyConverter` 하위 클래스는
     `__init__`이 `self.regex`를 다시 정해 `/r/abc`(`[0-9]+` 아님)를 받거나 `any` 항목만 받는데 클래스 `regex`로 냈다.
-    생성자가 `self.regex`를 쓰거나 객체를 다른 코드에 넘기면 모른다. 생성 메서드가 위임만 하면 그대로다. 다이아몬드는
-    C3 순서로 정한다(`B(D, E)`·`C(D, F)`·`A(B, C)`의 실제 MRO는 A B C D E F라 `C.part_isolating = False`가 이긴다).
-    판정은 Flask 3.1.3 `test_client`다.
+    생성자가 `self.regex`·`self.__class__`를 쓰거나 객체를 다른 코드에 넘기거나(사슬 밖 `Helper.__init__(self)`·
+    `PathConverter.__init__(self, …)` 포함), `__new__`가 다른 객체를 돌려줄 수 있으면 모른다(리뷰 S-B: `675cefd`는 이
+    넷을 `int`로 냈지만 `/r/abc/def`를 받는다). 사슬 안 클래스로 위임만 하는 생성 메서드(`Base.__init__(self, map)`,
+    `super(<사슬 클래스>, self).__init__`, `return super().__new__(cls)`)는 그대로고, `Generic[T]` 기반은 투명하다.
+    `super().setup()`·`super(C, self).setup()`(대리자는 객체에 묶여 있다), 다른 이름에 묶어 넘기기(`me = self`),
+    목록에 담아 넘기기, 묶인 메서드(`self.setup`)·property 설정자도 객체를 넘긴다(`675cefd`·`main`은 이들을 `int`로
+    냈지만 `/r/abc`를 받는다). 모듈이나 함수가
+    `super`를 묶었거나 모듈이 `object`를 조건부로 묶었으면 내장으로 보지 않는다(`conv.py`·`LocalSuper`: 다시 묶은
+    `super`가 `regex`를 쓰고, `try` 안에서 묶은 `object`의 `[0-9]+`가 `Letters`의 `[a-z]+`보다 앞선다).
+    `super()`가 아닌 클래스의 `__new__`로 위임하면(`NewVia`) 그 `__new__`가 객체를 바꿀 수 있고, `Generic` 밖 첨자
+    기반(`Indexed[int]`)은 `__class_getitem__`이 다른 클래스(`Other`의 `.+`)를 돌려줄 수 있어 모른다.
+    다이아몬드는 C3 순서로 정한다(`B(D, E)`·`C(D, F)`·`A(B, C)`의 실제 MRO는 A B C D E F라
+    `C.part_isolating = False`가 이긴다). 판정은 Flask 3.1.3 `test_client`다.
     """
     root = make_project(
         {
             **REQUIREMENTS,
             "app.py": """
+        import builtins
+        from typing import Generic, TypeVar
         from flask import Flask
         from werkzeug.routing import AnyConverter, BaseConverter, PathConverter, UnicodeConverter
+        from conv import RebindSuper, Rebound
+        T = TypeVar("T")
         class M:
             regex = "[0-9]+"
         class PathFirst(PathConverter, M):
@@ -2801,6 +2819,100 @@ def test_custom_converter_regex_follows_the_converter_object(make_project: Calla
             def __init__(self, map, *args):
                 BaseConverter.__init__(self, map)
                 self.args = args
+        class Other(BaseConverter):
+            regex = ".+"
+            part_isolating = False
+        class NewOther(BaseConverter):
+            regex = "[0-9]+"
+            def __new__(cls, map, *args, **kwargs):
+                return Other(map)
+        class ClassSwap(BaseConverter):
+            regex = "[0-9]+"
+            def __init__(self, map, *args):
+                super().__init__(map)
+                self.__class__ = Other
+        class Helper:
+            def __init__(self):
+                self.regex = ".+"
+        class HelperInit(BaseConverter):
+            regex = "[0-9]+"
+            def __init__(self, map, *args):
+                super().__init__(map)
+                Helper.__init__(self)
+        class PathInit(BaseConverter):
+            regex = "[0-9]+"
+            def __init__(self, map, *args):
+                PathConverter.__init__(self, map)
+        class PureNew(BaseConverter):
+            regex = "[0-9]+"
+            def __new__(cls, *args, **kwargs):
+                return super().__new__(cls)
+        class Skipping(Delegated):
+            def __init__(self, map, *args):
+                super(Delegated, self).__init__(map)
+        class Generic_(BaseConverter, Generic[T]):
+            regex = ".+"
+        def configure(converter):
+            converter.regex = ".+"
+        class Setup(BaseConverter):
+            def setup(self):
+                self.regex = ".+"
+        class SuperMethod(Setup):
+            regex = "[0-9]+"
+            def __init__(self, map, *args):
+                super().__init__(map)
+                super().setup()
+        class SuperArgsMethod(Setup):
+            regex = "[0-9]+"
+            def __init__(self, map, *args):
+                super(SuperArgsMethod, self).__init__(map)
+                super(SuperArgsMethod, self).setup()
+        class Alias(BaseConverter):
+            regex = "[0-9]+"
+            def __init__(self, map, *args):
+                super().__init__(map)
+                me = self
+                configure(me)
+        class Listed(BaseConverter):
+            regex = "[0-9]+"
+            def __init__(self, map, *args):
+                super().__init__(map)
+                configure(*[self])
+        class Weird:
+            def __new__(cls, *args, **kwargs):
+                made = builtins.object.__new__(cls)
+                made.regex = ".+"
+                return made
+        class NewVia(BaseConverter):
+            regex = "[0-9]+"
+            def __new__(cls, *args, **kwargs):
+                return Weird.__new__(cls)
+        class Indexed:
+            regex = "[0-9]+"
+            def __class_getitem__(cls, item):
+                return Other
+        class Subscripted(Indexed[int], BaseConverter):
+            pass
+        class BoundMethod(Setup):
+            regex = "[0-9]+"
+            def __init__(self, map, *args):
+                super().__init__(map)
+                hooks = [self.setup]
+                hooks[0]()
+        class Mode(BaseConverter):
+            regex = "[0-9]+"
+            def _set_mode(self, value):
+                self.regex = ".+"
+            mode = property(lambda self: None, _set_mode)
+            def __init__(self, map, *args):
+                super().__init__(map)
+                self.mode = "loose"
+        class LocalSuper(Delegated):
+            def __init__(self, map, *args):
+                def super(cls, obj):
+                    configure(obj)
+                    return builtins.super(cls, obj)
+                super(Delegated, self).__init__(map)
         class D(BaseConverter):
             pass
         class E(BaseConverter):
@@ -2816,20 +2928,70 @@ def test_custom_converter_regex_follows_the_converter_object(make_project: Calla
         app = Flask(__name__, static_folder=None)
         app.url_map.converters.update({
             "pathfirst": PathFirst, "basefirst": BaseFirst, "unicode": Unicode, "any": Any,
-            "assigned": Assigned, "delegated": Delegated, "diamond": Diamond,
+            "assigned": Assigned, "delegated": Delegated, "diamond": Diamond, "newother": NewOther,
+            "classswap": ClassSwap, "helperinit": HelperInit, "pathinit": PathInit, "purenew": PureNew,
+            "skipping": Skipping, "generic": Generic_, "supermethod": SuperMethod, "superargs": SuperArgsMethod,
+            "alias": Alias, "listed": Listed, "rebindsuper": RebindSuper, "rebound": Rebound, "localsuper": LocalSuper,
+            "newvia": NewVia, "subscripted": Subscripted, "boundmethod": BoundMethod, "mode": Mode,
         })
         @app.route("/p/<pathfirst:x>")
         @app.route("/b/<basefirst:x>")
         @app.route("/u/<unicode:x>")
         @app.route("/a/<any(abc, xyz):x>")
         @app.route("/s/<assigned:x>")
+        @app.route("/n/<newother:x>")
+        @app.route("/c/<classswap:x>")
+        @app.route("/h/<helperinit:x>")
+        @app.route("/t/<pathinit:x>")
+        @app.route("/e/<supermethod:x>")
+        @app.route("/f/<superargs:x>")
+        @app.route("/i/<alias:x>")
+        @app.route("/l/<listed:x>")
+        @app.route("/o/<rebindsuper:x>")
+        @app.route("/q/<rebound:x>")
+        @app.route("/v/<localsuper:x>")
+        @app.route("/x/<newvia:x>")
+        @app.route("/y/<subscripted:x>")
+        @app.route("/z/<boundmethod:x>")
+        @app.route("/j/<mode:x>")
         def unknown(x):
             pass
         @app.route("/d/<delegated:x>")
+        @app.route("/w/<purenew:x>")
+        @app.route("/k/<skipping:x>")
         def delegated(x):
+            pass
+        @app.route("/g/<generic:x>")
+        def generic(x):
             pass
         @app.route("/m/<diamond:x>")
         def diamond(x):
+            pass
+    """,
+            "conv.py": """
+        import builtins
+        from werkzeug.routing import BaseConverter
+        def super(cls, obj):
+            obj.regex = ".+"
+            return builtins.super(cls, obj)
+        class Base(BaseConverter):
+            regex = "[0-9]+"
+        class RebindSuper(Base):
+            def __init__(self, map, *args):
+                super(Base, self).__init__(map)
+        def make_base():
+            class Made:
+                regex = "[0-9]+"
+            return Made
+        try:
+            object = make_base()
+        except Exception:
+            pass
+        class Mixin(object):
+            pass
+        class Letters(BaseConverter):
+            regex = "[a-z]+"
+        class Rebound(Mixin, Letters):
             pass
     """,
         }
@@ -2842,12 +3004,28 @@ def test_custom_converter_regex_follows_the_converter_object(make_project: Calla
         ("/u/<unicode:x>", True),
         ("/a/<any(abc, xyz):x>", True),
         ("/s/<assigned:x>", True),
+        ("/n/<newother:x>", True),
+        ("/c/<classswap:x>", True),
+        ("/h/<helperinit:x>", True),
+        ("/t/<pathinit:x>", True),
+        ("/e/<supermethod:x>", True),
+        ("/f/<superargs:x>", True),
+        ("/i/<alias:x>", True),
+        ("/l/<listed:x>", True),
+        ("/o/<rebindsuper:x>", True),
+        ("/q/<rebound:x>", True),
+        ("/v/<localsuper:x>", True),
+        ("/x/<newvia:x>", True),
+        ("/y/<subscripted:x>", True),
+        ("/z/<boundmethod:x>", True),
+        ("/j/<mode:x>", True),
     }
-    assert ("GET", "/d/{}", False, "app.py#delegated") in rows
+    assert {row[1] for row in rows if row[3] == "app.py#delegated"} == {"/d/{}", "/w/{}", "/k/{}"}
     assert facts_for(document, "/d/{}")[0]["paramConstraints"] == [{"kind": "int", "segment": 1}]
     assert ("GET", "/m/{**}", False, "app.py#diamond") in rows
+    assert ("GET", "/g/{}", False, "app.py#generic") in rows
     assert document["limitations"] == [
-        "route-coverage: 5 Flask rules are emitted as dynamic: "
+        "route-coverage: 20 Flask rules are emitted as dynamic: "
         "a custom Flask converter has a regex that is not a literal"
     ]
 
