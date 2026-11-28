@@ -4,13 +4,21 @@
 view·viewset·mixin, Flask `View`·`MethodView`)는 아래 표에서 메서드를 얻는다. 표의 값은 설치한 패키지를
 직접 조사해 확인했다(Django 5.2.17, djangorestframework 3.18.1, Flask 3.1.3 — `docs/HTTP-ROUTES.md`).
 표에 없는 외부 기반 클래스가 있으면 메서드 집합을 확정할 수 없다(`unknown_bases`).
+
+클래스 속성 값(`ClassInfo.attributes`)은 파이썬이 클래스 사전을 만드는 대로 읽는다: 본문 맨 위 문장은 차례로 모두
+실행되므로 같은 이름을 묶는 마지막 맨 위 문장이 값을 정하고, 사슬에서는 먼저 나오는 클래스가 이긴다. 그 문장이 블록 안
+대입·누적 대입·`del` 같은 다른 묶음이거나 이름을 `global`로 선언했거나 이름공간 쓰기가 있으면 값을 모른다고 본다
+(`class_body_values`).
 """
 
 from __future__ import annotations
 
 import ast
+import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from pythograph.routes.class_body import NAMESPACE_WRITES, scope_declarations, statement_irregular_names
 from pythograph.source.evaluate import literal_value
 from pythograph.source.symbols import ExternalSymbol, ProjectSymbol, Symbol, SymbolTable
 
@@ -28,6 +36,14 @@ _FrameworkClass = tuple[str, frozenset[str]]
 
 #: 펼친 상속 사슬의 항목: 프로젝트 클래스, 외부 클래스, 해석 실패(None).
 _Entry = ProjectSymbol | ExternalSymbol | None
+
+#: 클래스 속성 하나의 묶음: (정의한 모듈 경로, 값 식). 값을 정적으로 읽을 수 없게 묶였으면 값 식이 None이다.
+AttributeBinding = tuple[str, ast.expr | None]
+
+#: 클래스 정의 → `class_body_values` 결과다. 같은 클래스가 여러 등록의 사슬에 나와도 본문을 한 번만 걷는다(사슬 깊이
+#: 30인 클래스 6,000개를 모두 등록하면 본문 판정이 등록 수 × 깊이만큼 돈다). 구문 트리가 사라지면 항목도 사라진다(약한
+#: 참조).
+_BODY_VALUES: weakref.WeakKeyDictionary[ast.ClassDef, Mapping[str, ast.expr | None]] = weakref.WeakKeyDictionary()
 
 
 def _entry(kind: str, *names: str) -> _FrameworkClass:
@@ -201,7 +217,10 @@ class ClassInfo:
     Attributes:
         symbol: 분석한 클래스(프로젝트 또는 외부).
         names: 상속 사슬 전체에서 정의한 메서드·속성 이름.
-        attributes: 속성 이름 → (정의한 모듈 경로, 값 식). 사슬에서 먼저 나오는 정의가 이긴다.
+        attributes: 속성 이름 → (정의한 모듈 경로, 값 식). 사슬에서 먼저 나오는 클래스가 이기고 한 본문에서는
+            마지막 맨 위 묶음이 이긴다(`class_body_values`). 값을 읽을 수 없게 묶였으면 값 식이 None이다. 이름공간
+            전체를 바꿀 수 있는 클래스(`NAMESPACE_WRITES` 키)부터는 더 넣지 않는다(`class_attribute`가 그 뒤 이름을
+            모른다고 본다).
         kinds: 사슬에서 만난 프레임워크 뷰 종류.
         actions: DRF extra action 목록(사슬 순서).
         unknown_bases: 표에 없는 외부 기반 클래스나 해석하지 못한 기반이 있는지.
@@ -212,7 +231,7 @@ class ClassInfo:
 
     symbol: ProjectSymbol | ExternalSymbol
     names: set[str] = field(default_factory=set)
-    attributes: dict[str, tuple[str, ast.expr]] = field(default_factory=dict)
+    attributes: dict[str, AttributeBinding] = field(default_factory=dict)
     kinds: set[str] = field(default_factory=set)
     actions: list[ActionInfo] = field(default_factory=list)
     unknown_bases: bool = False
@@ -476,7 +495,7 @@ def _add_external(info: ClassInfo, dotted: str) -> None:
     info.kinds.add(kind)
     info.names.update(names)
     methods = FRAMEWORK_HTTP_METHOD_NAMES.get(dotted)
-    if methods is not None:
+    if methods is not None and NAMESPACE_WRITES not in info.attributes:
         value = ast.List(elts=[ast.Constant(method) for method in methods], ctx=ast.Load())
         info.attributes.setdefault("http_method_names", (dotted, value))
 
@@ -498,9 +517,67 @@ def _add_project(symbols: SymbolTable, info: ClassInfo, symbol: ProjectSymbol) -
             if action is not None and all(existing.name != action.name for existing in info.actions):
                 info.actions.append(action)
             _merge_mapping(symbols, info, symbol, statement)
-        for name, value in _class_assignments(statement):
+        for name, _ in _class_assignments(statement):
             info.names.add(name)
+    if NAMESPACE_WRITES not in info.attributes:
+        for name, value in class_body_values(node).items():
             info.attributes.setdefault(name, (symbol.path, value))
+
+
+def class_body_values(node: ast.ClassDef) -> Mapping[str, ast.expr | None]:
+    """클래스 본문이 클래스 사전에 남기는 이름과 그 값 식을 구한다(파이썬이 본문을 실행한 뒤의 사전).
+
+    본문 맨 위 문장은 차례로 모두 실행되므로 이름마다 그 이름을 묶는 마지막 맨 위 문장이 값을 정한다: 이름 대입(값 있는
+    주석 대입 포함)이면 그 값 식, 함수·클래스 정의면 리터럴이 아닌 값(None)이다. 그 문장이 블록 안 대입·누적 대입·`del`·
+    풀어 쓰는 대입·바다코끼리·import 같은 다른 묶음(`statement_irregular_names`)이면 실행 경로에 따라 남는 값이 달라
+    None이다. 앞 문장의 다른 묶음은 뒤의 맨 위 대입이 덮는다. `global`·`nonlocal`로 선언한 이름은 묶음이 클래스 사전에
+    가지 않으므로 위치와 무관하게 None이고, 이름공간 전체를 바꿀 수 있는 호출(`vars()`·`locals()`·`exec`)이 있으면 그
+    결과를 붙잡아 뒤에 쓸 수 있으므로 모든 이름이 None이고 `NAMESPACE_WRITES` 키도 넣는다(어떤 이름이든 모른다). 값 식이
+    본문이 묶는 이름을 읽으면(`P = "…"; regex = P`) 클래스 사전의 그 이름이 모듈 이름을 가리므로 모듈 수준에서 평가하는
+    상수 평가기가 다른 값을 읽을 수 있어 None이다.
+
+    결과는 클래스 정의마다 기억하므로 고치지 않는다.
+
+    Args:
+        node: 클래스 정의.
+
+    Returns:
+        이름 → 값 식(정적으로 읽을 수 없으면 None).
+    """
+    remembered = _BODY_VALUES.get(node)
+    if remembered is None:
+        remembered = _BODY_VALUES[node] = _body_values(node)
+    return remembered
+
+
+def _body_values(node: ast.ClassDef) -> dict[str, ast.expr | None]:
+    """`class_body_values`의 본체다(기억하지 않고 본문을 걷는다).
+
+    Args:
+        node: 클래스 정의.
+
+    Returns:
+        이름 → 값 식(정적으로 읽을 수 없으면 None).
+    """
+    values: dict[str, ast.expr | None] = {}
+    for statement in node.body:
+        for name, value in _class_assignments(statement):
+            values[name] = value
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            values[statement.name] = None
+        for name in statement_irregular_names(statement):
+            values[name] = None
+    if NAMESPACE_WRITES in values:
+        return dict.fromkeys(values)
+    for name in scope_declarations(node):
+        values[name] = None
+    bound = frozenset(values)
+    for name, expression in values.items():
+        if expression is not None and any(
+            isinstance(item, ast.Name) and item.id in bound for item in ast.walk(expression)
+        ):
+            values[name] = None
+    return values
 
 
 def _class_assignments(statement: ast.stmt) -> list[tuple[str, ast.expr]]:
@@ -649,6 +726,22 @@ def own_assignment(node: ast.ClassDef, name: str) -> ast.expr | None:
     return found
 
 
+def class_attribute(info: ClassInfo, name: str) -> AttributeBinding | None:
+    """클래스 속성 조회가 찾는 묶음을 돌려준다.
+
+    사슬에서 이름을 묶은 첫 클래스의 묶음이다. 그 전에 이름공간 전체를 바꿀 수 있는 클래스가 있으면 그 이름도 그
+    클래스가 묶었을 수 있어 값 식이 None인 묶음이다.
+
+    Args:
+        info: 클래스 분석 결과.
+        name: 속성 이름.
+
+    Returns:
+        (정의한 모듈 경로, 값 식 또는 None), 사슬의 어느 프로젝트 클래스도 묶지 않으면 None.
+    """
+    return info.attributes.get(name) or info.attributes.get(NAMESPACE_WRITES)
+
+
 def attribute_literal(info: ClassInfo, name: str) -> object:
     """클래스 속성 값을 리터럴로 읽는다.
 
@@ -657,7 +750,9 @@ def attribute_literal(info: ClassInfo, name: str) -> object:
         name: 속성 이름.
 
     Returns:
-        값, 없으면 None, 리터럴이 아니면 `...`.
+        값, 없으면 None, 리터럴이 아니거나 값을 읽을 수 없게 묶였으면 `...`.
     """
-    found = info.attributes.get(name)
-    return None if found is None else literal_value(found[1])
+    found = class_attribute(info, name)
+    if found is None:
+        return None
+    return ... if found[1] is None else literal_value(found[1])

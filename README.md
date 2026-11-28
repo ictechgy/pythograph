@@ -156,7 +156,8 @@ Flask 3.1.3, Werkzeug 3.1.9). The full table with source files is in [docs/HTTP-
   format-suffix variants, `format_suffix_patterns`, `APIView`, generic views, and viewsets.
 - **Flask**: `Flask(...)` and `Blueprint(...)` objects at module level or in app factories, `@route`,
   `@get`/`@post`/`@put`/`@delete`/`@patch`, `add_url_rule`, `register_blueprint` (nested, `url_prefix`),
-  `MethodView`/`View`, Werkzeug converters (`string`, `int`, `float`, `uuid`, `path`, `any`, custom),
+  `MethodView`/`View`, Werkzeug converters (`string`, `int`, `float`, `uuid`, `path`, `any`, custom, with
+  `part_isolating`),
   `strict_slashes`, and `merge_slashes`.
 
 ### How facts are built
@@ -236,7 +237,19 @@ Flask builds them, from plain top-level assignments and definitions only: a `Met
 `methods` in its body gets the union of its direct bases' `methods` and the handler names it has
 (`MethodView.__init_subclass__`), other classes use ordinary attribute lookup, which stops at `View.methods`, and a
 `None` or empty `methods` means `GET`. The cases above that this cannot prove are `ANY`; a base class name defined
-twice in one module still resolves to the last definition (see `docs/HTTP-ROUTES.md`). Parameters, local assignments (including walrus targets),
+twice in one module still resolves to the last definition (see `docs/HTTP-ROUTES.md`). Class attributes that Django,
+DRF, and converter classes read (`http_method_names`, DRF lookup settings, a converter's `regex`) follow the class
+namespace Python builds: the first project class in the chain that binds the name wins, and in its body the last
+top-level statement that binds it decides. If that statement binds it another way (inside a block, `+=`, `del`,
+unpacking, import), or the name is declared `global`, or the value reads a name the class body binds, or the body
+calls `vars()`, `locals()` or `exec(code)`, the value is unknown: the view is `ANY` with a scoped `route-coverage:`,
+the DRF registration is counted instead of emitted, and the converter rule is `dynamic`. A custom Flask converter
+whose regular expression can match `/` matches a single path
+segment when Werkzeug makes it part-isolating (the default for a subclass whose own `regex` has no `/`) and no
+converter that is not part-isolating comes at or before that segment; when `part_isolating` cannot be proven (a value
+that is not a literal, a project `__init__`, `__new__` or base `__init_subclass__`, a class decorator or metaclass, a
+base outside Werkzeug, or code that writes `part_isolating` outside the class body), the rule is `dynamic` with a
+`route-coverage:` limitation. Parameters, local assignments (including walrus targets),
 class-body assignments, and names an inner function rebinds through `nonlocal` hide outer apps, blueprints, and views
 of the same name, as in Python. `app.route(rule)(view)` and the method shortcuts
 called the same way (also nested) are emitted like `add_url_rule`; registrations in class bodies and methods and inside

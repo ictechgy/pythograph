@@ -32,9 +32,14 @@ from types import EllipsisType
 from pythograph.exchange.document import MAX_FACTS
 from pythograph.exchange.methods import ROUTE_DECL_METHODS
 from pythograph.routes.classes import analyze_class
-from pythograph.routes.django.urlconf import converter_regex, node_location
+from pythograph.routes.django.urlconf import node_location
 from pythograph.routes.django.views import emitted_methods
-from pythograph.routes.flask.rules import rule_alternatives
+from pythograph.routes.flask.converter_class import (
+    PartIsolatingWrites,
+    custom_converter,
+    scan_part_isolating_writes,
+)
+from pythograph.routes.flask.rules import CustomConverter, rule_alternatives
 from pythograph.routes.flask.view_methods import HTTP_METHOD_FUNCS, ClassViewMethods
 from pythograph.routes.flask.view_options import ProjectOptionWrites, scan_option_writes, stores_options
 from pythograph.routes.model import Extraction, Location, RouteDecl, RouteShape, ScopeRange
@@ -212,7 +217,7 @@ class _Object:
     static: object = None
     strict_slashes: object = True
     merge_slashes: object = True
-    converters: dict[str, str | None] = field(default_factory=dict)
+    converters: dict[str, CustomConverter] = field(default_factory=dict)
     rules: list[_Rule] = field(default_factory=list)
     children: list[tuple[_Object, object, Location, bool]] = field(default_factory=list)
 
@@ -554,6 +559,8 @@ class _Collector:
         self._stores: dict[ast.AST, bool] = {}
         # 클래스 뷰의 `methods` 값 계산기다(처음 쓸 때 만든다. 같은 클래스를 등록마다 다시 걷지 않는다).
         self._class_view_methods: ClassViewMethods | None = None
+        # 클래스 본문 밖의 `part_isolating` 쓰기 요약이다(사용자 변환기를 처음 읽을 때 한 번 만든다).
+        self._part_isolating_writes: PartIsolatingWrites | None = None
 
     def object_names(self) -> frozenset[str]:
         """알려진 앱·블루프린트를 묶은 이름들이다(`_Registrar._sweep`이 수신자 후보를 거른다).
@@ -575,6 +582,18 @@ class _Collector:
             indexes = [self.symbols.index(path) for path in self._files()]
             self._option_writes = scan_option_writes(index.module.tree for index in indexes if index is not None)
         return self._option_writes
+
+    def part_isolating_writes(self) -> PartIsolatingWrites:
+        """프로젝트(볼 파일) 전체의 클래스 본문 밖 `part_isolating` 쓰기를 돌려준다(처음 쓸 때 한 번 모은다).
+
+        Returns:
+            쓰기 요약.
+        """
+        if self._part_isolating_writes is None:
+            indexes = [self.symbols.index(path) for path in self._files()]
+            trees = (index.module.tree for index in indexes if index is not None)
+            self._part_isolating_writes = scan_part_isolating_writes(trees)
+        return self._part_isolating_writes
 
     def class_view_methods(self) -> ClassViewMethods:
         """클래스 뷰의 `methods` 값 계산기를 돌려준다(`view_methods.ClassViewMethods`, 옵션 속성 쓰기 대상을 넘긴다).
@@ -1521,7 +1540,13 @@ class _Registrar:
         """
         name = self.collector.evaluator.string(self.path, key)
         if name is not None:
-            owner.converters[name] = converter_regex(self.collector.symbols, self.collector.evaluator, self.path, value)
+            owner.converters[name] = custom_converter(
+                self.collector.symbols,
+                self.collector.evaluator,
+                self.path,
+                value,
+                self.collector.part_isolating_writes(),
+            )
 
     def _add_url_rule(
         self, owner: _Object, call: ast.Call, scope: str, loops: dict[str, list[ast.expr]], rebound: bool

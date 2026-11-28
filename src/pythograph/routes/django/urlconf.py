@@ -15,7 +15,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field, replace
 
-from pythograph.routes.classes import analyze_class
+from pythograph.routes.classes import ClassInfo, analyze_class, class_attribute
 from pythograph.routes.model import Location
 from pythograph.source.evaluate import Evaluator
 from pythograph.source.symbols import (
@@ -908,7 +908,7 @@ class _ModuleInterpreter:
 
 
 def converter_regex(symbols: SymbolTable, evaluator: Evaluator, path: str, node: ast.expr) -> str | None:
-    """변환기 클래스의 `regex` 클래스 속성을 정적으로 읽는다(프로젝트 기반 클래스 포함).
+    """변환기 클래스의 `regex` 클래스 속성을 정적으로 읽는다(프로젝트 기반 클래스 포함, `class_attribute` 조회).
 
     Args:
         symbols: 이름 해석기.
@@ -922,9 +922,23 @@ def converter_regex(symbols: SymbolTable, evaluator: Evaluator, path: str, node:
     info = analyze_class(
         symbols, symbols.resolve_expr(path, node) if isinstance(node, (ast.Name, ast.Attribute)) else None
     )
-    if info is None or "regex" not in info.attributes:
+    return None if info is None else class_regex(evaluator, info)
+
+
+def class_regex(evaluator: Evaluator, info: ClassInfo) -> str | None:
+    """분석한 변환기 클래스의 `regex` 클래스 속성을 문자열로 평가한다.
+
+    Args:
+        evaluator: 상수 평가기.
+        info: 변환기 클래스 분석 결과.
+
+    Returns:
+        정규식 문자열, 묶지 않았거나 읽지 못하면 None.
+    """
+    found = class_attribute(info, "regex")
+    if found is None or found[1] is None:
         return None
-    module_path, value = info.attributes["regex"]
+    module_path, value = found
     return evaluator.string(module_path, value)
 
 

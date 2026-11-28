@@ -91,6 +91,23 @@ pythograph가 Django(+Django REST framework)·Flask 프로젝트에서 isthmus h
   선언으로 낸다(가림 판정은 소비자의 `route-decl-shadowed` 몫이다).
 - **location**: endpoint `path()`·`re_path()`의 경로 문자열 인자(줄, UTF-8 바이트 열). DRF 라우터 경로는
   `router.register()`의 prefix 인자, extra action은 `@action` 장식자, API 루트는 라우터 생성 호출이다.
+- **클래스 속성**: 클래스 뷰의 `http_method_names`, DRF viewset의 lookup 속성(`lookup_field`·`lookup_url_kwarg`·
+  `lookup_value_regex`·`lookup_value_converter`), `register_converter`·Flask `url_map.converters` 변환기 클래스의 `regex`는
+  파이썬이 클래스 사전을 만드는 대로 읽는다(`routes/classes.py` `class_body_values`): 사슬에서 그 이름을 묶은 첫 프로젝트
+  클래스가 이기고, 한 본문에서는 그 이름을 묶는 마지막 맨 위 문장이 값을 정한다(맨 위 문장은 차례로 모두 실행된다).
+  그 문장이 이름 대입(값 있는 주석 대입 포함)이면 그 값, 함수·클래스 정의면 리터럴이 아닌 값이다. 그 문장이 블록 안 대입·
+  누적 대입·`del`·풀어 쓰는 대입·바다코끼리·`for` 대상·import이거나, 이름을 `global`·`nonlocal`로 선언했거나(위치와
+  무관), 본문이 인자 없는 `vars()`·`locals()`나 `exec(code)`를 부르면(그 클래스와 사슬에서 그 뒤의 모든 이름) 값을
+  모른다. 값 식이 본문이 묶는 이름을 읽어도(`PATTERN = …; regex = PATTERN`, 클래스 사전의 이름이 모듈 상수를 가린다)
+  모른다. 앞 블록의 묶음은 뒤의 맨 위 대입이 덮는다. 모르는 `http_method_names`는 `ANY`와 템플릿 스코프의
+  `route-coverage:`, 모르는 lookup 속성은 그 등록의 경로를 내지 않는 `route-coverage:`("lookup settings that are not
+  literal"), 모르는 변환기 `regex`는 dynamic이다. 0.3.1은
+  본문의 첫 대입만 읽어 `http_method_names`를 두 번 대입한 뷰에 거짓 method를 내거나 받는 method를 한계 없이 빠뜨렸고,
+  두 번 대입한 변환기 `regex`·lookup 정규식으로 거짓 템플릿을 냈다(Django 6.1.3 `_allowed_methods()`·resolver, DRF 3.18.3
+  router로 확인). 본문 밖의 속성 쓰기(`View.http_method_names = …`), 클래스 장식자·메타클래스·`__init_subclass__`가 쓰는
+  값, `__init__`이 쓰는 인스턴스 속성(`self.regex = …`), 프로젝트 밖 기반 클래스의 값(예: Werkzeug `BaseConverter.regex`,
+  그래서 `regex`를 정의하지 않은 Flask 변환기는 dynamic이다)은 보지 않는다. Flask 클래스 뷰 `methods`는 이 규칙이 아니라
+  아래 Flask 절의 판정을 쓴다.
 
 ## Django REST framework
 
@@ -121,6 +138,7 @@ DefaultRouter의 상세 경로 형식 접미사 변형(`/orders/{}.{}`)은 한 �
 | `MethodView` 하위 클래스는 본문이 `methods`를 정의하지 않으면 만들어질 때 직접 기반마다 참인 `getattr(base, "methods")`와 `hasattr(cls, 이름)`인 핸들러(get·post·head·options·delete·put·trace·patch) 대문자의 합집합을 `cls.methods`로 둔다(비면 두지 않는다). 본문이 정의하면 그 값이다. 그 밖의 클래스는 보통 속성 조회이고 `View.methods`는 None이다. `as_view`는 `view.methods = cls.methods`로 옮긴다 | `flask/views.py` `MethodView.__init_subclass__`, `View.methods`, `View.as_view` |
 | 규칙 문법 `<변환기(인자):이름>`, 인자는 불리언·숫자·따옴표 문자열 | `rules.py` `_part_re`·`parse_converter_args`·`_pythonize` |
 | 기본 변환기: `default`·`string`(`[^/]{minlength,maxlength}`, 기본 minlength 1), `int`(`\d+`, signed면 `-?`), `float`(`\d+\.\d+`), `uuid`, `path`(`[^/].*?`, `/`를 넘음), `any(a, b)`, 사용자 변환기는 `url_map.converters` | `werkzeug/routing/converters.py` |
+| 규칙은 `/`마다 부분으로 나뉘고 `part_isolating` 변환기만 있는 부분은 요청 경로의 세그먼트 하나에 맞춘다(정규식이 `.+`여도 `/`를 넘지 못한다). `part_isolating`이 아닌 변환기가 있는 부분부터 끝까지는 남은 경로 전체에 맞추는 정규식 하나다. `BaseConverter.part_isolating`은 True, `PathConverter`는 False이고, 하위 클래스 본문이 `regex`를 정의하고 `part_isolating`을 정의하지 않으면 `__init_subclass__`가 `"/" not in regex`로 둔다 | `werkzeug/routing/converters.py` `BaseConverter.__init_subclass__`, `rules.py` `Rule._parse_rule`(`final`), `matcher.py` `StateMachineMatcher.match` |
 | `merge_slashes`(기본 True)면 규칙의 연속 `/`를 하나로 합친다 | `rules.py` `Rule.compile` |
 | `strict_slashes`(기본 True): 끝 `/` 규칙은 `/` 없는 요청을 308로 넘기고, `/` 없는 규칙은 끝 `/` 요청과 맞지 않는다. False면 양쪽이 규칙에 닿는다 | `werkzeug/routing/matcher.py` `StateMachineMatcher.match` |
 | 매칭: 세그먼트마다 정적 전이를 먼저, 동적 전이는 가중치 순으로 시도하고 되돌아간다. method가 맞지 않으면 다른 규칙을 계속 찾고 끝내 없으면 405 | `matcher.py` `StateMachineMatcher.update`·`match` |
@@ -196,6 +214,22 @@ DefaultRouter의 상세 경로 형식 접미사 변형(`/orders/{}.{}`)은 한 �
     매개변수, 호출 결과)와 옵션을 쓴 대상의 `functools.wraps(X)`·
     `update_wrapper(W, X)`는 어느 뷰에 닿는지 모른다. 모두 `ANY`로 내리면 정밀도를 지나치게 잃으므로 GET 사실은 두고
     스코프 없는 `route-coverage:` 하나로 센다.
+- 사용자 변환기(`routes/flask/converter_class.py`·`rules.py`)는 클래스 `regex`(위 Django 절의 클래스 속성 규칙)와
+  `part_isolating`을 읽는다. `part_isolating`은 사슬(MRO)에서 `part_isolating`을 본문에 묶었거나 Werkzeug 변환기의 하위
+  클래스로서 `regex`를 본문에 묶은 첫 클래스가 정하고(Werkzeug 변환기를 상속하지 않는 믹스인의 `regex`에는 훅이 돌지
+  않는다), 그런 프로젝트 클래스가 없으면 처음 만나는 Werkzeug 변환기의 값이다. 정규식이 `/`와 맞을 수 있는 변환기가
+  `part_isolating`이고 그 세그먼트와 앞 세그먼트에 `part_isolating`이 아닌 변환기가 없으면 `/`를 넘지 않는 `regex`
+  파라미터(`{}`, 원문 `pattern`)다. 0.3.1은 `regex = ".+"`인 `BaseConverter` 하위 클래스를 `{**}`로 내 Werkzeug가 404로
+  거부하는 여러 세그먼트 경로와 맞췄다(Flask 3.1.3 `test_client`로 확인). 다음이면 `part_isolating`을 모르므로 `/`와 맞을
+  수 있는 정규식의 규칙은 dynamic과 `route-coverage:`("its part_isolating is not known")다: 리터럴이 아닌 값이나 위 클래스
+  속성 규칙의 모르는 묶음, 사슬에 해석하지 못한 기반이나 Werkzeug 변환기·`object`가 아닌 외부 기반이 있거나 Werkzeug 변환기가
+  없음, 사슬의 프로젝트 클래스의 장식자·클래스 키워드(메타클래스 등)·이름공간 쓰기·`__init__`·`__new__`·`__getattribute__`
+  (Werkzeug는 만든 객체의 속성을 읽는다), 기반 프로젝트 클래스의 `__init_subclass__`, 프로젝트 어디서든 `part_isolating`
+  이름의 속성 쓰기·리터럴 이름의 `setattr`·`delattr`·`__setattr__`·대상을 모르는 계산한 이름의 `setattr`(모든 사용자 변환기),
+  끝 이름이 사슬 클래스인 계산한 이름의 `setattr(X, name, …)`(그 변환기). `part_isolating`을 모르는 변환기가 있는 세그먼트
+  뒤도 모른다. `part_isolating`인데 정규식에 `/`가 있으면 세그먼트가 그 글자를 담을 수 없어 dynamic이다("regex contains /").
+  `/`와 맞지 않는 정규식은 `part_isolating`과 무관하게 전과 같다. `part_isolating`이 아니고 정규식에 `/`가 있는 변환기
+  (`[a-z]+/[a-z]+`)는 전처럼 `{**}`다(두 세그먼트만 받지만 넓게 잡는 쪽이다).
 - 장식자를 직접 부른 등록(`app.route(rule)(view)`, `bp.post(rule)(view)` — 문장·대입·주석 대입의 값, 겹친
   `app.route(a)(app.route(b)(view))` 포함)은 수신자가 알려진 앱·블루프린트면 `view_func=view`인 `add_url_rule`과 같다.
   수신자를 모르면 `route`만 한계로 세고, 모르는 수신자의 단축 장식자 모양(`handlers.get(name)(request)`)은 사전 조회 결과

@@ -117,7 +117,7 @@ bridge-facts v1 문서를 표준 출력에 쓴다: `platform: "python"`, `target
   `format_suffix_patterns`, `APIView`, generic view, viewset.
 - **Flask**: 모듈 수준·앱 팩토리의 `Flask(...)`·`Blueprint(...)`, `@route`, `@get`·`@post`·`@put`·`@delete`·
   `@patch`, `add_url_rule`, `register_blueprint`(중첩, `url_prefix`), `MethodView`·`View`, Werkzeug 변환기(`string`·
-  `int`·`float`·`uuid`·`path`·`any`·사용자), `strict_slashes`, `merge_slashes`.
+  `int`·`float`·`uuid`·`path`·`any`·`part_isolating`을 따르는 사용자 변환기), `strict_slashes`, `merge_slashes`.
 
 ### 사실을 만드는 방법
 
@@ -181,7 +181,16 @@ bridge-facts v1 문서를 표준 출력에 쓴다: `platform: "python"`, `target
 클래스 뷰 method는 본문 맨 위의 이름 대입·정의만 읽어 Flask가 만드는 대로 구한다: 본문에서 `methods`를 대입하지 않은
 `MethodView` 하위 클래스는 직접 기반의 `methods`와 가진 핸들러 이름의 합집합이고(`MethodView.__init_subclass__`), 그 밖의
 클래스는 보통 속성 조회라 `View.methods`에서 멈추며, `None`이나 빈 `methods`는 `GET`이다. 위처럼 증명하지 못하는 경우는
-`ANY`이고, 한 모듈에서 두 번 정의한 기반 클래스 이름은 여전히 마지막 정의로 푼다(`docs/HTTP-ROUTES.md`). 매개변수·지역
+`ANY`이고, 한 모듈에서 두 번 정의한 기반 클래스 이름은 여전히 마지막 정의로 푼다(`docs/HTTP-ROUTES.md`). Django·DRF·
+변환기 클래스에서 읽는 클래스 속성(`http_method_names`, DRF lookup 설정, 변환기 `regex`)은 파이썬이 만드는 클래스 사전을
+따른다: 사슬에서 그 이름을 묶은 첫 프로젝트 클래스가 이기고, 그 본문에서는 그 이름을 묶는 마지막 맨 위 문장이 정한다. 그
+문장이 다른 방법(블록 안, `+=`, `del`, 풀어 쓰는 대입, import)으로 묶거나, 이름을 `global`로 선언했거나, 값이 본문이
+묶는 이름을 읽거나, 본문이 `vars()`·`locals()`·`exec(code)`를 부르면 값을 모른다: 뷰는 `ANY`와 템플릿 스코프의
+`route-coverage:`, DRF 등록은 내지 않고 세며, 변환기 규칙은 `dynamic`이다. 정규식이 `/`와 맞을 수 있는 Flask 사용자 변환기는 Werkzeug가 part-isolating으로
+만들고(자기 `regex`에 `/`가 없는 하위 클래스의 기본값) 그 세그먼트나 앞 세그먼트에 part-isolating이 아닌 변환기가 없으면
+경로 세그먼트 하나에만 맞는다. `part_isolating`을 증명하지 못하면(리터럴이 아닌 값, 프로젝트 `__init__`·`__new__`·기반
+`__init_subclass__`, 클래스 장식자·메타클래스, Werkzeug 밖 기반, 클래스 본문 밖에서 `part_isolating`을 쓰는 코드) 그
+규칙은 `dynamic`과 `route-coverage:` 한계다. 매개변수·지역
 대입(바다코끼리 대상 포함)·클래스 본문 대입, 안쪽 함수가 `nonlocal`로 다시 묶는 이름은 파이썬처럼 같은 이름의 바깥
 앱·블루프린트·뷰를 가린다. `app.route(rule)(view)`와 같은 모양의 단축
 장식자(겹친 것 포함)는 `add_url_rule`처럼 내고, 클래스 본문·메서드와 `match`·`while`·`async with`·`try … except*`·

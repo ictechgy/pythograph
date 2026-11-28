@@ -18,7 +18,7 @@ from __future__ import annotations
 import ast
 from dataclasses import replace
 
-from pythograph.routes.classes import ActionInfo, ClassInfo, analyze_class, attribute_literal
+from pythograph.routes.classes import ActionInfo, ClassInfo, analyze_class, attribute_literal, class_attribute
 from pythograph.routes.django.urlconf import (
     DrfBinding,
     Endpoint,
@@ -214,7 +214,7 @@ class DrfRouterBuilder(RouterBuilder):
             value = _string_attribute(info, "lookup_value_regex", "[^/.]+")
             return None if value is None else f"(?P<{kwarg}>{value})"
         converter = _string_attribute(info, "lookup_value_converter", None)
-        if converter is None and "lookup_value_converter" not in info.attributes:
+        if converter is None and class_attribute(info, "lookup_value_converter") is None:
             converter = _string_attribute(info, "lookup_value_regex", "str")
         return None if converter is None else f"<{converter}:{kwarg}>"
 
@@ -372,7 +372,7 @@ def _string_attribute(info: ClassInfo, name: str, default: str | None) -> str | 
         문자열, 속성이 리터럴 문자열이 아니면 None.
     """
     value = attribute_literal(info, name)
-    if value is None and name not in info.attributes:
+    if value is None and class_attribute(info, name) is None:
         return default
     return value if isinstance(value, str) else None
 

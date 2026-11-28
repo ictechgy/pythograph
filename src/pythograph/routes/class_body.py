@@ -1,12 +1,13 @@
-"""Flask 클래스 뷰 본문에서 정적으로 읽을 수 없는 이름 묶음과 `__init_subclass__` 훅의 `super()` 호출을 판정한다.
+"""클래스 본문에서 정적으로 읽을 수 없는 이름 묶음과 `__init_subclass__` 훅의 `super()` 호출을 판정한다.
 
 `analyze_class`·`own_assignment`는 본문 맨 위의 이름 대입(`x = …`, 값 있는 `x: T = …`)과 함수 정의만 읽는다. 같은
 이름을 블록(`if`·`try`·`for`·`with`·`match`) 안에서 묶거나, 누적 대입·`del`·풀어 쓰는 대입·바다코끼리·import·
-`global`으로 묶으면 클래스 사전의 값은 실행 경로에 따라 달라지므로 Flask `methods` 판정(`view_methods`)은 그 이름을
-모른다고 본다. 본문이 인자 없는 `vars()`·`locals()`나 인자 하나인 `exec(…)`를 부르면 클래스 사전의 어떤 이름이든 바꿀 수
-있으므로 모든 이름을 모른다(`NAMESPACE_WRITES`). 안쪽 함수·클래스·람다·내포 식의 본문은 클래스 사전에 이름을 묶지
-않으므로(메서드의 지역 변수 `methods`) 보지 않는다. 클래스 장식자가 받은 클래스를 그대로 돌려주는지도 여기서 본다
-(`returns_its_argument`). Django·DRF 판정은 이 모듈을 쓰지 않는다.
+`global`으로 묶으면 클래스 사전의 값은 실행 경로에 따라 달라지므로 그 이름을 모른다고 본다. Flask `methods` 판정
+(`flask/view_methods`)과 `analyze_class`가 모으는 클래스 속성 값(Django `http_method_names`, DRF lookup 속성, 변환기
+`regex`, `classes.class_body_values`)이 이 판정을 쓴다. 본문이 인자 없는 `vars()`·`locals()`나 인자 하나인 `exec(…)`를
+부르면 클래스 사전의 어떤 이름이든 바꿀 수 있으므로 모든 이름을 모른다(`NAMESPACE_WRITES`). 안쪽 함수·클래스·람다·내포
+식의 본문은 클래스 사전에 이름을 묶지 않으므로(메서드의 지역 변수 `methods`) 보지 않는다. 클래스 장식자가 받은 클래스를
+그대로 돌려주는지도 여기서 본다(`returns_its_argument`, Flask 클래스 뷰만 쓴다).
 """
 
 from __future__ import annotations
@@ -41,15 +42,55 @@ def irregular_names(node: ast.ClassDef) -> frozenset[str]:
     Returns:
         이름 집합.
     """
+    return frozenset(name for statement in node.body for name in statement_irregular_names(statement))
+
+
+def statement_irregular_names(statement: ast.stmt) -> frozenset[str]:
+    """본문 맨 위 문장 하나가 이름 대입·함수 정의가 아닌 방법으로 묶거나 지우는 이름을 모은다(`irregular_names`).
+
+    Args:
+        statement: 클래스 본문 맨 위 문장.
+
+    Returns:
+        이름 집합(이름공간 전체를 바꿀 수 있는 호출이 있으면 `NAMESPACE_WRITES` 포함).
+    """
     found: set[str] = set()
-    for statement in node.body:
-        regular = _plain_targets(statement)
-        for name in _bindings(statement):
-            if name in regular:
-                regular.remove(name)
-            else:
-                found.add(name)
+    regular = _plain_targets(statement)
+    for name in _bindings(statement):
+        if name in regular:
+            regular.remove(name)
+        else:
+            found.add(name)
     return frozenset(found)
+
+
+def scope_declarations(node: ast.ClassDef) -> frozenset[str]:
+    """본문이 `global`·`nonlocal`로 선언한 이름을 모은다. 그 이름의 묶음은 선언 위치와 무관하게 클래스 사전이 아니라
+    바깥 범위에 간다. 안쪽 함수·클래스·람다·내포 식의 선언은 그 범위의 것이라 보지 않는다.
+
+    Args:
+        node: 클래스 정의.
+
+    Returns:
+        이름 집합.
+    """
+    return frozenset(name for statement in node.body for name in _declarations(statement))
+
+
+def _declarations(node: ast.AST) -> Iterator[str]:
+    """노드가 둘러싼 범위의 `global`·`nonlocal` 선언 이름을 낸다. 안쪽 범위는 걷지 않는다.
+
+    Args:
+        node: 구문 노드.
+
+    Returns:
+        이름 반복자.
+    """
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        yield from node.names
+    elif not isinstance(node, (*_DEFINITIONS, *_SCOPED_EXPRESSIONS)):
+        for child in ast.iter_child_nodes(node):
+            yield from _declarations(child)
 
 
 def _plain_targets(statement: ast.stmt) -> list[str]:

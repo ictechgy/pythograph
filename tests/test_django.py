@@ -14,6 +14,7 @@ import pytest
 
 from pythograph.exchange.order import order_problem
 from pythograph.routes import classes as classes_module
+from pythograph.routes.class_body import NAMESPACE_WRITES
 from pythograph.routes.classes import ClassInfo, analyze_class
 from pythograph.routes.django import extract as extract_module
 from pythograph.routes.django.extract import DEFAULT_CONVERTERS, route_to_regex
@@ -334,6 +335,249 @@ def test_auth_views(make_project: Callable[[dict[str, str]], Path]) -> None:
         ("GET", "/reset/done/", False, None),
     } == rows
     assert not any("views accept methods" in text for text in document["limitations"])  # type: ignore[union-attr]
+
+
+#: 세 핸들러를 정의하는 클래스 뷰 본문 조각이다(속성 사례의 본문 뒤에 붙인다).
+THREE_HANDLERS = """
+                def get(self, request):
+                    pass
+                def post(self, request):
+                    pass
+                def delete(self, request):
+                    pass
+"""
+
+
+def test_class_attributes_follow_the_class_body(make_project: Callable[[dict[str, str]], Path]) -> None:
+    """`http_method_names`는 파이썬이 클래스 사전을 만드는 대로 읽는다(Django 6.1.3 `_allowed_methods()`로 확인).
+
+    같은 이름을 묶는 마지막 맨 위 문장이 이긴다(전에는 첫 대입이 이겨 GET만 받는 `Twice`에 거짓 POST를, 기반의 두 번째
+    대입을 쓰는 `Child`에서 GET·DELETE를 한계 없이 뺐다). 앞 블록의 묶음은 뒤 맨 위 대입이 덮는다. 마지막 묶음이 블록
+    안·누적 대입·`del`·풀어 쓰기·import이거나 이름을 `global`로 선언했거나 본문이 이름공간을 쓰면 값을 모르므로 `ANY`와
+    한계다. 이름공간을 쓴 기반보다 하위 클래스의 맨 위 대입이 앞서고, 이름공간을 쓴 하위 클래스는 기반의
+    대입을 가릴 수 있다. 메서드 지역 변수·안쪽 클래스는 묶음이 아니다.
+    """
+    cases = {
+        "Twice": ['http_method_names = ["get", "post"]', 'http_method_names = ["get"]'],
+        "Annotated": ['http_method_names = ["get"]', 'http_method_names: list = ["delete"]'],
+        "Targets": ['http_method_names = ["get"]', 'http_method_names = other = ["post"]'],
+        "BlockFirst": ["if FLAG:", '    http_method_names = ["post"]', 'http_method_names = ["get"]'],
+        "Local": [
+            'http_method_names = ["get"]',
+            "def helper(self):",
+            '    http_method_names = ["post"]',
+            "    return http_method_names",
+            "class Meta:",
+            '    http_method_names = ["post"]',
+        ],
+        "BlockLast": ['http_method_names = ["get", "post"]', "if FLAG:", '    http_method_names = ["get"]'],
+        "Augmented": ['http_method_names = ["get"]', 'http_method_names += ["post"]'],
+        "Deleted": ['http_method_names = ["get"]', "del http_method_names"],
+        "Unpacked": ['http_method_names = ["get"]', 'http_method_names, other = ["post"], 1'],
+        "Imported": ['http_method_names = ["get"]', "from os import sep as http_method_names"],
+        "Declared": ["global http_method_names", 'http_method_names = ["get"]'],
+        "Captured": ["ns = vars()", 'http_method_names = ["get"]', 'ns["http_method_names"] = ["post"]'],
+    }
+    views = "".join(
+        f"            class {name}(View):\n" + "".join(f"                {line}\n" for line in lines) + THREE_HANDLERS
+        for name, lines in cases.items()
+    )
+    root = _project(
+        make_project,
+        {
+            "site_pkg/urls.py": "from django.urls import path\nfrom site_pkg import views\nurlpatterns = [\n"
+            + "".join(
+                f'    path("{name.lower()}/", views.{name}.as_view()),\n'
+                for name in [*cases, "Child", "Shadowed", "NamespacedChild"]
+            )
+            + '    path("logout/", views.Logout.as_view()),\n]\n',
+            "site_pkg/views.py": """
+            import os
+            from django.contrib.auth.views import LogoutView
+            from django.views import View
+            FLAG = os.environ.get("FLAG")
+            class Base(View):
+                http_method_names = ["post"]
+                http_method_names = ["get", "post", "delete"]
+            """
+            + THREE_HANDLERS
+            + """
+            class Child(Base):
+                pass
+            class Namespaced(View):
+                vars()["http_method_names"] = ["post"]
+            """
+            + THREE_HANDLERS
+            + """
+            class Shadowed(Namespaced):
+                http_method_names = ["get"]
+            class Plain(View):
+                http_method_names = ["get"]
+            """
+            + THREE_HANDLERS
+            + """
+            class NamespacedChild(Plain):
+                vars()["http_method_names"] = ["post"]
+            class Logout(LogoutView):
+                if FLAG:
+                    http_method_names = ["get", "post"]
+                def get(self, request):
+                    pass
+"""
+            + views,
+        },
+    )
+    document = routes_document(root)
+    methods: dict[str, set[str]] = {}
+    for method, channel, _, _ in fact_rows(document):
+        methods.setdefault(str(channel), set()).add(str(method))
+    assert methods == {
+        "/twice/": {"GET"},
+        "/annotated/": {"DELETE"},
+        "/targets/": {"POST"},
+        "/blockfirst/": {"GET"},
+        "/local/": {"GET"},
+        "/child/": {"GET", "POST", "DELETE"},
+        "/shadowed/": {"GET"},
+        "/namespacedchild/": {"ANY"},
+        "/blocklast/": {"ANY"},
+        "/augmented/": {"ANY"},
+        "/deleted/": {"ANY"},
+        "/unpacked/": {"ANY"},
+        "/imported/": {"ANY"},
+        "/declared/": {"ANY"},
+        "/captured/": {"ANY"},
+        "/logout/": {"ANY"},
+    }
+
+
+def test_converter_and_lookup_attributes_follow_the_class_body(
+    make_project: Callable[[dict[str, str]], Path],
+) -> None:
+    """변환기 `regex`와 DRF lookup 속성도 마지막 맨 위 묶음을 읽는다(Django 6.1.3 resolver·DRF 3.18.3 router로 확인).
+
+    첫 대입을 읽어 `.+`로 바꾼 변환기를 `{}`로, `[^/]+/[^/]+`로 바꾼 lookup을 `{}` 하나로 한계 없이 냈다. 블록 안에서
+    다시 묶으면 값을 모르므로 dynamic·불투명 등록 한계다. 값 식이 본문이 묶는 이름을 읽으면
+    (`PATTERN = …; regex = PATTERN`) 클래스 사전의 그 이름이 모듈 상수를 가리므로 모듈 상수 `.+`를 읽어 `{**}`로 내지
+    않고 dynamic이다.
+    """
+    root = _project(
+        make_project,
+        {
+            "site_pkg/urls.py": """
+            from django.urls import include, path, register_converter
+            from rest_framework.routers import SimpleRouter
+            from site_pkg import views
+            register_converter(views.Rest, "rest")
+            register_converter(views.Blocked, "blocked")
+            register_converter(views.Shadowed, "shadowed")
+            router = SimpleRouter()
+            router.register("twice", views.Twice, basename="twice")
+            router.register("block", views.Block, basename="block")
+            urlpatterns = [path("f/<rest:x>", views.page), path("g/<blocked:x>", views.page),
+                           path("h/<shadowed:x>", views.page), path("", include(router.urls))]
+        """,
+            "site_pkg/views.py": """
+            import os
+            from rest_framework import viewsets
+            class Rest:
+                regex = "[0-9]+"
+                regex = ".+"
+            class Blocked:
+                regex = "[0-9]+"
+                if os.environ.get("FLAG"):
+                    regex = ".+"
+            PATTERN = ".+"
+            class Shadowed:
+                PATTERN = "[0-9]+"
+                regex = PATTERN
+            class Twice(viewsets.ViewSet):
+                lookup_value_regex = "[0-9]+"
+                lookup_value_regex = "[^/]+/[^/]+"
+                def retrieve(self, request, pk=None):
+                    pass
+            class Block(viewsets.ViewSet):
+                lookup_value_regex = "[0-9]+"
+                if os.environ.get("FLAG"):
+                    lookup_value_regex = "[^/]+/[^/]+"
+                def retrieve(self, request, pk=None):
+                    pass
+            def page(request, x):
+                pass
+        """,
+        },
+    )
+    document = routes_document(root)
+    rows = fact_rows(document)
+    assert ("ANY", "/f/{**}", False, "site_pkg/views.py#page") in rows
+    assert ("ANY", "f/<rest:x>", True, "site_pkg/views.py#page") not in rows
+    assert next(row for row in rows if "g/" in str(row[1]))[2] is True
+    assert next(row for row in rows if "h/" in str(row[1]))[2] is True
+    assert ("GET", "/twice/{}/{}/", False, "site_pkg/views.py#Twice.retrieve") in rows
+    assert not any(str(row[1]).startswith("/block") for row in rows)
+    limitations = document["limitations"]
+    assert any("lookup settings that are not literal" in text for text in limitations)  # type: ignore[union-attr]
+    assert any("converter has a regex that is not a literal" in text for text in limitations)  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("x = 1\nx = 2", {"x": "2"}),
+        ("x: int = 1\nx = 2\ny: int", {"x": "2"}),
+        ("x = y = 1", {"x": "1", "y": "1"}),
+        ("x = 1\ndef x(self): pass", {"x": None}),
+        ("def x(self): pass\nx = 1", {"x": "1"}),
+        ("x = 1\nclass x: pass", {"x": None}),
+        ("if c:\n    x = 1\nx = 2", {"x": "2"}),
+        ("x = 2\nif c:\n    x = 1", {"x": None}),
+        ("x = 1\nx += 1", {"x": None}),
+        ("x = 1\ndel x", {"x": None}),
+        ("x = 1\nx, y = 1, 2", {"x": None, "y": None}),
+        ("x = 1\n(x := 2)", {"x": None}),
+        ("x = 1\nfor x in (): pass", {"x": None}),
+        ("x = 1\nimport os as x", {"x": None}),
+        ("global x\nx = 1", {"x": None}),
+        ("x = 1\nglobal y", {"x": "1", "y": None}),
+        ("x = 1\ndef f(self):\n    x = 2\n    global z", {"x": "1", "f": None}),
+        ("x = 1\nvars()['y'] = 2", {"x": None, NAMESPACE_WRITES: None}),
+        ("x = 1\nz = [locals() for _ in ()]", {"x": "1", "z": "[locals() for _ in ()]"}),
+        ("x = OUTER", {"x": "OUTER"}),
+        ("p = 'a'\nx = p", {"p": "'a'", "x": None}),
+        ("x = p + 'b'\np = 'a'", {"x": None, "p": "'a'"}),
+    ],
+)
+def test_class_body_values_follow_the_last_top_level_binding(body: str, expected: dict[str, str | None]) -> None:
+    """`class_body_values`: 이름마다 마지막 맨 위 묶음 문장이 값을 정하고, 다른 묶음·`global`·이름공간 쓰기는 모른다."""
+    node = ast.parse("class C:\n" + "".join(f"    {line}\n" for line in body.splitlines())).body[0]
+    assert isinstance(node, ast.ClassDef)
+    values = classes_module.class_body_values(node)
+    assert {name: None if value is None else ast.unparse(value) for name, value in values.items()} == expected
+
+
+def test_class_body_values_are_remembered(
+    make_project: Callable[[dict[str, str]], Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """같은 클래스가 여러 등록의 사슬에 나와도 본문 판정(`class_body_values`)은 클래스마다 한 번이다.
+
+    등록마다 사슬의 모든 본문을 다시 걸어 깊이 30 사슬 6,000개를 등록한 프로젝트가 1.7배 느려졌다.
+    """
+    calls: list[str] = []
+    original = classes_module._body_values
+
+    def counting(node: ast.ClassDef) -> dict[str, ast.expr | None]:
+        calls.append(node.name)
+        return original(node)
+
+    monkeypatch.setattr(classes_module, "_body_values", counting)
+    depth = 20
+    views = "from django.views import View\nclass V0(View):\n    def get(self, request):\n        pass\n"
+    views += "".join(f"class V{i}(V{i - 1}):\n    name = {i}\n" for i in range(1, depth))
+    urls = "from django.urls import path\nfrom site_pkg import views\nurlpatterns = [\n"
+    urls += "".join(f'    path("v{i}/", views.V{i}.as_view()),\n' for i in range(depth)) + "]\n"
+    root = _project(make_project, {"site_pkg/views.py": views, "site_pkg/urls.py": urls})
+    assert len(routes_document(root)["facts"]) == depth  # type: ignore[arg-type]
+    assert sorted(calls) == sorted(f"V{i}" for i in range(depth))
 
 
 def test_generic_base_views_and_template_mixins(make_project: Callable[[dict[str, str]], Path]) -> None:

@@ -107,7 +107,7 @@
   그 아래 원시 스트림에 끝까지 쓰므로(짧은 쓰기는 남은 바이트로 다시 쓴다) 네 경우 모두 2이고 남는 바이트가 없다. 성공한
   출력의 바이트는 같고, 문서 전체를 한꺼번에 인코딩하지 않아 쓰는 동안의 할당 최고점도 줄었다(20 Mi 문자 문서
   20,971,893 B → 2,098,118 B). 주입한 스트림(라이브러리 호출)은 전처럼 그 스트림의 `write`로 쓴다.
-- Flask 클래스 뷰의 methods를 Flask가 만드는 대로 구한다(`routes/flask/view_methods.py`·`class_body.py`). 기반 클래스가
+- Flask 클래스 뷰의 methods를 Flask가 만드는 대로 구한다(`routes/flask/view_methods.py`·`routes/class_body.py`). 기반 클래스가
   `methods`를 정의하면 그 값만 내서, 하위 클래스가 정의하거나 상속한 핸들러(`class Child(Base): def put`)·믹스인 값·다른 기반
   값이 사실도 한계도 없이 빠졌다. 이제 본문이 `methods`를 정의하지 않은 `MethodView` 하위 클래스는 직접 기반의 값과
   `hasattr`인 핸들러의 합집합이다(`MethodView.__init_subclass__`, `docs/HTTP-ROUTES.md`에 적은 규칙은 그대로다). 값은 본문 맨
@@ -128,6 +128,28 @@
   본문이 비지 않은 리터럴 목록을 한 번 대입한 클래스와 사슬 어디에도 `methods` 정의·쓰기가 없는 클래스는 사슬에
   `__init_subclass__`·클래스 장식자·메타클래스·블록 안 묶음이 없으면 사실이 바뀌지 않는다. 같은 모듈에서 다시 묶인 기반
   클래스 이름은 여전히 마지막 정의로 풀어 거짓 사실이 남을 수 있다.
+- Django 클래스 뷰의 `http_method_names`, DRF viewset의 lookup 속성, `register_converter`·Flask `url_map.converters` 변환기
+  클래스의 `regex`를 본문의 첫 대입으로 읽어(`setdefault`), 같은 이름을 다시 대입한 클래스에서 거짓 사실이 나왔다:
+  `http_method_names = ["get", "post"]` 뒤 `["get"]`인 뷰의 POST(Django 6.1.3은 405), 기반의 두 번째 대입을 쓰는 하위 클래스에서
+  빠진 GET·DELETE, `regex = "[0-9]+"` 뒤 `".+"`인 Django 변환기의 `{}`(실제는 `{**}`), `lookup_value_regex`를 `"[^/]+/[^/]+"`로
+  다시 대입한 viewset의 `/t/{}/`(실제는 `/t/{}/{}/`). 이제 파이썬이 클래스 사전을 만드는 대로 읽는다(`routes/classes.py`
+  `class_body_values`, 규칙은 `docs/HTTP-ROUTES.md`): 한 본문에서는 그 이름을 묶는 마지막 맨 위 문장이 값을 정하고, 그 문장이
+  블록 안 대입·누적 대입·`del`·풀어 쓰는 대입·바다코끼리·import이거나 이름을 `global`로 선언했거나 값이 본문이 묶는 이름을
+  읽거나(`PATTERN = …; regex = PATTERN`, 전에는 모듈 상수로 평가했다) 본문이 `vars()`·`locals()`·`exec(code)`를 부르면 값을
+  모른다(뷰는 `ANY`와 템플릿 스코프의 `route-coverage:`, DRF 등록은 "lookup settings that are not literal"
+  `route-coverage:`, 변환기 규칙은 dynamic). 전에는 이런 블록 안 묶음을 무시하고 첫 맨 위 대입이나 기본값을 써서 거짓 사실을
+  낼 수 있었다. 앞 블록의 묶음 뒤에 맨 위 대입이 오면 그 대입의 값이다. 본문 밖 속성 쓰기·클래스 장식자·메타클래스·
+  `__init_subclass__`·`__init__`의 인스턴스 속성은 전처럼 보지 않는다.
+- Flask 사용자 변환기의 정규식이 `/`와 맞으면(`regex = ".+"`·`".*"`·`r"\S+"`) `{**}`(`path` 제약)로 내서, Werkzeug 3.1.9가
+  `part_isolating`(자기 `regex`에 `/`가 없는 `BaseConverter` 하위 클래스의 기본값)으로 세그먼트 하나에만 맞추고 404로 거부하는
+  `/files/a/b`와도 맞췄다(Flask 3.1.3 `test_client`로 확인). 이제 `part_isolating`을 Werkzeug가 정하는 대로 구하고
+  (`routes/flask/converter_class.py`), 그 세그먼트와 앞 세그먼트에 `part_isolating`이 아닌 변환기(`path` 등)가 없으면 `/`를 넘지
+  않는 `regex` 파라미터(`{}`, 원문 `pattern`)로 낸다. `PathConverter` 하위 클래스가 자기 `regex`를 정의한 경우도 그렇다. 값을
+  모르면(리터럴이 아닌 값, 사슬의 프로젝트 `__init__`·`__new__`·`__getattribute__`·기반 `__init_subclass__`·클래스 장식자·
+  메타클래스·이름공간 쓰기, Werkzeug 밖 기반, 프로젝트 어디서든 클래스 본문 밖에서 `part_isolating`을 쓰는 코드) 그 규칙은
+  dynamic과 `route-coverage:`("its part_isolating is not known")이고, `part_isolating`인데 정규식에 `/`가 있으면 dynamic이다.
+  `/`와 맞지 않는 정규식과 `part_isolating = False`인 변환기는 전과 같다. 위 첫 대입 수정만 하면 `regex = "[^/]+"` 뒤 `".+"`인
+  변환기가 맞던 `{}`에서 거짓 `{**}`가 되므로 함께 고쳤다.
 
 ### Changed
 
