@@ -438,7 +438,7 @@ def test_router_changes_outside_the_model_become_opaque(make_project: MakeProjec
 
 
 def test_router_attribute_writes_after_creation(make_project: MakeProject) -> None:
-    """생성 뒤 `include_root_view`·`include_format_suffixes`·`trailing_slash` 대입을 반영한다. 모르는 대입은 불투명이다."""
+    """생성 뒤 `include_root_view`·`include_format_suffixes`·`trailing_slash` 대입을 반영한다(그 밖은 불투명)."""
     root = make_project(
         {
             **BASE,

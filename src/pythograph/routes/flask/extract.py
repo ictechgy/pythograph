@@ -158,6 +158,11 @@ _ROUTING_EXTENSIONS = ("flask_restful", "flask_restx", "flask_smorest", "connexi
 MAX_BLUEPRINT_REGISTRATIONS = 2 * MAX_FACTS
 
 #: 순환을 닫는 하위 블루프린트 등록의 limitation 문장 틀이다.
+_UNRESOLVED_BLUEPRINTS = (
+    "{count} Flask register_blueprint calls register a blueprint that could not be resolved statically (for example "
+    "one imported from outside the project), so its routes were not extracted"
+)
+
 _REGISTRATION_CYCLE = (
     "{count} Flask blueprint registrations close a registration cycle that Flask cannot complete, "
     "so they were not followed"
@@ -194,32 +199,136 @@ _UNMODELED_REGISTRATIONS = (
 )
 
 
+#: 설정을 쓰거나 읽은 자리다: (모듈 경로, 함수 점 경로).
+_Site = tuple[str, str]
+
+#: `url_map.converters`의 키를 확정하지 못한 쓰기(`converters[name] = C`, `converters.update(other)`)의 설정 열쇠다.
+_ANY_CONVERTER = "converter:*"
+
+#: 값을 모르는 사용자 변환기다(정규식도 `part_isolating`도 증명하지 못한다).
+_UNKNOWN_CONVERTER = CustomConverter(regex=None, part_isolating=None)
+
+
+@dataclass(frozen=True)
+class _Moment:
+    """규칙·블루프린트 등록이 앱의 URL 맵 설정을 읽는 시점.
+
+    Werkzeug는 규칙을 맵에 넣을 때(`Map.add` → `Rule.bind`·`compile`) `strict_slashes`·`merge_slashes`와 변환기를
+    읽는다. 그 뒤에 바꾼 설정은 이미 넣은 규칙에 닿지 않는다.
+
+    Attributes:
+        site: 등록 문장이 있는 자리.
+        sequence: 걷는 순서로 매긴 순번(같은 자리의 설정 쓰기와 앞뒤를 견준다).
+    """
+
+    site: _Site
+    sequence: int
+
+
+@dataclass(frozen=True)
+class _Registration:
+    """`X.register_blueprint(child, url_prefix=…)` 하나.
+
+    Attributes:
+        child: 등록한 블루프린트.
+        option: 등록 옵션 `url_prefix`(없으면 None, 모르면 `UNKNOWN`).
+        location: 등록 위치.
+        proven: 등록이 거친 이름이 모두 정적 객체 하나로 증명되는지.
+        moment: 등록 시점.
+        own_prefix: 등록 문장에서 본 블루프린트 자신의 `url_prefix`.
+    """
+
+    child: _Object
+    option: object
+    location: Location
+    proven: bool
+    moment: _Moment
+    own_prefix: object
+
+
 @dataclass
 class _Object:
     """Flask 앱 또는 블루프린트 객체.
 
     Attributes:
         kind: `app` 또는 `blueprint`.
-        key: (모듈 경로, 함수 점 경로, 변수 이름).
-        url_prefix: 블루프린트 기본 접두사(없으면 None, 모르면 `UNKNOWN`).
+        key: (모듈 경로, 함수 점 경로, 변수 이름). 함수 안에서 같은 이름에 다시 만든 객체는 키가 같다.
+        url_prefix: 블루프린트 기본 접두사(없으면 None, 모르면 `UNKNOWN`). 걷는 동안의 현재 값이다.
         static: 정적 파일 URL 경로(없으면 None, 모르면 `UNKNOWN`).
-        strict_slashes: 앱 `url_map.strict_slashes`(모르면 `UNKNOWN`).
-        merge_slashes: 앱 `url_map.merge_slashes`.
-        converters: 앱 사용자 변환기.
         rules: 이 객체에 단 규칙.
-        children: 등록한 하위 블루프린트(블루프린트, 등록 옵션 `url_prefix`, 위치, 등록이 거친 이름이 모두 정적 객체
-            하나로 증명되는지).
+        children: 등록한 하위 블루프린트.
+        order: 생성 순번(객체마다 다르다. 키가 같은 객체를 가린다).
+        history: 앱 URL 맵 설정 쓰기 기록(`strict_slashes`·`merge_slashes`·`converter:<이름>` → (자리, 순번, 값)).
+        prefix_writes: 생성 뒤 `X.url_prefix = …`를 쓴 자리들.
     """
 
     kind: str
     key: tuple[str, str, str]
     url_prefix: object = None
     static: object = None
-    strict_slashes: object = True
-    merge_slashes: object = True
-    converters: dict[str, CustomConverter] = field(default_factory=dict)
     rules: list[_Rule] = field(default_factory=list)
-    children: list[tuple[_Object, object, Location, bool]] = field(default_factory=list)
+    children: list[_Registration] = field(default_factory=list)
+    order: int = 0
+    history: dict[str, list[tuple[_Site, int, object]]] = field(default_factory=dict)
+    prefix_writes: list[_Site] = field(default_factory=list)
+
+    def write(self, key: str, site: _Site, sequence: int, value: object) -> None:
+        """URL 맵 설정 쓰기를 기록한다.
+
+        Args:
+            key: 설정 열쇠.
+            site: 쓴 자리.
+            sequence: 순번.
+            value: 쓴 값(모르면 `UNKNOWN`).
+        """
+        self.history.setdefault(key, []).append((site, sequence, value))
+
+    def setting(self, key: str, default: object, moment: _Moment) -> object:
+        """등록 시점에 보이는 설정 값을 구한다.
+
+        쓰기가 모두 등록과 같은 자리(같은 모듈 수준 또는 같은 함수)에 있으면 문장 순서대로 등록 앞의 마지막 쓰기를
+        쓴다. 다른 자리의 쓰기는 등록과의 앞뒤를 증명하지 못한다: 쓰기가 하나뿐이면 설정을 먼저 하고 등록하는 보통의
+        구조로 보고 그 값을 쓰고, 여러 번이면 모른다.
+
+        Args:
+            key: 설정 열쇠.
+            default: 쓰기가 없을 때의 값.
+            moment: 등록 시점.
+
+        Returns:
+            값(모르면 `UNKNOWN`).
+        """
+        writes = self.history.get(key)
+        if not writes:
+            return default
+        if all(site == moment.site for site, _, _ in writes):
+            value = default
+            for _, sequence, written in writes:
+                if sequence < moment.sequence:
+                    value = written
+            return value
+        return writes[0][2] if len(writes) == 1 else UNKNOWN
+
+    def converters_at(self, moment: _Moment) -> dict[str, CustomConverter]:
+        """등록 시점에 보이는 사용자 변환기를 구한다.
+
+        Args:
+            moment: 등록 시점.
+
+        Returns:
+            변환기 이름 → 속성(모르는 변환기는 정규식·`part_isolating`이 None).
+        """
+        found: dict[str, CustomConverter] = {}
+        blurred = self.setting(_ANY_CONVERTER, None, moment) is not None
+        for key in self.history:
+            if key == _ANY_CONVERTER or not key.startswith("converter:"):
+                continue
+            value = self.setting(key, None, moment)
+            if isinstance(value, CustomConverter):
+                found[key.split(":", 1)[1]] = _UNKNOWN_CONVERTER if blurred else value
+            elif value is UNKNOWN:
+                found[key.split(":", 1)[1]] = _UNKNOWN_CONVERTER
+        return found
 
 
 @dataclass(frozen=True)
@@ -228,6 +337,7 @@ class _Rule:
 
     Attributes:
         rebound: 규칙을 단 앱·블루프린트 이름이 정적 객체 하나로 증명되지 않는다(다시 묶이는 모듈 이름).
+        moment: 규칙을 단 시점(앱에 직접 단 규칙이 그때의 URL 맵 설정을 읽는다).
     """
 
     rule: str | None
@@ -237,6 +347,7 @@ class _Rule:
     location: Location
     uncertain: bool
     rebound: bool = False
+    moment: _Moment | None = None
 
 
 @dataclass(frozen=True)
@@ -260,7 +371,7 @@ class _Emission:
     """
 
     extraction: Extraction
-    registered: set[tuple[str, str, str]] = field(default_factory=set)
+    registered: set[int] = field(default_factory=set)
     registrations: int = 0
     capped: bool = False
     counted: int = 0
@@ -318,7 +429,7 @@ def extract_flask(symbols: SymbolTable, options: FlaskOptions) -> Extraction:
         _emit_object(app, None, emission, app, "root")
         _static_gap(app, None, extraction)
     for blueprint in collector.blueprints():
-        if blueprint.key not in emission.registered and blueprint.rules:
+        if blueprint.order not in emission.registered and blueprint.rules:
             extraction.add_gap(
                 "unresolved-route-prefix:",
                 "{count} Flask blueprints are registered in a way that "
@@ -354,9 +465,14 @@ def _emit_object(
     emission: _Emission,
     app: _Object | None,
     anchor: str,
-    path: tuple[tuple[str, str, str], ...] = (),
+    path: tuple[int, ...] = (),
+    moment: _Moment | None = None,
 ) -> None:
     """객체의 규칙과 등록한 하위 블루프린트를 선언으로 낸다.
+
+    앱에 직접 단 규칙은 규칙을 단 시점의, 블루프린트의 규칙은 그 블루프린트(또는 그것을 담은 블루프린트)를 앱에 등록한
+    시점의 URL 맵 설정을 읽는다(`_Moment`). 블루프린트 자신의 `url_prefix`는 등록 문장에서 본 값이다. 생성 뒤
+    `bp.url_prefix = …`를 등록과 다른 자리에서 쓰면 앞뒤를 증명하지 못하므로 접두사를 모른다.
 
     등록 경로(앱부터 이 객체까지)에 이미 있는 객체를 다시 등록하면 순환이다. Flask는 그런 앱을 등록하다 실패하므로
     (자기 등록은 ValueError, 서로 등록은 끝없는 재귀) 따라가지 않고 한계로 센다. 같은 블루프린트를 다른 경로로 다시
@@ -369,31 +485,38 @@ def _emit_object(
         emission: 선언을 내는 상태(수정한다).
         app: 규칙을 담는 앱(변환기·슬래시 설정용, 등록되지 않은 블루프린트면 None).
         anchor: 경로 앵커.
-        path: 이 객체를 등록한 경로의 객체 키(앱부터).
+        path: 이 객체를 등록한 경로의 객체 순번(앱부터).
+        moment: 이 블루프린트를 앱에 등록한 시점(앱이면 None).
     """
     extraction = emission.extraction
     if obj.kind == "blueprint" and app is not None:
-        emission.registered.add(obj.key)
+        emission.registered.add(obj.order)
     for rule in obj.rules:
-        _emit_rule(rule, prefix, extraction, app, anchor, is_test_path(rule.location.path))
-    path = (*path, obj.key)
-    for child, option_prefix, _location, proven in obj.children:
+        seen = rule.moment if obj.kind == "app" else moment
+        _emit_rule(rule, prefix, extraction, app, anchor, is_test_path(rule.location.path), seen)
+    path = (*path, obj.order)
+    for registration in obj.children:
+        child = registration.child
         if app is None:
             return
-        if child.key in path:
+        if child.order in path:
             extraction.add_gap("route-coverage:", _REGISTRATION_CYCLE)
             continue
         if not emission.may_register():
             return
-        child_prefix = _child_prefix(prefix, option_prefix, child.url_prefix) if proven else UNKNOWN
-        if not proven:
+        elsewhere = any(site != registration.moment.site for site in child.prefix_writes)
+        own_prefix = UNKNOWN if elsewhere else registration.own_prefix
+        child_prefix = _child_prefix(prefix, registration.option, own_prefix) if registration.proven else UNKNOWN
+        if not registration.proven:
             extraction.add_gap("unresolved-route-prefix:", _REBOUND_REGISTRATIONS)
         elif child_prefix is UNKNOWN:
             extraction.add_gap(
                 "unresolved-route-prefix:",
                 "{count} Flask blueprint registrations use a url_prefix that is not a literal",
             )
-        _emit_object(child, child_prefix, emission, app, "base" if child_prefix is UNKNOWN else anchor, path)
+        child_moment = registration.moment if obj.kind == "app" else moment
+        child_anchor = "base" if child_prefix is UNKNOWN else anchor
+        _emit_object(child, child_prefix, emission, app, child_anchor, path, child_moment)
         _static_gap(child, child_prefix, extraction)
 
 
@@ -434,7 +557,13 @@ def _joined_rule(prefix: object, rule: str) -> str | None:
 
 
 def _emit_rule(
-    rule: _Rule, prefix: object, extraction: Extraction, app: _Object | None, anchor: str, test_source: bool
+    rule: _Rule,
+    prefix: object,
+    extraction: Extraction,
+    app: _Object | None,
+    anchor: str,
+    test_source: bool,
+    moment: _Moment | None = None,
 ) -> None:
     """규칙 하나를 선언으로 낸다. 다시 묶이는 모듈 이름에 단 규칙(`_Rule.rebound`)은 root 대신 base 앵커로 낸다.
 
@@ -445,12 +574,13 @@ def _emit_rule(
         app: 담는 앱(없으면 기본 설정).
         anchor: 경로 앵커.
         test_source: 테스트 소스인지.
+        moment: 규칙이 앱 URL 맵 설정을 읽는 시점.
     """
     if rule.rebound and anchor == "root":
         # 규칙을 단 이름이 다른 객체를 가리킬 수 있다. 등록 쪽이 이미 base면 그 한계가 같은 사실을 덮는다.
         anchor = "base"
         extraction.add_gap("unresolved-route-prefix:", _REBOUND_RULES)
-    shapes = _rule_shapes(rule, prefix, app)
+    shapes = _rule_shapes(rule, prefix, app, moment)
     templates = tuple(shape.channel for shape in shapes if not shape.dynamic and shape.channel)
     for shape in shapes:
         if shape.dynamic:
@@ -482,13 +612,14 @@ def _emit_rule(
             )
 
 
-def _rule_shapes(rule: _Rule, prefix: object, app: _Object | None) -> list[RouteShape]:
+def _rule_shapes(rule: _Rule, prefix: object, app: _Object | None, moment: _Moment | None) -> list[RouteShape]:
     """규칙을 정규 템플릿 판정으로 바꾼다.
 
     Args:
         rule: 규칙.
         prefix: 블루프린트 접두사.
         app: 담는 앱.
+        moment: 규칙이 앱 URL 맵 설정을 읽는 시점(앱에 닿지 않은 규칙이면 None, 기본 설정을 쓴다).
 
     Returns:
         판정 목록.
@@ -498,11 +629,16 @@ def _rule_shapes(rule: _Rule, prefix: object, app: _Object | None) -> list[Route
     full = _joined_rule(prefix, rule.rule)
     if full is None:
         return [dynamic_shape(rule.rule, "a Flask blueprint url_prefix is not a string")]
-    converters = app.converters if app is not None else {}
-    merge = app.merge_slashes if app is not None else True
+    converters: dict[str, CustomConverter] = {}
+    merge: object = True
+    default_strict: object = True
+    if app is not None and moment is not None:
+        converters = app.converters_at(moment)
+        merge = app.setting("merge_slashes", True, moment)
+        default_strict = app.setting("strict_slashes", True, moment)
     strict = rule.strict_slashes if rule.strict_slashes is not UNKNOWN else UNKNOWN
     if strict is None:
-        strict = app.strict_slashes if app is not None else True
+        strict = default_strict
     policy = None if not isinstance(strict, bool) else ("strict" if strict else "optional")
     try:
         alternatives = rule_alternatives(full, merge is not False, converters)
@@ -550,7 +686,12 @@ class _Collector:
         self.evaluator = evaluator
         self.include_tests = include_tests
         self.objects: dict[tuple[str, str, str], _Object] = {}
-        self.gaps: list[tuple[str, str]] = []
+        self.gaps: list[tuple[str, str] | tuple[str, str, ScopeRange]] = []
+        # 만든 순서대로의 모든 객체와, 생성자 호출 식 → 객체다. 함수 안에서 같은 이름에 다시 만든 객체도 따로 남긴다.
+        self.created: list[_Object] = []
+        self.by_call: dict[int, _Object] = {}
+        # 걷는 순서로 매기는 순번이다(설정 쓰기와 등록의 앞뒤, `_Moment`).
+        self.sequence = 0
         # 알려진 객체 이름이다(객체를 모두 모은 뒤 처음 쓸 때 만든다).
         self._object_names: frozenset[str] | None = None
         # 프로젝트 전체의 뷰 함수 옵션 속성 쓰기 요약이다(처음 쓸 때 한 번 만든다).
@@ -561,6 +702,15 @@ class _Collector:
         self._class_view_methods: ClassViewMethods | None = None
         # 클래스 본문 밖의 `part_isolating` 쓰기 요약이다(사용자 변환기를 처음 읽을 때 한 번 만든다).
         self._part_isolating_writes: PartIsolatingWrites | None = None
+
+    def next_sequence(self) -> int:
+        """걷는 순서의 다음 순번을 돌려준다.
+
+        Returns:
+            순번.
+        """
+        self.sequence += 1
+        return self.sequence
 
     def object_names(self) -> frozenset[str]:
         """알려진 앱·블루프린트를 묶은 이름들이다(`_Registrar._sweep`이 수신자 후보를 거른다).
@@ -630,7 +780,7 @@ class _Collector:
         Returns:
             앱 목록(키 순서).
         """
-        return [obj for key, obj in sorted(self.objects.items()) if obj.kind == "app"]
+        return [obj for obj in sorted(self.created, key=lambda item: (item.key, item.order)) if obj.kind == "app"]
 
     def blueprints(self) -> list[_Object]:
         """블루프린트 객체를 돌려준다.
@@ -638,7 +788,8 @@ class _Collector:
         Returns:
             블루프린트 목록(키 순서).
         """
-        return [obj for key, obj in sorted(self.objects.items()) if obj.kind == "blueprint"]
+        ordered = sorted(self.created, key=lambda item: (item.key, item.order))
+        return [obj for obj in ordered if obj.kind == "blueprint"]
 
     def collect(self) -> None:
         """객체를 찾고 등록을 모은다."""
@@ -679,9 +830,11 @@ class _Collector:
                     nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
                     body = [member for member in statement.body if isinstance(member, nested)]
                 self._objects_in(path, body, inner)
-            elif isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Call):
+            elif isinstance(statement, (ast.Assign, ast.AnnAssign)) and isinstance(statement.value, ast.Call):
+                # 주석 대입(`app: Flask = Flask(__name__)`)도 같은 객체 대입이다.
                 kind = self._constructor(path, statement.value)
-                for target in statement.targets:
+                targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                for target in targets:
                     if kind is not None and isinstance(target, ast.Name):
                         self._add_object(kind, (path, scope, target.id), statement.value)
             elif isinstance(statement, _BLOCK_STATEMENTS):
@@ -710,7 +863,10 @@ class _Collector:
     def _add_object(self, kind: str, key: tuple[str, str, str], call: ast.Call) -> None:
         """객체를 만든다. 생성자 인자에서 `url_prefix`·정적 파일 경로를 읽는다.
 
-        같은 키에 다시 대입하면 마지막 객체가 남는다. 모듈 수준 이름이 다시 묶이면(`ModuleIndex.rebound`) 그 이름은
+        같은 키에 다시 대입하면 이름으로 찾는 표(`objects`)에는 마지막 객체가 남고, 객체 자체는 생성 호출마다 따로
+        남는다(`created`·`by_call` — 함수 안에서 `bp`를 다시 만들면 걷개가 문장 순서대로 그때의 객체를 쓴다).
+        `**options`로 넘긴 생성자 인자는 생략한 인자가 아니라 모르는 인자다(`url_prefix`·정적 경로를 기본값으로 두지
+        않는다). 모듈 수준 이름이 다시 묶이면(`ModuleIndex.rebound`) 그 이름은
         실행 경로에 따라 다른 객체(다른 묶음은 Flask 객체가 아닐 수도 있다)를 가리킬 수 있으므로 정적 파일 경로를 이
         호출의 값과 관계없이 모르는 값으로 둔다. 규칙과 등록은 그 이름을 거칠 때마다 `_Registrar._lookup`이 같은
         판정으로 base 앵커를 고른다.
@@ -722,7 +878,10 @@ class _Collector:
         """
         path = key[0]
         keywords = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg}
-        obj = _Object(kind=kind, key=key)
+        unpacked = any(keyword.arg is None for keyword in call.keywords)
+        obj = _Object(kind=kind, key=key, order=len(self.created))
+        self.created.append(obj)
+        self.by_call[id(call)] = obj
         if _uses_host_option(keywords, _HOST_KEYWORDS if kind == "blueprint" else _APP_HOST_KEYWORDS):
             self.gaps.append(("route-coverage:", _HOST_OPTIONS))
         if kind == "blueprint":
@@ -737,6 +896,10 @@ class _Collector:
         obj.static = self._static_path(path, keywords, folder, call, 3 if kind == "blueprint" else 1)
         if not key[1] and self.module_name_rebound(path, key[2]):
             obj.static = UNKNOWN
+        if unpacked:
+            obj.static = UNKNOWN
+            if kind == "blueprint" and "url_prefix" not in keywords:
+                obj.url_prefix = UNKNOWN
         self.objects[key] = obj
 
     def module_name_rebound(self, path: str, name: str) -> bool:
@@ -849,6 +1012,13 @@ class _Registrar:
         self.local_values: dict[tuple[str, str], ast.expr | None] = {}
         # 안쪽 함수의 `nonlocal`이 다시 묶는 바깥 함수 지역 이름((범위, 이름))이다. 그 객체는 실행 경로에 따라 바뀐다.
         self.rebound_locals: set[tuple[str, str]] = set()
+        # 함수 안 이름((범위, 이름))이 지금 가리키는 객체다. 걷는 순서대로 바꾼다: `bp = Blueprint("v1", …)` 뒤
+        # `bp = Blueprint("v2", …)`면 앞의 규칙·등록은 v1에, 뒤의 것은 v2에 붙는다. 객체가 아닌 값으로 다시 묶으면 None.
+        self.current: dict[tuple[str, str], _Object | None] = {}
+        # 조건 블록 안에서 객체를 묶은 함수 안 이름이다(실행 경로에 따라 다른 객체라 증명하지 못한다).
+        self.ambiguous: set[tuple[str, str]] = set()
+        # 지금 걷는 문장을 둘러싼 조건 블록(if·try·반복·match) 깊이다. 0보다 크면 설정 쓰기를 확정하지 않는다.
+        self.conditional = 0
         # 처리한(사실로 냈거나 센) 등록 메서드 속성 식의 id다. `_sweep`이 그 밖의 등록 사용을 센다.
         self.handled: set[int] = set()
         # 모듈 안 함수 정의(어휘적 점 경로 → 정의들)다. `view_func=이름` 등록마다 구문 트리 전체를 걷지 않도록 처음
@@ -899,17 +1069,57 @@ class _Registrar:
                 self._foreign_local(targets, statement.value, scope)
             self._shadow(targets, scope)
             self._remember_values(targets, statement, scope)
+            self._bind_objects(targets, statement.value, scope)
             if isinstance(statement, ast.Assign):
                 self._assignment(statement, scope, loops)
         elif isinstance(statement, (ast.For, ast.AsyncFor)):
             self._shadow([statement.target], scope)
+            self._bind_objects([statement.target], None, scope)
+            self.conditional += 1
             self._loop(statement, scope, loops)
+            self.conditional -= 1
         elif isinstance(statement, _BLOCK_STATEMENTS):
             self._shadow(_block_targets(statement), scope)
+            self._bind_objects(_block_targets(statement), None, scope)
+            # `with` 본문은 한 번 무조건 실행된다. 그 밖의 블록은 실행 여부·횟수를 모른다.
+            branching = not isinstance(statement, (ast.With, ast.AsyncWith))
+            self.conditional += branching
             for block in _blocks(statement):
                 self.run(block, scope, loops)
+            self.conditional -= branching
         elif isinstance(statement, (ast.Import, ast.ImportFrom)) and scope:
             self._local_import(statement, scope)
+
+    def _bind_objects(self, targets: list[ast.expr], value: ast.expr | None, scope: str) -> None:
+        """함수 안 대입이 이름에 묶는 앱·블루프린트 객체를 문장 순서대로 기록한다(`current`).
+
+        값이 `Flask(...)`·`Blueprint(...)` 생성 호출이면 그 호출의 객체를, 아니면 "객체가 아님"을 묶는다. 조건 블록
+        안에서 객체를 묶으면 그 이름은 증명하지 못한다(`ambiguous`).
+
+        Args:
+            targets: 대입 대상 식.
+            value: 값 식(반복·with 대상이면 None).
+            scope: 함수 점 경로.
+        """
+        if not scope:
+            return
+        created = self.collector.by_call.get(id(value)) if isinstance(value, ast.Call) else None
+        for target in targets:
+            names = [
+                node for node in ast.walk(target) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            ]
+            for name in names:
+                key = (scope, name.id)
+                bound = created if name is target else None
+                if (
+                    bound is None
+                    and key not in self.current
+                    and (self.path, scope, name.id) not in self.collector.objects
+                ):
+                    continue
+                if self.conditional and (bound is not None or key in self.current):
+                    self.ambiguous.add(key)
+                self.current[key] = bound
 
     def _nonlocal(self, names: list[str], scope: str) -> None:
         """`nonlocal` 이름이 가리키는 바깥 함수 지역 이름을 다시 묶이는 이름으로 기록한다(그 객체로 풀지 않는다).
@@ -1101,6 +1311,10 @@ class _Registrar:
             for prefix in self._visible(scope):
                 if (prefix, node.id) in self.rebound_locals:
                     return None, True
+                if (prefix, node.id) in self.current:
+                    # 걷는 순서에서 지금 그 이름이 가리키는 객체다(다시 만든 객체가 앞 객체의 규칙을 가져가지 않는다).
+                    bound = self.current[(prefix, node.id)]
+                    return bound, bound is None or (prefix, node.id) not in self.ambiguous
                 found = self.collector.objects.get((self.path, prefix, node.id))
                 if found is not None:
                     return found, True
@@ -1218,7 +1432,15 @@ class _Registrar:
             below = function.decorator_list[position + 1 :]
             uncertain = self._decorators_store_options(self.path, below, scope)
             self._add_rule(
-                owner, decorator, _SHORTCUTS.get(name), [("*", usr, usr)], None, uncertain, loops, rebound=not proven
+                owner,
+                decorator,
+                _SHORTCUTS.get(name),
+                [("*", usr, usr)],
+                None,
+                uncertain,
+                loops,
+                rebound=not proven,
+                scope=scope,
             )
 
     def _decorators_store_options(self, path: str, decorators: list[ast.expr], scope: str) -> bool:
@@ -1419,9 +1641,14 @@ class _Registrar:
             return
         if func.attr == "update" and _is_map_attribute(func.value, "converters"):
             owner = self._object(func.value.value.value, scope, loops)  # type: ignore[attr-defined]
-            if owner is not None and call.args and isinstance(call.args[0], ast.Dict):
+            literal = len(call.args) == 1 and isinstance(call.args[0], ast.Dict) and not call.keywords
+            if owner is not None and literal:
+                assert isinstance(call.args[0], ast.Dict)
                 for key, value in zip(call.args[0].keys, call.args[0].values, strict=False):
-                    self._converter(owner, key, value)
+                    self._converter(owner, key, value, scope)
+            elif owner is not None:
+                # `converters.update(other)`·키워드 꼴은 어느 이름을 바꾸는지 모른다.
+                self._converter(owner, None, func, scope)
             return
         if func.attr == "add_url_rule":
             self.handled.add(id(func))
@@ -1432,15 +1659,47 @@ class _Registrar:
             return
         if func.attr == "add_url_rule":
             self._add_url_rule(owner, call, scope, loops, rebound=not owner_proven)
-        elif func.attr == "register_blueprint" and call.args:
-            child, child_proven = self._lookup(call.args[0], scope, loops)
-            keywords = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg}
-            if _uses_host_option(keywords, _HOST_KEYWORDS):
-                self.collector.gaps.append(("route-coverage:", _HOST_OPTIONS))
-            prefix = self.collector._optional_string(self.path, keywords.get("url_prefix"), -1, call)
-            if child is not None:
-                location = node_location(self.path, call, self.has_bom)
-                owner.children.append((child, prefix, location, owner_proven and child_proven))
+        elif func.attr == "register_blueprint":
+            self._register_blueprint(owner, owner_proven, call, scope, loops)
+
+    def _register_blueprint(
+        self, owner: _Object, owner_proven: bool, call: ast.Call, scope: str, loops: dict[str, list[ast.expr]]
+    ) -> None:
+        """`X.register_blueprint(child, url_prefix=…)`를 기록한다.
+
+        `**options`에 `url_prefix`가 들어 있을 수 있으면 접두사를 모른다. 등록한 블루프린트를 찾지 못하면(프로젝트 밖
+        확장의 블루프린트, 함수가 돌려준 값) 그 경로는 사실로 낼 수 없으므로 `route-coverage:`로 남긴다. 앱에 직접
+        등록했고 접두사를 알면 그 접두사로 범위를 좁힌다.
+
+        Args:
+            owner: 앱·블루프린트.
+            owner_proven: `X`가 정적 객체 하나로 증명되는지.
+            call: 호출 식.
+            scope: 함수 점 경로.
+            loops: 반복 변수 바인딩.
+        """
+        keywords = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg}
+        node = call.args[0] if call.args else keywords.get("blueprint")
+        if node is None or isinstance(node, ast.Starred):
+            self.collector.gaps.append(("route-coverage:", _UNRESOLVED_BLUEPRINTS))
+            return
+        child, child_proven = self._lookup(node, scope, loops)
+        if _uses_host_option(keywords, _HOST_KEYWORDS):
+            self.collector.gaps.append(("route-coverage:", _HOST_OPTIONS))
+        prefix = self.collector._optional_string(self.path, keywords.get("url_prefix"), -1, call)
+        if "url_prefix" not in keywords and any(keyword.arg is None for keyword in call.keywords):
+            prefix = UNKNOWN
+        if child is None:
+            if owner.kind == "app" and owner_proven and isinstance(prefix, str) and prefix.strip("/"):
+                scoped = ScopeRange(template_prefixes=("/" + prefix.strip("/"),))
+                self.collector.gaps.append(("route-coverage:", _UNRESOLVED_BLUEPRINTS, scoped))
+            else:
+                self.collector.gaps.append(("route-coverage:", _UNRESOLVED_BLUEPRINTS))
+            return
+        location = node_location(self.path, call, self.has_bom)
+        moment = _Moment((self.path, scope), self.collector.next_sequence())
+        proven = owner_proven and child_proven
+        owner.children.append(_Registration(child, prefix, location, proven, moment, child.url_prefix))
 
     def _call_form(self, call: ast.Call, scope: str, loops: dict[str, list[ast.expr]]) -> bool:
         """장식자를 직접 부른 등록 `X.route(rule)(view)`·`X.get(rule)(view)`를 처리한다(문장·대입·주석 대입의 값).
@@ -1501,17 +1760,32 @@ class _Registrar:
         if view is None:
             # 안쪽 등록의 뷰를 모른다(모르는 수신자): 받는 method도 모른다.
             uncertain = True
-        self._add_rule(owner, inner, _SHORTCUTS.get(name), handlers, view_methods, uncertain, loops, rebound=not proven)
+        self._add_rule(
+            owner,
+            inner,
+            _SHORTCUTS.get(name),
+            handlers,
+            view_methods,
+            uncertain,
+            loops,
+            rebound=not proven,
+            scope=scope,
+        )
         return True, view
 
     def _assignment(self, statement: ast.Assign, scope: str, loops: dict[str, list[ast.expr]]) -> None:
-        """`X.url_map.strict_slashes = …`·`X.url_map.merge_slashes = …`·`X.url_map.converters[n] = C`를 처리한다.
+        """`X.url_map.strict_slashes = …`·`X.url_map.merge_slashes = …`·`X.url_map.converters[n] = C`와 블루프린트의
+        `X.url_prefix = …`를 쓴 자리·순서와 함께 기록한다.
+
+        설정은 규칙을 맵에 넣을 때 읽히므로 쓰기 뒤의 등록에만 닿는다(`_Object.setting`). 조건 블록 안의 쓰기는 실행
+        여부를 모르므로 값을 모른다.
 
         Args:
             statement: 대입문.
             scope: 함수 점 경로.
             loops: 반복 변수 바인딩.
         """
+        site = (self.path, scope)
         for target in statement.targets:
             if (
                 isinstance(target, ast.Attribute)
@@ -1522,29 +1796,48 @@ class _Registrar:
                 owner = self._object(target.value.value, scope, loops)
                 if owner is not None:
                     value = self.collector.evaluator.value(self.path, statement.value)
-                    setattr(owner, target.attr, value if isinstance(value, bool) else UNKNOWN)
+                    known = isinstance(value, bool) and not self.conditional
+                    owner.write(target.attr, site, self.collector.next_sequence(), value if known else UNKNOWN)
             elif isinstance(target, ast.Subscript) and _is_map_attribute(target.value, "converters"):
                 owner = self._object(target.value.value.value, scope, loops)  # type: ignore[attr-defined]
                 if owner is not None:
-                    self._converter(owner, target.slice, statement.value)
+                    self._converter(owner, target.slice, statement.value, scope)
+            elif isinstance(target, ast.Attribute) and target.attr == "url_prefix":
+                owner = self._object(target.value, scope, loops)
+                if owner is not None and owner.kind == "blueprint":
+                    value = self.collector.evaluator.value(self.path, statement.value)
+                    known = (isinstance(value, str) or value is None) and not self.conditional
+                    owner.url_prefix = value if known else UNKNOWN
+                    owner.prefix_writes.append(site)
 
-    def _converter(self, owner: _Object, key: ast.expr | None, value: ast.expr) -> None:
-        """사용자 변환기를 등록한다.
+    def _converter(self, owner: _Object, key: ast.expr | None, value: ast.expr, scope: str) -> None:
+        """사용자 변환기 등록을 쓴 자리·순서와 함께 기록한다.
+
+        이름을 확정하지 못하면 어느 변환기가 바뀌는지 모르므로 모든 사용자 변환기를 모른다(`_ANY_CONVERTER`).
 
         Args:
             owner: 앱.
-            key: 변환기 이름 식.
+            key: 변환기 이름 식(모르는 갱신이면 None).
             value: 변환기 클래스 식.
+            scope: 함수 점 경로.
         """
-        name = self.collector.evaluator.string(self.path, key)
-        if name is not None:
-            owner.converters[name] = custom_converter(
-                self.collector.symbols,
-                self.collector.evaluator,
-                self.path,
-                value,
-                self.collector.part_isolating_writes(),
-            )
+        name = self.collector.evaluator.string(self.path, key) if key is not None else None
+        site = (self.path, scope)
+        sequence = self.collector.next_sequence()
+        if name is None:
+            owner.write(_ANY_CONVERTER, site, sequence, UNKNOWN)
+            return
+        if self.conditional:
+            owner.write(f"converter:{name}", site, sequence, UNKNOWN)
+            return
+        converter = custom_converter(
+            self.collector.symbols,
+            self.collector.evaluator,
+            self.path,
+            value,
+            self.collector.part_isolating_writes(),
+        )
+        owner.write(f"converter:{name}", site, sequence, converter)
 
     def _add_url_rule(
         self, owner: _Object, call: ast.Call, scope: str, loops: dict[str, list[ast.expr]], rebound: bool
@@ -1564,7 +1857,7 @@ class _Registrar:
             else next((keyword.value for keyword in call.keywords if keyword.arg == "view_func"), None)
         )
         handlers, view_methods, uncertain = self._view_handlers(view, scope)
-        self._add_rule(owner, call, None, handlers, view_methods, uncertain, loops, rebound=rebound)
+        self._add_rule(owner, call, None, handlers, view_methods, uncertain, loops, rebound=rebound, scope=scope)
 
     def _view_handlers(
         self, view: ast.expr | None, scope: str
@@ -1580,7 +1873,7 @@ class _Registrar:
         """
         if isinstance(view, ast.Call) and _is_as_view(view):
             assert isinstance(view.func, ast.Attribute)
-            return self._class_handlers(view.func.value)
+            return self._class_handlers(view.func.value, scope=scope)
         if isinstance(view, ast.Lambda) or (isinstance(view, ast.Constant) and view.value is None):
             # 그 자리에서 만든 람다와 None은 `methods` 속성이 없어 `add_url_rule`이 GET을 쓴다(핸들러 id만 없다).
             return [("*", None, "unresolved-view")], None, False
@@ -1643,22 +1936,27 @@ class _Registrar:
         return self._function_nodes
 
     def _class_handlers(
-        self, owner_node: ast.expr, path: str | None = None
+        self, owner_node: ast.expr, path: str | None = None, scope: str = ""
     ) -> tuple[list[tuple[str, str | None, str]], tuple[str, ...] | None, bool]:
         """`Cls.as_view(name)`의 method와 핸들러를 구한다.
 
+        이 모듈의 등록 문장에 적힌 클래스 식은 그 문장의 범위에서 푼다(`_resolve`). 매개변수·지역 대입이 가린 이름
+        (`def register(V): app.add_url_rule("/x", view_func=V.as_view("x"))`)은 철자가 같은 모듈 클래스가 아니다.
+
         Args:
             owner_node: 클래스 식.
-            path: 클래스 식이 있는 모듈 경로(없으면 이 모듈).
+            path: 클래스 식이 있는 다른 모듈 경로(모듈 변수에 담은 뷰). 없으면 이 모듈의 `scope`에서 푼다.
+            scope: 클래스 식이 있는 함수 점 경로.
 
         Returns:
             (method별 핸들러 틀, methods, 확정 불가 여부).
         """
-        symbol = (
-            self.collector.symbols.resolve_expr(path or self.path, owner_node)
-            if isinstance(owner_node, (ast.Name, ast.Attribute))
-            else None
-        )
+        symbol: Symbol | None = None
+        if isinstance(owner_node, (ast.Name, ast.Attribute)):
+            if path is None:
+                symbol = self._resolve(owner_node, scope)
+            else:
+                symbol = self.collector.symbols.resolve_expr(path, owner_node)
         info = analyze_class(self.collector.symbols, symbol)
         if info is None or not isinstance(info.symbol, ProjectSymbol):
             return [("*", None, "unresolved-view")], (), True
@@ -1709,9 +2007,13 @@ class _Registrar:
         uncertain: bool,
         loops: dict[str, list[ast.expr]],
         rebound: bool,
+        scope: str = "",
     ) -> None:
         """규칙을 기록한다. method는 `methods` 인자 → 단축 장식자 → 뷰의 methods → GET 순서다(모르는 뷰는 GET 대신
         `ANY`, `_methods`).
+
+        `**options`로 넘긴 옵션은 생략한 옵션이 아니다: 따로 적지 않은 `methods`·`strict_slashes`를 기본값으로 확정하지
+        않는다(`@app.route("/x", **{"methods": ["POST"]})`는 GET이 아니다).
 
         Args:
             owner: 앱·블루프린트.
@@ -1722,19 +2024,25 @@ class _Registrar:
             uncertain: 확정 불가 여부.
             loops: 반복 변수 바인딩(리터럴 목록을 도는 반복의 규칙 문자열).
             rebound: 규칙을 단 이름이 다시 묶이는 모듈 이름이라 객체를 증명하지 못하는지(`_Rule.rebound`).
+            scope: 등록 문장이 있는 함수 점 경로(등록 시점의 자리).
         """
         keywords = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg}
+        unpacked = any(keyword.arg is None for keyword in call.keywords)
         if _uses_host_option(keywords, _HOST_KEYWORDS):
             self.collector.gaps.append(("route-coverage:", _HOST_OPTIONS))
         rule_node = call.args[0] if call.args else keywords.get("rule")
         if isinstance(rule_node, ast.Name) and loops.get(rule_node.id):
             rule_node = loops[rule_node.id][0]
         rule = self.collector.evaluator.string(self.path, rule_node)
-        strict = self._strict(keywords)
-        methods, uncertain = self._methods(keywords, shortcut, view_methods, uncertain)
+        strict = UNKNOWN if unpacked and "strict_slashes" not in keywords else self._strict(keywords)
+        if unpacked and "methods" not in keywords and shortcut is None:
+            methods, uncertain = None, True
+        else:
+            methods, uncertain = self._methods(keywords, shortcut, view_methods, uncertain)
         resolved = _bind_handlers(handlers, methods)
         location = node_location(self.path, rule_node if rule_node is not None else call, self.has_bom)
-        owner.rules.append(_Rule(rule, methods, tuple(resolved), strict, location, uncertain, rebound))
+        moment = _Moment((self.path, scope), self.collector.next_sequence())
+        owner.rules.append(_Rule(rule, methods, tuple(resolved), strict, location, uncertain, rebound, moment))
 
     def _strict(self, keywords: dict[str, ast.expr]) -> object:
         """규칙의 `strict_slashes` 옵션을 읽는다.

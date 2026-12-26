@@ -1046,6 +1046,9 @@ def instance_may_set(symbols: SymbolTable, info: ClassInfo, name: str) -> bool:
             function = _own_function(node, constructor)
             if constructor in irregular or function is None:
                 return True
+            if function.decorator_list:
+                # 장식자가 감싼 생성 메서드는 본문 밖에서 속성을 쓸 수 있다(`@tune def __init__` 뒤 `self.regex = …`).
+                return True
             context = _Constructor(symbols, entry.path, function, chain, members, _local_names(function))
             if constructor == "__new__" and not _delegates_new(context):
                 return True
