@@ -14,9 +14,19 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from pythograph.exchange.methods import HTTP_METHODS
-from pythograph.graph.index import Definition, DefinitionIndex
+from pythograph.graph.index import Definition, DefinitionIndex, body_statements
 from pythograph.graph.scope import Resolver
-from pythograph.graph.values import ClassValue, ExternalValue, FunctionValue, InstanceValue, MethodValue
+from pythograph.graph.values import (
+    ClassValue,
+    ExternalValue,
+    FunctionValue,
+    InstanceValue,
+    MethodValue,
+    UnknownValue,
+)
+from pythograph.graph.values import (
+    Value as ResolvedValue,
+)
 from pythograph.routes.client.compose import (
     DYNAMIC_URL,
     UNKNOWN_BASE,
@@ -93,6 +103,49 @@ class _Counters:
     sinks: set[str] = field(default_factory=set)
     wrapper_calls: Counter[int] = field(default_factory=Counter)
     requests_built: dict[int, bool] = field(default_factory=dict)
+    rebound: int = 0
+    mutated_requests: int = 0
+
+
+#: `urlopen`에 넘기기 전에 불러도 URL·동사를 바꾸지 않는 `urllib.request.Request` 메서드다.
+_REQUEST_READ_METHODS = frozenset(
+    {
+        "add_header",
+        "add_unredirected_header",
+        "has_header",
+        "get_header",
+        "header_items",
+        "remove_header",
+        "get_full_url",
+        "get_method",
+    }
+)
+
+#: 대입하면 요청 동사가 바뀌는 `Request` 속성이다(`get_method`는 `method`·`data`를 읽는다).
+_REQUEST_METHOD_ATTRIBUTES = frozenset({"method", "data", "get_method"})
+
+#: 대입해도 URL·동사와 무관한 `Request` 속성이다.
+_REQUEST_NEUTRAL_ATTRIBUTES = frozenset({"headers", "unredirected_hdrs", "timeout", "unverifiable", "origin_req_host"})
+
+#: `Request` 객체를 보내는 호출의 마지막 이름이다(`urlopen(req)`, `opener.open(req)`).
+_REQUEST_SENDERS = frozenset({"urlopen", "open"})
+
+
+@dataclass(frozen=True)
+class _BuiltRequest:
+    """`urlopen`에 넘긴 `urllib.request.Request` 객체의 생성 호출과 그 뒤의 변경 판정.
+
+    Attributes:
+        call: `Request(...)` 생성 호출식.
+        scope: 생성 호출식이 있는 범위. 인자 식은 `urlopen`을 부른 범위가 아니라 이 범위에서 푼다.
+        url_known: 생성 뒤 URL이 바뀌지 않는다고 증명했는지.
+        method_known: 생성 뒤 동사가 바뀌지 않는다고 증명했는지.
+    """
+
+    call: ast.Call
+    scope: Definition
+    url_known: bool = True
+    method_known: bool = True
 
 
 def extract_client_calls(project: Project, options: ClientOptions) -> ClientExtraction:
@@ -141,7 +194,10 @@ class _Scanner:
         self.wrappers = wrappers
         self.wrappers_by_id: dict[str, list[WrapperDecl]] = {}
         for wrapper in wrappers:
-            self.wrappers_by_id.setdefault(wrapper.target_id, []).append(wrapper)
+            # 대상이 선언한 모양(클래스의 메서드·모듈 함수)이 아닌 선언은 적용하지 않고 `http-wrapper-unresolved:`로
+            # 낸다.
+            if _wrapper_exists(resolver.index, wrapper):
+                self.wrappers_by_id.setdefault(wrapper.target_id, []).append(wrapper)
         self.extraction = ClientExtraction()
         self.counters = _Counters()
         self.scope: Definition | None = None
@@ -164,13 +220,83 @@ class _Scanner:
             scope: 범위.
             call: 호출식.
         """
-        if self._wrapper_call(scope, call):
+        if self._wrapper_call(scope, call) or self._rebound_call(scope, call):
             return
         callee = self.resolver.value(scope, call.func)
         if isinstance(callee, ExternalValue):
             self._external_call(scope, call, callee.dotted)
         elif isinstance(call.func, ast.Attribute) and not isinstance(callee, (FunctionValue, MethodValue)):
             self._method_call(scope, call, call.func)
+
+    def _rebound_call(self, scope: Definition, call: ast.Call) -> bool:
+        """피호출 식의 뿌리 이름이 여러 대상으로 묶였고 그중 HTTP 요청 함수·선언된 래퍼가 있으면 여기서 판정한다.
+
+        `from requests import get as go` 뒤 `from requests import post as go`(조건부 import 포함)의 `go(url)`은 사용
+        지점에서 어느 함수인지 증명하지 못한다. 이름 해석기가 고른 하나로 동사를 확정하지 않는다:
+
+        - 후보가 모두 같은 라이브러리의 URL이 첫 인자인 요청 함수면 사실을 내되 동사가 갈리면 `methodDynamic`이다.
+        - 그 밖에는(래퍼와 다른 함수, 요청 함수와 모르는 값이 섞임) 사실을 내지 않고 `route-call-coverage:`로 센다.
+
+        Args:
+            scope: 범위.
+            call: 호출식.
+
+        Returns:
+            여기서 판정을 끝냈으면 True, 다시 묶인 이름이 아니거나 HTTP와 무관하면 False.
+        """
+        chain: list[str] = []
+        root = call.func
+        while isinstance(root, ast.Attribute):
+            chain.append(root.attr)
+            root = root.value
+        candidates = self.resolver.binding_candidates(scope, root) if isinstance(root, ast.Name) else None
+        if candidates is None:
+            return False
+        reached_values: list[ResolvedValue] = []
+        for candidate in candidates:
+            reached = candidate
+            for name in reversed(chain):
+                reached = self.resolver.member_value(scope, reached, name, 0)
+            reached_values.append(reached)
+        # `import urllib.parse` 뒤 `import urllib.request`처럼 묶음은 여럿이어도 닿는 대상이 같으면 다시 묶인 것이
+        # 아니다.
+        if all(value == reached_values[0] for value in reached_values[1:]):
+            return False
+        targets = [self._http_target(value) for value in reached_values]
+        if not any(target is not None for target in targets):
+            return False
+        functions = [target for target in targets if isinstance(target, tuple)]
+        verbs = {verb for _, verb in functions}
+        if len(functions) == len(targets) and len({library for library, _ in functions}) == 1 and None not in verbs:
+            verb = verbs.pop() if len(verbs) == 1 else None
+            self._request(scope, call, module_client(functions[0][0]), verb, dynamic_method=verb is None)
+            return True
+        self.counters.rebound += 1
+        return True
+
+    def _http_target(self, value: ResolvedValue) -> object:
+        """값이 HTTP 요청 대상인지 분류한다(`_rebound_call`의 후보 판정).
+
+        Args:
+            value: 후보 값.
+
+        Returns:
+            모듈 요청 함수면 (라이브러리, 고정 동사 또는 None), 그 밖의 요청 API·클라이언트 생성자·선언된 래퍼면
+            `"http"`, 무관하면 None.
+        """
+        if isinstance(value, ExternalValue):
+            dotted = value.dotted
+            if dotted in MODULE_FUNCTIONS:
+                return MODULE_FUNCTIONS[dotted]
+            known = dotted in CLIENT_CLASSES or dotted in ("urllib.request.urlopen", "urllib.request.Request")
+            return "http" if known or is_unmodeled_call(dotted) else None
+        if isinstance(value, FunctionValue):
+            return "http" if value.definition.id in self.wrappers_by_id else None
+        if isinstance(value, MethodValue):
+            return "http" if value.member.id in self.wrappers_by_id else None
+        if isinstance(value, ClassValue):
+            return "http" if f"{value.definition.id}.__init__" in self.wrappers_by_id else None
+        return None
 
     def _external_call(self, scope: Definition, call: ast.Call, dotted: str) -> None:
         """외부 이름으로 푼 호출을 판정한다.
@@ -252,10 +378,10 @@ class _Scanner:
         Returns:
             그런 객체면 True.
         """
-        call = self._single_call(scope, expr)
-        if call is None:
+        found = self._single_call(scope, expr)
+        if found is None:
             return False
-        callee = self.resolver.value(scope, call.func)
+        callee = self.resolver.value(found[1], found[0].func)
         return isinstance(callee, ExternalValue) and is_unmodeled_call(callee.dotted)
 
     def _looks_like_url_call(self, scope: Definition, call: ast.Call, verb: str | None) -> bool:
@@ -276,7 +402,9 @@ class _Scanner:
         head = parts[0] if parts else None
         return isinstance(head, Literal) and head.text.startswith(("/", "http://", "https://"))
 
-    def _request(self, scope: Definition, call: ast.Call, kind: ClientKind, verb: str | None) -> None:
+    def _request(
+        self, scope: Definition, call: ast.Call, kind: ClientKind, verb: str | None, dynamic_method: bool = False
+    ) -> None:
         """라이브러리 요청 호출 하나를 사실로 만든다.
 
         Args:
@@ -284,9 +412,13 @@ class _Scanner:
             call: 호출식.
             kind: 클라이언트 판정.
             verb: 고정 동사(None이면 첫 인자가 동사).
+            dynamic_method: 고정 동사 함수지만 어느 동사인지 증명하지 못했는지(URL은 첫 인자, `methodDynamic`).
         """
-        url_expr = _argument(call, 0 if verb else 1, "url")
-        method = verb if verb is not None else self._method_value(scope, _argument(call, 0, "method"), kind.library)
+        url_expr = _argument(call, 0 if verb or dynamic_method else 1, "url")
+        if dynamic_method:
+            method = None
+        else:
+            method = verb if verb is not None else self._method_value(scope, _argument(call, 0, "method"), kind.library)
         parts = self.builder.parts(scope, url_expr) if url_expr is not None else (Value(),)
         url = self._url(scope, url_expr, parts, kind) if url_expr is not None else DYNAMIC_URL
         self._emit(scope, call, method, url, parts)
@@ -335,30 +467,36 @@ class _Scanner:
         Returns:
             경로 필드, urljoin이 아니면 None.
         """
-        call = self._single_call(scope, expr)
-        if call is None or len(call.args) != 2 or call.keywords:
+        found = self._single_call(scope, expr)
+        if found is None or len(found[0].args) != 2 or found[0].keywords:
             return None
-        callee = self.resolver.value(scope, call.func)
+        call, owner = found
+        if any(isinstance(argument, ast.Starred) for argument in call.args):
+            return None
+        callee = self.resolver.value(owner, call.func)
         if not (isinstance(callee, ExternalValue) and callee.dotted in ("urllib.parse.urljoin", "urlparse.urljoin")):
             return None
-        return urljoin_url(self.builder.parts(scope, call.args[1]))
+        return urljoin_url(self.builder.parts(owner, call.args[1]))
 
-    def _single_call(self, scope: Definition, expr: ast.expr) -> ast.Call | None:
-        """식이 호출식이거나 호출식에 한 번 묶인 지역 이름이면 그 호출식을 돌려준다.
+    def _single_call(self, scope: Definition, expr: ast.expr) -> tuple[ast.Call, Definition] | None:
+        """식이 호출식이거나 호출식에 한 번 묶인 지역 이름이면 그 호출식과 호출식이 있는 범위를 돌려준다.
+
+        이름으로 닿은 호출식의 인자는 이름을 쓴 범위가 아니라 대입한 범위에서 평가된다(바깥 함수가 만든 객체를 안쪽
+        함수가 쓰면 두 범위의 지역 이름이 다르다). 람다 매개변수·컴프리헨션 변수는 바깥 묶음이 아니다.
 
         Args:
             scope: 범위.
             expr: 식.
 
         Returns:
-            호출식 또는 None.
+            (호출식, 그 호출식의 범위) 또는 None.
         """
         if isinstance(expr, ast.Call):
-            return expr
-        if isinstance(expr, ast.Name):
+            return expr, scope
+        if isinstance(expr, ast.Name) and self.resolver.inline_binding(scope, expr) is None:
             binding = self.builder.local_binding(scope, expr.id)
             if binding is not None and binding.kind == "assign" and isinstance(binding.value, ast.Call):
-                return binding.value
+                return binding.value, binding.scope
         return None
 
     def _urlopen(self, scope: Definition, call: ast.Call) -> None:
@@ -366,63 +504,81 @@ class _Scanner:
 
         동사: `Request(method=…)`가 리터럴이면 그 값(urllib는 대문자로 바꾸지 않는다), 없으면 보낼 데이터(`urlopen`의
         `data`가 None이 아니면 그것, 아니면 `Request`의 `data`)가 없거나 None 리터럴이면 GET, None이 아닌 리터럴이면
-        POST, 모르면 methodDynamic(`Request.get_method`, `OpenerDirector.open`).
+        POST, 모르면 methodDynamic(`Request.get_method`, `OpenerDirector.open`). `*args`·`**kwargs`에 들어 있을 수 있는
+        인자는 생략한 인자가 아니라 모르는 인자다. `Request` 객체를 만든 뒤 URL·동사를 바꾸거나(`req.method = …`,
+        `req.full_url = …`) 다른 함수에 넘겼으면 생성 호출의 값으로 확정하지 않는다(`_request_uses`).
 
         Args:
             scope: 범위.
             call: 호출식.
         """
-        target = _argument(call, 0, "url")
-        data = _argument(call, 1, "data")
+        target, _ = _argument_state(call, 0, "url")
+        data, data_unknown = _argument_state(call, 1, "data")
         request = self._request_object(scope, target)
         kind = module_client("urllib")
         if request is None:
             parts = self.builder.parts(scope, target) if target is not None else (Value(),)
             single_value = len(parts) == 1 and isinstance(parts[0], Value)
             opaque = target is None or (single_value and self._urljoin(scope, target) is None)
-            method = None if opaque else _method_from_data(data)
+            method = None if opaque or data_unknown else _method_from_data(data)
             url = self._url(scope, target, parts, kind) if target is not None else DYNAMIC_URL
             self._emit(scope, call, method, url, parts)
             return
-        self.counters.requests_built[id(request)] = True
-        url_expr = _argument(request, 0, "url")
-        parts = self.builder.parts(scope, url_expr) if url_expr is not None else (Value(),)
-        url = self._url(scope, url_expr, parts, kind) if url_expr is not None else DYNAMIC_URL
-        self._emit(scope, call, self._urllib_method(scope, request, data), url, parts)
+        self.counters.requests_built[id(request.call)] = True
+        if not (request.url_known and request.method_known):
+            self.counters.mutated_requests += 1
+        url_expr, _ = _argument_state(request.call, 0, "url")
+        built: tuple[Part, ...] = (Value(),)
+        url = DYNAMIC_URL
+        if url_expr is not None and request.url_known:
+            built = self.builder.parts(request.scope, url_expr)
+            url = self._url(request.scope, url_expr, built, kind)
+        method = None if data_unknown else self._urllib_method(request, data)
+        self._emit(scope, call, method, url, built)
 
-    def _request_object(self, scope: Definition, target: ast.expr | None) -> ast.Call | None:
-        """`urlopen` 인자가 `urllib.request.Request(...)`(또는 그 호출에 한 번 묶인 이름)면 그 호출식을 돌려준다.
+    def _request_object(self, scope: Definition, target: ast.expr | None) -> _BuiltRequest | None:
+        """`urlopen` 인자가 `urllib.request.Request(...)`(또는 그 호출에 한 번 묶인 이름)면 생성 호출을 돌려준다.
 
         Args:
             scope: 범위.
             target: `urlopen` 첫 인자.
 
         Returns:
-            Request 생성 호출식 또는 None.
+            생성 호출과 변경 판정, Request가 아니면 None.
         """
-        call = self._single_call(scope, target) if target is not None else None
-        if call is None:
+        found = self._single_call(scope, target) if target is not None else None
+        if found is None:
             return None
-        callee = self.resolver.value(scope, call.func)
-        return call if isinstance(callee, ExternalValue) and callee.dotted == "urllib.request.Request" else None
+        call, owner = found
+        callee = self.resolver.value(owner, call.func)
+        if not (isinstance(callee, ExternalValue) and callee.dotted == "urllib.request.Request"):
+            return None
+        if isinstance(target, ast.Name):
+            url_known, method_known = _request_uses(owner, target.id)
+            return _BuiltRequest(call, owner, url_known, method_known)
+        return _BuiltRequest(call, owner)
 
-    def _urllib_method(self, scope: Definition, request: ast.Call, data: ast.expr | None) -> str | None:
+    def _urllib_method(self, request: _BuiltRequest, data: ast.expr | None) -> str | None:
         """Request 객체 요청의 동사를 정한다.
 
         Args:
-            scope: 범위.
-            request: Request 생성 호출식.
+            request: Request 생성 호출과 변경 판정.
             data: `urlopen`의 `data` 인자.
 
         Returns:
             동사 또는 None.
         """
-        method = _argument(request, 5, "method")
+        if not request.method_known:
+            return None
+        method, method_unknown = _argument_state(request.call, 5, "method")
+        if method_unknown:
+            return None
         if method is not None and not (isinstance(method, ast.Constant) and method.value is None):
-            return self._method_value(scope, method, "urllib")
+            return self._method_value(request.scope, method, "urllib")
         if data is not None and not (isinstance(data, ast.Constant) and data.value is None):
             return _method_from_data(data)
-        return _method_from_data(_argument(request, 1, "data"))
+        own_data, own_unknown = _argument_state(request.call, 1, "data")
+        return None if own_unknown else _method_from_data(own_data)
 
     def _wrapper_call(self, scope: Definition, call: ast.Call) -> bool:
         """선언된 래퍼 호출이면 사실을 만든다.
@@ -438,6 +594,7 @@ class _Scanner:
             return False
         declaration = self._wrapper_for(scope, call)
         if declaration is None:
+            self._count_rebound_wrapper(scope, call)
             return False
         self.counters.wrapper_calls[declaration.position] += 1
         arguments = _call_arguments(call)
@@ -477,6 +634,22 @@ class _Scanner:
                 if declaration.kind == ("constructor" if isinstance(callee, ClassValue) else "function"):
                     return declaration
         return None
+
+    def _count_rebound_wrapper(self, scope: Definition, call: ast.Call) -> None:
+        """선언된 래퍼 이름을 부르지만 그 이름이 다시 묶여(`api.send = other`, `Gate.call = Other.call`) 대상을 모르는
+        호출을 센다. 원래 래퍼 호출로 확정하지 않고, 사실 없이 조용히 빠지지도 않게 한다.
+
+        Args:
+            scope: 범위.
+            call: 호출식.
+        """
+        func = call.func
+        name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+        if name is None or not any(declaration.name == name for declaration in self.wrappers):
+            return
+        callee = self.resolver.value(scope, func)
+        if isinstance(callee, UnknownValue) and callee.reason in ("rebound-global", "rebound-attribute"):
+            self.counters.rebound += 1
 
     def _method_token(self, scope: Definition, declaration: WrapperDecl, value: object) -> MethodToken:
         """래퍼 동사 인자 값을 토큰으로 바꾼다.
@@ -562,6 +735,19 @@ class _Scanner:
         unsent = sum(1 for consumed in self.counters.requests_built.values() if not consumed)
         if unsent:
             gaps.add_gap(COVERAGE, f"{unsent} urllib.request.Request objects are not passed directly to urlopen")
+        if self.counters.mutated_requests:
+            gaps.add_gap(
+                COVERAGE,
+                f"{self.counters.mutated_requests} urlopen calls send a urllib.request.Request object that is changed "
+                "or passed elsewhere after it is built, so its URL or method is not taken from the constructor call",
+            )
+        if self.counters.rebound:
+            gaps.add_gap(
+                COVERAGE,
+                f"{self.counters.rebound} calls go through a name that is bound to more than one target or reassigned "
+                "(import alias reuse, conditional import, monkeypatch), so the HTTP function or declared wrapper they "
+                "reach could not be determined",
+            )
         if self.counters.untyped_receivers:
             gaps.add_gap(
                 COVERAGE,
@@ -752,6 +938,79 @@ def _argument(call: ast.Call, position: int, keyword: str) -> ast.expr | None:
     return call.args[position] if position < len(call.args) else None
 
 
+def _argument_state(call: ast.Call, position: int, keyword: str) -> tuple[ast.expr | None, bool]:
+    """호출의 인자 하나와, 찾지 못했을 때 그 인자가 `*args`·`**kwargs`에 들어 있을 수 있는지를 돌려준다.
+
+    `_argument`는 생략한 인자와 모르는 인자를 모두 None으로 돌려준다. 기본값이 사실을 정하는 인자(urllib의 `data`·
+    `method`)는 둘을 갈라야 한다 — `urlopen(url, *[b"x"])`·`Request(url, **{"method": "PUT"})`의 동사는 GET이 아니다.
+
+    Args:
+        call: 호출식.
+        position: 위치 인자 자리.
+        keyword: 키워드 이름.
+
+    Returns:
+        (인자 식 또는 None, 식을 찾지 못했지만 풀기 인자에 들어 있을 수 있으면 True).
+    """
+    for item in call.keywords:
+        if item.arg == keyword:
+            return item.value, False
+    if any(isinstance(argument, ast.Starred) for argument in call.args[: position + 1]):
+        return None, True
+    if position < len(call.args):
+        return call.args[position], False
+    return None, any(item.arg is None for item in call.keywords)
+
+
+def _request_uses(owner: Definition, name: str) -> tuple[bool, bool]:
+    """`Request` 객체에 묶인 지역 이름이 생성 뒤에 어떻게 쓰이는지 보고 (URL을 아는지, 동사를 아는지)를 돌려준다.
+
+    이름을 대입한 정의의 본문 전체(중첩 정의 포함 — 클로저가 바꿀 수 있다)에서 그 이름의 읽기를 모두 본다:
+
+    - 보내는 호출의 첫 인자(`urlopen(req)`, `opener.open(req)`), 속성 읽기, URL·동사를 바꾸지 않는 메서드 호출
+      (`add_header` 등)은 그대로 둔다.
+    - `req.method`·`req.data`·`req.get_method` 대입은 동사를, 그 밖의 속성 대입(`req.full_url = …`)과 다른 메서드
+      호출(`set_proxy`)은 URL과 동사를 모르게 한다.
+    - 그 밖의 읽기(다른 함수 인자, 별칭 대입, 반환, `setattr`)는 객체가 어디서 바뀌는지 따라가지 않으므로 둘 다 모른다.
+
+    Args:
+        owner: 이름을 대입한 정의.
+        name: 이름.
+
+    Returns:
+        (URL을 아는지, 동사를 아는지).
+    """
+    url_known = method_known = True
+    accounted: set[int] = set()
+    called: set[int] = set()
+    nodes = [node for statement in body_statements(owner) for node in ast.walk(statement)]
+    for node in nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        called.add(id(node.func))
+        func = node.func
+        sender = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+        if sender in _REQUEST_SENDERS:
+            sent = [*node.args[:1], *(item.value for item in node.keywords if item.arg in ("url", "fullurl"))]
+            accounted.update(id(item) for item in sent if isinstance(item, ast.Name) and item.id == name)
+    for node in nodes:
+        if not (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == name):
+            continue
+        accounted.add(id(node.value))
+        if isinstance(node.ctx, ast.Load):
+            if id(node) in called and node.attr not in _REQUEST_READ_METHODS:
+                url_known = method_known = False
+        elif node.attr in _REQUEST_METHOD_ATTRIBUTES:
+            method_known = False
+        elif node.attr not in _REQUEST_NEUTRAL_ATTRIBUTES:
+            url_known = method_known = False
+    for node in nodes:
+        escaped = isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)
+        if escaped and id(node) not in accounted:
+            return False, False
+    return url_known, method_known
+
+
 def _call_arguments(call: ast.Call) -> list[CallArgument]:
     """호출 인자를 쓴 순서(위치 인자 → 키워드 인자)로 바꾼다.
 
@@ -796,11 +1055,17 @@ def _wrapper_exists(index: DefinitionIndex, declaration: WrapperDecl) -> bool:
     Returns:
         있으면 True.
     """
+    owner = index.definitions.get(declaration.owner) if "#" in declaration.owner else None
     if declaration.kind == "constructor":
-        owner = index.definitions.get(declaration.owner)
         return owner is not None and owner.kind == "class"
     target = index.definitions.get(declaration.target_id)
-    return target is not None and target.kind in ("function", "method")
+    if target is None or target.parent is None:
+        return False
+    if "#" in declaration.owner:
+        # `owner`가 `경로#이름`이면 그 이름은 클래스여야 한다. 함수 안 지역 함수(`a.py#outer` + `send`)는 id 모양이
+        # 같아도 선언 대상(클래스의 메서드)이 아니다.
+        return owner is not None and owner.kind == "class" and target.kind == "method" and target.parent is owner
+    return target.kind == "function" and target.parent.kind == "module"
 
 
 def _project_gaps(project: Project, extraction: ClientExtraction) -> None:

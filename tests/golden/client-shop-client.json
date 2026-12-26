@@ -1,6 +1,24 @@
 {
   "facts": [
     {
+      "authority": "gateway.example.test",
+      "channel": null,
+      "channelPrefix": "/gw",
+      "dynamic": true,
+      "kind": "route-call",
+      "location": {
+        "column": 16,
+        "line": 34,
+        "path": "shopclient/api.py"
+      },
+      "methodDynamic": true,
+      "pathAnchor": "root",
+      "symbol": {
+        "qualifiedName": "shopclient/api.py#Endpoint.perform",
+        "usr": "shopclient/api.py#Endpoint.perform"
+      }
+    },
+    {
       "channel": null,
       "dynamic": true,
       "kind": "route-call",
@@ -46,24 +64,6 @@
       "symbol": {
         "qualifiedName": "shopclient/legacy.py#legacy_status",
         "usr": "shopclient/legacy.py#legacy_status"
-      }
-    },
-    {
-      "authority": "gateway.example.test",
-      "channel": null,
-      "channelPrefix": "/gw",
-      "dynamic": true,
-      "kind": "route-call",
-      "location": {
-        "column": 16,
-        "line": 34,
-        "path": "shopclient/api.py"
-      },
-      "method": "GET",
-      "pathAnchor": "root",
-      "symbol": {
-        "qualifiedName": "shopclient/api.py#Endpoint.perform",
-        "usr": "shopclient/api.py#Endpoint.perform"
       }
     },
     {

@@ -79,11 +79,15 @@ def _stray(template: str) -> bool:
 def format_pieces(template: str) -> list[Piece] | None:
     """`str.format` 템플릿을 조각으로 나눈다.
 
+    위치 번호는 CPython처럼 ASCII 10진 숫자만 받는다. `str.isdigit`은 위첨자(`²`)·다른 문자 체계의 숫자(`٠`)에도
+    참이지만 `str.format`은 그런 이름을 키워드 이름으로 읽으므로(`KeyError`) 위치로 바꾸지 않는다. 자동 번호(`{}`)와
+    수동 번호(`{0}`)를 섞은 템플릿은 실행하면 `ValueError`이므로 확정하지 않는다.
+
     Args:
         template: 템플릿 문자열.
 
     Returns:
-        조각 목록, 문법 오류·속성·첨자 접근(`{0.x}`, `{a[0]}`)이 있으면 None.
+        조각 목록, 문법 오류·속성·첨자 접근(`{0.x}`, `{a[0]}`)·자동과 수동 번호 섞임이 있으면 None.
     """
     try:
         parsed = list(string.Formatter().parse(template))
@@ -91,6 +95,7 @@ def format_pieces(template: str) -> list[Piece] | None:
         return None
     pieces: list[Piece] = []
     automatic = 0
+    manual = False
     for literal, name, spec, conversion in parsed:
         pieces.append(literal)
         if name is None:
@@ -101,7 +106,12 @@ def format_pieces(template: str) -> list[Piece] | None:
         if name == "":
             key = automatic
             automatic += 1
+        elif name.isascii() and name.isdigit():
+            key = int(name)
+            manual = True
         else:
-            key = int(name) if name.isdigit() else name
+            key = name
+        if manual and automatic:
+            return None
         pieces.append(Field(key, not spec and conversion in (None, "s")))
     return pieces

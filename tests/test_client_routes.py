@@ -898,7 +898,8 @@ def test_wrapper_unresolved_declarations(make_project: MakeProject, tmp_path: Pa
     "content",
     [
         "not json",
-        json.dumps({"format": "http-wrappers", "version": 2, "wrappers": []}),
+        json.dumps({"format": "http-wrappers", "version": 3, "wrappers": []}),
+        json.dumps({"format": "http-wrappers", "version": True, "wrappers": []}),
         json.dumps({"format": "http-wrappers", "version": 1}),
         json.dumps({"format": "http-wrappers", "version": 1, "wrappers": {}}),
         json.dumps({"format": "http-wrappers", "version": 1, "wrappers": ["x"]}),
@@ -1160,7 +1161,7 @@ def test_format_parsers() -> None:
     assert percent_pieces("/a/%(x)s", keyed=False) is None
     assert percent_pieces("/a/%*d", keyed=False) is None
     assert percent_pieces("/a/%y", keyed=False) is None
-    assert _merged(format_pieces("/{}/{{x}}/{1}/{name!r}")) == [
+    assert _merged(format_pieces("/{0}/{{x}}/{1}/{name!r}")) == [
         "/",
         Field(0, True),
         "/{x}/",

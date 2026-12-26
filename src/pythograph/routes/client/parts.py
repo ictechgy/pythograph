@@ -22,7 +22,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 
-from pythograph.graph.index import Definition
+from pythograph.graph.index import Definition, body_statements
 from pythograph.graph.scope import Binding, Resolver
 from pythograph.graph.values import ClassValue, InstanceValue, ModuleValue
 from pythograph.routes.client.compose import Literal, Part, QueryTail, Value
@@ -239,6 +239,9 @@ class PartBuilder:
         if isinstance(expr, ast.Call):
             return self._format(scope, expr, depth)
         if isinstance(expr, ast.Name):
+            # 람다 매개변수·컴프리헨션 변수는 철자가 같은 바깥 지역 변수·모듈 상수가 아니다.
+            if self.resolver.inline_binding(scope, expr) is not None:
+                return (Value(),)
             return self._name(scope, expr.id, depth)
         if isinstance(expr, ast.Attribute):
             text = self.attribute_string(scope, expr, depth)
@@ -385,10 +388,33 @@ class PartBuilder:
         receiver = self.resolver.value(scope, expr.value)
         if isinstance(receiver, (ClassValue, InstanceValue)):
             return self.class_attribute(receiver.definition, expr.attr, receiver.exact, depth)
+        if not isinstance(receiver, ModuleValue) and self._locally_bound(scope, expr):
+            # 수신자 이름을 매개변수·지역 변수·람다·컴프리헨션이 가리면(`def run(cfg): cfg.BASE`) 같은 철자의 모듈이
+            # 아니다.
+            return None
         symbol = self.resolver.symbols.resolve_expr(scope.path, expr)
         if isinstance(symbol, ValueSymbol) and self.constants.proven(symbol.path, symbol.name):
             return _joined_literal(self._symbol_parts(symbol, depth))
         return None
+
+    def _locally_bound(self, scope: Definition, expr: ast.expr) -> bool:
+        """식의 뿌리 이름(`a.b.c`의 `a`)이 모듈 전역이 아닌 지역 묶음인지 본다.
+
+        Args:
+            scope: 범위.
+            expr: 속성 접근 식.
+
+        Returns:
+            함수 지역 이름·람다 매개변수·컴프리헨션 변수면 True.
+        """
+        root = expr
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name):
+            return False
+        if self.resolver.inline_binding(scope, root) is not None:
+            return True
+        return self.local_binding(scope, root.id) is not None
 
     def module_constant(self, path: str, name: str, depth: int) -> tuple[Part, ...]:
         """모듈 전역 이름을 증명한 상수면 그 값 조각으로 바꾼다.
@@ -525,7 +551,7 @@ class PartBuilder:
         Returns:
             값 조각 하나.
         """
-        if isinstance(argument, ast.Name):
+        if isinstance(argument, ast.Name) and self.resolver.inline_binding(scope, argument) is None:
             binding = self.local_binding(scope, argument.id)
             if binding is not None and binding.kind == "param":
                 return (Value(parameter=argument.id),)
@@ -711,11 +737,119 @@ def attribute_assignments(
     result: list[tuple[Definition, ast.expr]] = []
     for definition in related_classes(resolver, owner, exact):
         members = resolver.index.class_members(definition)
-        if name in members.attributes:
-            result.append((definition, members.attributes[name]))
+        result.extend((definition, value) for value in class_body_values(resolver, definition, name))
         for method in members.methods.values():
             result.extend((method, value) for value in self_assignments(method, name))
     return result
+
+
+def class_body_values(resolver: Resolver, definition: Definition, name: str) -> list[ast.expr]:
+    """클래스 본문(조건문·반복문 안 포함, 메서드·중첩 정의 본문 제외)이 이름에 대입하는 모든 값 식을 모은다.
+
+    클래스 멤버 표는 단순 대입의 마지막 값 하나만 가진다. 조건부로 다시 대입하거나(`if DEBUG: BASE = …`) 누적 대입·
+    풀기·반복 변수로 묶은 이름을 마지막 값으로 확정하면 거짓 증명이 되므로, 단순 대입은 값마다, 그 밖의 묶음은
+    `UNKNOWN_EXPR`로 돌려준다. 생성자를 필드에서 만드는 클래스(`@dataclass`·attrs·pydantic 등)의 주석 달린 기본값은
+    생성자 인자가 덮어쓸 수 있어 값을 모른다.
+
+    Args:
+        resolver: 값 해석기.
+        definition: 클래스 정의.
+        name: 속성 이름.
+
+    Returns:
+        값 식 목록(값을 모르는 묶음은 `UNKNOWN_EXPR`).
+    """
+    values: list[ast.expr] = []
+    fields = _synthesizes_init(resolver, definition)
+    pending: list[ast.AST] = list(reversed(body_statements(definition)))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name == name:
+                values.append(UNKNOWN_EXPR)
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, ast.Assign):
+            values.extend(node.value for target in node.targets if _is_name(target, name))
+        elif isinstance(node, ast.AnnAssign) and _is_name(node.target, name):
+            # 값 없는 주석(`http: httpx.Client`)은 대입이 아니다. 형은 주석 쪽 해석이 따로 읽는다.
+            if node.value is not None:
+                values.append(UNKNOWN_EXPR if fields and not _is_class_variable(node.annotation) else node.value)
+            continue
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            values.extend(UNKNOWN_EXPR for alias in node.names if (alias.asname or alias.name.split(".")[0]) == name)
+        elif isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+            values.append(UNKNOWN_EXPR)
+        pending.extend(
+            reversed([child for child in ast.iter_child_nodes(node) if not _simple_target(node, child, name)])
+        )
+    return values
+
+
+def _is_name(node: ast.AST, name: str) -> bool:
+    """노드가 그 이름의 이름 노드인지 본다.
+
+    Args:
+        node: 구문 노드.
+        name: 이름.
+
+    Returns:
+        그렇다면 True.
+    """
+    return isinstance(node, ast.Name) and node.id == name
+
+
+def _simple_target(statement: ast.AST, child: ast.AST, name: str) -> bool:
+    """자식이 단순 대입문의 그 이름 대상인지 본다(값 식으로 이미 셌으므로 다시 세지 않는다).
+
+    Args:
+        statement: 문장.
+        child: 문장의 자식 노드.
+        name: 이름.
+
+    Returns:
+        그렇다면 True.
+    """
+    return isinstance(statement, ast.Assign) and _is_name(child, name) and child in statement.targets
+
+
+def _is_class_variable(annotation: ast.expr) -> bool:
+    """주석이 `ClassVar[…]`인지 본다(데이터 클래스 필드가 아니라 생성자 인자가 되지 않는다).
+
+    Args:
+        annotation: 주석 식.
+
+    Returns:
+        `ClassVar`면 True.
+    """
+    target = annotation.value if isinstance(annotation, ast.Subscript) else annotation
+    if isinstance(target, ast.Attribute):
+        return target.attr == "ClassVar"
+    return isinstance(target, ast.Name) and target.id == "ClassVar"
+
+
+def _synthesizes_init(resolver: Resolver, definition: Definition) -> bool:
+    """클래스가 주석 달린 본문 이름으로 생성자를 만들 수 있는지 본다.
+
+    `@dataclass`·`@attrs.define`처럼 장식한 클래스(프로젝트 기반 클래스 포함)나 프로젝트 밖 기반(pydantic `BaseModel`,
+    `NamedTuple` 등)을 가진 클래스다. 어떤 장식자·기반인지 따로 증명하지 않는다 — 생성자를 만들지 않는 장식자여도
+    값을 모른다고 보는 쪽이 안전하다(주석 없는 `BASE = "…"`는 필드가 아니라 영향받지 않는다).
+
+    Args:
+        resolver: 값 해석기.
+        definition: 클래스 정의.
+
+    Returns:
+        만들 수 있으면 True.
+    """
+    for entry in resolver.linearizer.mro(definition):
+        if entry.definition is None:
+            return True
+        nodes = entry.definition.nodes
+        if any(isinstance(node, ast.ClassDef) and (node.decorator_list or node.keywords) for node in nodes):
+            return True
+    return False
 
 
 def self_assignments(method: Definition, name: str) -> list[ast.expr]:
@@ -764,21 +898,60 @@ def _assigned_values(node: ast.AST, receiver: str, name: str) -> list[ast.expr]:
             and target.value.id == receiver
         )
 
+    def unpacks_attribute(target: ast.expr) -> bool:
+        """풀기 대상(`a, self.x = …`, `[*self.x, b]`, 중첩 포함) 안에 그 속성이 있는지 본다."""
+        pending: list[ast.expr] = [target]
+        while pending:
+            current = pending.pop()
+            if targets_attribute(current):
+                return True
+            if isinstance(current, (ast.Tuple, ast.List)):
+                pending.extend(current.elts)
+            elif isinstance(current, ast.Starred):
+                pending.append(current.value)
+        return False
+
     if isinstance(node, ast.Assign):
         values: list[ast.expr] = []
         for target in node.targets:
             if targets_attribute(target):
                 values.append(node.value)
-            elif isinstance(target, (ast.Tuple, ast.List)) and any(targets_attribute(item) for item in target.elts):
+            elif unpacks_attribute(target):
                 values.append(UNKNOWN_EXPR)
         return values
     if isinstance(node, ast.AnnAssign) and targets_attribute(node.target):
         return [node.value] if node.value is not None else []
-    if isinstance(node, (ast.AugAssign, ast.For, ast.AsyncFor)) and targets_attribute(node.target):
+    if isinstance(node, (ast.AugAssign, ast.For, ast.AsyncFor, ast.comprehension)) and unpacks_attribute(node.target):
         return [UNKNOWN_EXPR]
-    if isinstance(node, ast.withitem) and node.optional_vars is not None and targets_attribute(node.optional_vars):
+    if isinstance(node, ast.withitem) and node.optional_vars is not None and unpacks_attribute(node.optional_vars):
+        return [UNKNOWN_EXPR]
+    if isinstance(node, ast.Delete) and any(unpacks_attribute(target) for target in node.targets):
+        return [UNKNOWN_EXPR]
+    if _literal_setattr(node, receiver, name):
         return [UNKNOWN_EXPR]
     return []
+
+
+def _literal_setattr(node: ast.AST, receiver: str, name: str) -> bool:
+    """노드가 수신자의 그 속성을 리터럴 이름으로 쓰거나 지우는 `setattr`·`delattr` 호출인지 본다.
+
+    메서드 안 `setattr(self, "base", value)`는 바깥 속성 대입 색인이 첫 매개변수라 빼므로 여기서 값을 모르는 대입으로
+    센다.
+
+    Args:
+        node: 구문 노드.
+        receiver: 첫 매개변수 이름.
+        name: 속성 이름.
+
+    Returns:
+        그렇다면 True.
+    """
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("setattr", "delattr")):
+        return False
+    if len(node.args) < 2 or not (isinstance(node.args[0], ast.Name) and node.args[0].id == receiver):
+        return False
+    literal = node.args[1]
+    return isinstance(literal, ast.Constant) and literal.value == name
 
 
 def own_nodes(definition: Definition) -> list[ast.AST]:
@@ -791,8 +964,9 @@ def own_nodes(definition: Definition) -> list[ast.AST]:
         노드 목록(소스 순서).
     """
     result: list[ast.AST] = []
-    body = getattr(definition.node, "body", [])
-    pending: list[ast.AST] = list(reversed(body)) if isinstance(body, list) else []
+    # 같은 점 경로의 모든 정의 본문을 본다. `@overload` 스텁 뒤의 실제 구현(`body_nodes`)을 첫 정의 노드만 보고
+    # 놓치지 않는다.
+    pending: list[ast.AST] = list(reversed(body_statements(definition)))
     while pending:
         current = pending.pop()
         result.append(current)

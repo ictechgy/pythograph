@@ -6,6 +6,9 @@ pythograph의 라우팅 규칙은 특정 메이저 버전의 소스로 확인했
 
 읽는 파일(프로젝트 루트와 모듈 루트): `uv.lock`·`poetry.lock`·`pdm.lock`(정확한 버전), `Pipfile.lock`,
 `requirements*.txt`·`requirements/*.txt`, `pyproject.toml`, `setup.cfg`, `Pipfile`. 파일은 실행하지 않는다.
+
+요구 문자열은 의존성을 선언하는 자리에서만 읽는다(`_declaration_text`). 주석(`# TODO aiohttp>=3.12`)이나 패키지 설명
+(`description = "requires aiohttp>=3.13"`)에 적힌 버전은 설치되는 버전을 정하지 않으므로 증거가 아니다.
 """
 
 from __future__ import annotations
@@ -43,6 +46,11 @@ _POETRY = re.compile(
     r"(?im)^[^\S\n]*(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)\s*=\s*(?:\{[^{}]*version\s*=\s*)?"
     r'"(?P<spec>(?:[\^~]?[0-9][0-9A-Za-z.*]*|(?:(?:===|==|~=|!=|<=|>=|<|>)\s*[0-9][0-9A-Za-z.*]*\s*(?:,\s*)?)+))"'
 )
+
+
+#: TOML 한 줄을 문자열·주석·그 밖의 조각으로 나누는 정규식이다(조각의 첫 글자가 서로 달라 입력 길이에 선형이다).
+#: 닫히지 않은 문자열은 줄 끝까지를 문자열로 본다.
+_TOML_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"?|\'[^\']*\'?|#.*|[^"\'#]+')
 
 
 def normalize_name(name: str) -> str:
@@ -166,10 +174,166 @@ def _manifest_specs(path: str, text: str) -> list[tuple[str, str]]:
         return [(match["name"], "==" + match["version"]) for match in _LOCK_PACKAGE.finditer(text)]
     if name == "Pipfile.lock":
         return _pipfile_lock(text)
+    text = _declaration_text(name, text)
     results = [(match["name"], match["spec"]) for match in _REQUIREMENT.finditer(text)]
     if name in ("pyproject.toml", "Pipfile"):
         results.extend((match["name"], match["spec"]) for match in _POETRY.finditer(text))
     return results
+
+
+def _declaration_text(name: str, text: str) -> str:
+    """선언 파일에서 의존성을 선언하는 줄만 남긴다(줄 수와 줄 순서는 그대로 둔다).
+
+    Args:
+        name: 파일 이름.
+        text: 내용.
+
+    Returns:
+        주석과 의존성 선언이 아닌 줄을 빈 줄로 바꾼 내용.
+    """
+    if name in ("pyproject.toml", "Pipfile"):
+        return _toml_declarations(text)
+    if name == "setup.cfg":
+        return _cfg_declarations(text)
+    return _requirement_lines(text)
+
+
+def _requirement_lines(text: str) -> str:
+    """요구 파일에서 주석과 옵션 줄(`-r other.txt`, `--hash=…`)을 지운다.
+
+    pip는 줄 머리의 `#`와 공백 뒤의 `#`부터 줄 끝까지를 주석으로 본다(`#egg=` 같은 URL 조각은 주석이 아니다).
+
+    Args:
+        text: 내용.
+
+    Returns:
+        요구 줄만 남긴 내용.
+    """
+    lines: list[str] = []
+    for line, ending in _split_lines(text):
+        # 주석 내용만 지우고 `#`는 남긴다. 지정자 정규식이 줄 끝 공백을 넘어 다음 줄까지 잡지 않게 하는 경계다.
+        kept = re.sub(r"(?:^|(?<=\s))#.*", "#", line)
+        lines.append(("" if kept.lstrip().startswith("-") else kept) + ending)
+    return "".join(lines)
+
+
+def _split_lines(text: str) -> list[tuple[str, str]]:
+    """내용을 (줄 본문, 줄 끝 문자)로 나눈다. 줄 끝을 그대로 붙여 되돌리면 지우지 않은 줄은 바이트 단위로 같다.
+
+    Args:
+        text: 내용.
+
+    Returns:
+        (본문, `\\n`·`\\r\\n` 등 줄 끝) 목록.
+    """
+    pairs: list[tuple[str, str]] = []
+    for raw in text.splitlines(keepends=True):
+        body = raw.rstrip("\r\n")
+        pairs.append((body, raw[len(body) :]))
+    return pairs
+
+
+def _toml_code(line: str) -> tuple[str, str]:
+    """TOML 한 줄에서 주석을 지운 원문과, 문자열 내용까지 지운 구조(대괄호·등호만 남긴 것)를 돌려준다.
+
+    Args:
+        line: 한 줄.
+
+    Returns:
+        (주석 없는 원문, 문자열 내용을 지운 구조 문자열).
+    """
+    kept: list[str] = []
+    shape: list[str] = []
+    for token in _TOML_TOKEN.finditer(line):
+        text = token.group()
+        if text.startswith("#"):
+            break
+        kept.append(text)
+        if text[0] not in "\"'":
+            shape.append(text)
+    return "".join(kept), "".join(shape)
+
+
+def _dependency_table(table: str) -> bool:
+    """TOML 표 이름이 의존성 선언 표인지 본다.
+
+    `[project.optional-dependencies]`, `[dependency-groups]`, `[tool.poetry.dependencies]`,
+    `[tool.poetry.group.dev.dependencies]`, `[tool.pdm.dev-dependencies]`, Pipfile의 `[packages]`·`[dev-packages]`다.
+
+    Args:
+        table: 점으로 이은 표 이름.
+
+    Returns:
+        그렇다면 True.
+    """
+    return any(
+        part.endswith("dependencies") or part in ("dependency-groups", "packages", "dev-packages")
+        for part in (item.strip().strip("\"'") for item in table.split("."))
+    )
+
+
+def _toml_declarations(text: str) -> str:
+    """`pyproject.toml`·`Pipfile`에서 의존성 선언 값만 남긴다.
+
+    남기는 것: 의존성 표(`_dependency_table`)의 모든 줄과, 그 밖의 표에서 이름이 `dependencies`로 끝나는 키
+    (`[project]`의 `dependencies`·`optional-dependencies`, `[tool.uv]`의 `dev-dependencies`)의 값(여러 줄 배열 포함).
+    여러 줄 문자열(`description = \"\"\"…\"\"\"`) 안의 줄은 선언이 아니다.
+
+    Args:
+        text: 내용.
+
+    Returns:
+        선언 줄만 남긴 내용.
+    """
+    lines: list[str] = []
+    table_kept = False
+    depth = 0
+    multiline = False
+    for raw, ending in _split_lines(text):
+        if multiline or raw.count('"""') % 2 or raw.count("'''") % 2:
+            multiline = multiline != bool((raw.count('"""') + raw.count("'''")) % 2)
+            lines.append(ending)
+            continue
+        line, shape = _toml_code(raw)
+        header = re.match(r"\s*\[\[?([^\[\]]+)\]\]?\s*$", line) if depth == 0 else None
+        if header is not None:
+            table_kept = _dependency_table(header.group(1))
+            lines.append(ending)
+            continue
+        key = re.match(r"\s*[\"']?([A-Za-z0-9_.-]+)[\"']?\s*=", line) if depth == 0 else None
+        kept = depth > 0 or table_kept or (key is not None and key.group(1).endswith("dependencies"))
+        if kept:
+            depth = max(depth + shape.count("[") - shape.count("]"), 0)
+        lines.append((line if kept else "") + ending)
+    return "".join(lines)
+
+
+def _cfg_declarations(text: str) -> str:
+    """`setup.cfg`에서 `[options]`의 `install_requires`·`tests_require`·`setup_requires`와
+    `[options.extras_require]`의 값만 남긴다(`[metadata]`의 설명과 주석은 선언이 아니다).
+
+    Args:
+        text: 내용.
+
+    Returns:
+        선언 줄만 남긴 내용.
+    """
+    lines: list[str] = []
+    section = ""
+    kept = False
+    for raw, ending in _split_lines(text):
+        line = re.sub(r"(?:^|(?<=\s))[#;].*", "#", raw)
+        header = re.match(r"\[([^\]]+)\]\s*$", line)
+        if header is not None:
+            section, kept = header.group(1).strip(), False
+            lines.append(ending)
+            continue
+        key = re.match(r"([A-Za-z0-9_.-]+)\s*[=:]", line)
+        if key is not None:
+            requires = key.group(1) in ("install_requires", "tests_require", "setup_requires")
+            kept = section == "options.extras_require" or (section == "options" and requires)
+        lines.append((line if kept else "") + ending)
+    return "".join(lines)
 
 
 def _pipfile_lock(text: str) -> list[tuple[str, str]]:

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from pythograph.graph.index import Definition
@@ -193,6 +194,7 @@ class ClientTracker:
         self.base_rewritten = base_rewritten
         self.aiohttp_version = aiohttp_version
         self._attributes: dict[tuple[str, str, bool], ClientKind | None] = {}
+        self._parsed_annotations: dict[str, ast.expr | None] = {}
 
     def client_of(self, scope: Definition, expr: ast.expr, depth: int = 0) -> ClientKind | None:
         """식이 가리키는 클라이언트 객체를 찾는다.
@@ -210,6 +212,9 @@ class ClientTracker:
         if isinstance(expr, ast.Call):
             return self._constructed(scope, expr)
         if isinstance(expr, ast.Name):
+            # 람다 매개변수·컴프리헨션 변수(`[c.get(…) for c in clients]`)는 철자가 같은 바깥 클라이언트가 아니다.
+            if self.resolver.inline_binding(scope, expr) is not None:
+                return None
             return self._name(scope, expr.id, depth)
         if isinstance(expr, ast.Attribute):
             return self._attribute(scope, expr, depth)
@@ -282,25 +287,33 @@ class ClientTracker:
         """
         binding = self.builder.local_binding(scope, name)
         if binding is None:
-            symbol = self.resolver.symbols.resolve_name(scope.path, name)
-            return self._module_value(symbol, depth)
+            return self._module_name(scope.path, name, depth)
         if binding.kind in ("assign", "with") and binding.value is not None:
             return self.client_of(binding.scope, binding.value, depth + 1)
         if binding.kind == "param" and binding.value is not None and binding.scope.parent is not None:
             return self.annotated(binding.scope.parent, binding.value)
         return None
 
-    def _module_value(self, symbol: object, depth: int) -> ClientKind | None:
-        """모듈 수준 변수의 클라이언트를 찾는다.
+    def _module_name(self, path: str, name: str, depth: int) -> ClientKind | None:
+        """모듈 수준 이름이 가리키는 클라이언트를 찾는다.
+
+        모듈 문자열 상수와 같은 증명(`ModuleConstants.proven`)을 쓴다: 쓰는 모듈과 정의한 모듈 모두에서 그 이름이 한
+        번만 묶이고 `global`·모듈 속성 쓰기로 다시 묶이지 않아야 한다. `client = httpx.Client(base_url=A)` 뒤
+        `if …: client = httpx.Client(base_url=B)`나 함수의 `global client; client = …`가 있으면 어느 객체인지 모른다.
 
         Args:
-            symbol: 이름 해석 결과.
+            path: 이름을 쓰는 모듈 경로.
+            name: 이름.
             depth: 재귀 깊이.
 
         Returns:
             판정 또는 None.
         """
+        symbol = self.resolver.symbols.resolve_name(path, name)
         if not isinstance(symbol, ValueSymbol):
+            return None
+        constants = self.builder.constants
+        if not constants.proven(path, name) or not constants.proven(symbol.path, symbol.name):
             return None
         module = self.resolver.index.definitions.get(f"{symbol.path}#<module>")
         return self.client_of(module, symbol.node, depth + 1) if module is not None else None
@@ -320,8 +333,7 @@ class ClientTracker:
         if isinstance(receiver, (ClassValue, InstanceValue)):
             return self.attribute_client(receiver.definition, expr.attr, receiver.exact, depth)
         if isinstance(receiver, ModuleValue):
-            symbol = self.resolver.symbols.resolve_name(receiver.path, expr.attr)
-            return self._module_value(symbol, depth)
+            return self._module_name(receiver.path, expr.attr, depth)
         return None
 
     def attribute_client(self, owner: Definition, name: str, exact: bool, depth: int = 0) -> ClientKind | None:
@@ -389,6 +401,23 @@ class ClientTracker:
             and statement.target.id == name
         ]
 
+    def _parse_annotation(self, text: str) -> ast.expr | None:
+        """문자열 주석을 파싱한다(주석 원문마다 한 번, 추적기가 사는 동안 결과를 붙잡는다).
+
+        값 해석기는 식 노드의 `id()`로 결과를 메모한다. 부를 때마다 새로 파싱한 임시 식을 넘기면 그 식이 해제된 뒤
+        다른 주석의 식이 같은 주소를 받아, `"Other"` 주석이 앞서 푼 `"Session"`의 값을 가져올 수 있다(실행마다 사실이
+        달라진다). 원문을 키로 결과 노드를 살려 두면 같은 원문은 같은 노드를, 다른 원문은 다른 노드를 쓴다.
+
+        Args:
+            text: 주석 원문.
+
+        Returns:
+            파싱한 식, 파싱할 수 없으면 None.
+        """
+        if text not in self._parsed_annotations:
+            self._parsed_annotations[text] = parse_annotation(text)
+        return self._parsed_annotations[text]
+
     def annotated(self, scope: Definition, annotation: ast.expr) -> ClientKind | None:
         """타입 주석이 클라이언트 클래스면 base를 모르는 판정을 돌려준다(주입된 클라이언트).
 
@@ -399,7 +428,7 @@ class ClientTracker:
         Returns:
             판정 또는 None.
         """
-        target = _annotation_target(annotation)
+        target = _annotation_target(annotation, self._parse_annotation)
         if target is None:
             return None
         resolved = self.resolver.value(scope, target)
@@ -464,25 +493,26 @@ def _merge_kinds(kinds: list[ClientKind]) -> ClientKind | None:
     return ClientKind(first.library, first.style, UNKNOWN_BASE)
 
 
-def _annotation_target(annotation: ast.expr) -> ast.expr | None:
+def _annotation_target(annotation: ast.expr, parse: Callable[[str], ast.expr | None]) -> ast.expr | None:
     """주석에서 클래스 식을 꺼낸다(`Optional[X]`, `X | None`, 문자열 주석).
 
     Args:
         annotation: 주석 식.
+        parse: 문자열 주석 파서(파싱한 식을 살려 두는 캐시를 거친다).
 
     Returns:
         클래스 식 또는 None.
     """
     if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
-        parsed = parse_annotation(annotation.value)
-        return None if parsed is None else _annotation_target(parsed)
+        parsed = parse(annotation.value)
+        return None if parsed is None else _annotation_target(parsed, parse)
     if isinstance(annotation, (ast.Name, ast.Attribute)):
         return annotation
     if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
         sides = [side for side in (annotation.left, annotation.right) if not _is_none(side)]
-        return _annotation_target(sides[0]) if len(sides) == 1 else None
+        return _annotation_target(sides[0], parse) if len(sides) == 1 else None
     if isinstance(annotation, ast.Subscript) and _subscript_name(annotation.value) == "Optional":
-        return _annotation_target(annotation.slice)
+        return _annotation_target(annotation.slice, parse)
     return None
 
 
