@@ -1031,8 +1031,12 @@ def test_small_wrapper_file_reserves_no_cap_sized_buffer(tmp_path: Path) -> None
 def test_oversized_wrapper_pipe_holds_one_cap_sized_buffer() -> None:
     """크기를 모르는 파이프로 온 상한(1 MiB) 넘는 선언도 상한 크기 버퍼 하나만 잡고 선언 오류(64로 이어진다)다.
 
-    조각 목록을 모았다가 이어 붙이던 판은 목록과 결과를 함께 쥐어 최고점이 상한의 약 2배(8.4 MB)라, 빠듯한
-    `ulimit -v`에서 종료 64 대신 내부 오류 2였다(3차 리뷰 1). 일반 파일은 크기 힌트가 있어 이 경로를 타지 않는다.
+    조각 목록을 모았다가 이어 붙이던 판은 목록과 결과를 함께 쥐어 최고점이 상한의 약 2배(당시 4 MiB 상한에서 8.4 MB)라,
+    빠듯한 `ulimit -v`에서 종료 64 대신 내부 오류 2였다(3차 리뷰 1). 일반 파일은 크기 힌트가 있어 이 경로를 타지 않는다.
+
+    버퍼 하나의 최고점은 상한의 1.125배(`io.BytesIO`가 늘릴 때 잡는 여유)에 읽기 조각과 버퍼 있는 핸들의 내부 버퍼
+    (수백 KiB, 상한과 무관)를 더한 값이다. 상한 1 MiB에서 약 1.37–1.50 MiB로 재었다(macOS, 3.14). 버퍼가 둘이면 2배를
+    넘으므로 1.75배를 경계로 둔다(1.5배는 고정 몫 때문에 상한 1 MiB에서 측정값과 5 KiB 차이라 흔들렸다).
     """
     payload = b"\0" * (MAX_WRAPPERS_BYTES + 2 * 1024 * 1024)  # 재기 전에 만들어 둔다(쓰는 스레드도 할당하지 않는다).
     read_end, write_end = os.pipe()
@@ -1059,7 +1063,7 @@ def test_oversized_wrapper_pipe_holds_one_cap_sized_buffer() -> None:
         os.close(read_end)
         writer_thread.join(5)
     assert len(failures) == 1 and "larger than 1 MiB" in failures[0]
-    assert peak < MAX_WRAPPERS_BYTES * 3 // 2
+    assert peak < MAX_WRAPPERS_BYTES * 7 // 4
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO가 없는 플랫폼")
