@@ -235,7 +235,6 @@ class _Registration:
         location: 등록 위치.
         proven: 등록이 거친 이름이 모두 정적 객체 하나로 증명되는지.
         moment: 등록 시점.
-        own_prefix: 등록 문장에서 본 블루프린트 자신의 `url_prefix`.
     """
 
     child: _Object
@@ -243,7 +242,6 @@ class _Registration:
     location: Location
     proven: bool
     moment: _Moment
-    own_prefix: object
 
 
 @dataclass
@@ -259,7 +257,8 @@ class _Object:
         children: 등록한 하위 블루프린트.
         order: 생성 순번(객체마다 다르다. 키가 같은 객체를 가린다).
         history: 앱 URL 맵 설정 쓰기 기록(`strict_slashes`·`merge_slashes`·`converter:<이름>` → (자리, 순번, 값)).
-        prefix_writes: 생성 뒤 `X.url_prefix = …`를 쓴 자리들.
+        prefix_history: 생성 뒤 `X.url_prefix = …` 쓰기 기록((자리, 순번, 값), 모르는 값은 `UNKNOWN`).
+        declared_prefix: 생성자에서 정한 `url_prefix`(생성 뒤 쓰기를 반영하지 않은 값).
     """
 
     kind: str
@@ -270,7 +269,8 @@ class _Object:
     children: list[_Registration] = field(default_factory=list)
     order: int = 0
     history: dict[str, list[tuple[_Site, int, object]]] = field(default_factory=dict)
-    prefix_writes: list[_Site] = field(default_factory=list)
+    prefix_history: list[tuple[_Site, int, object]] = field(default_factory=list)
+    declared_prefix: object = None
 
     def write(self, key: str, site: _Site, sequence: int, value: object) -> None:
         """URL 맵 설정 쓰기를 기록한다.
@@ -287,8 +287,8 @@ class _Object:
         """등록 시점에 보이는 설정 값을 구한다.
 
         쓰기가 모두 등록과 같은 자리(같은 모듈 수준 또는 같은 함수)에 있으면 문장 순서대로 등록 앞의 마지막 쓰기를
-        쓴다. 다른 자리의 쓰기는 등록과의 앞뒤를 증명하지 못한다: 쓰기가 하나뿐이면 설정을 먼저 하고 등록하는 보통의
-        구조로 보고 그 값을 쓰고, 여러 번이면 모른다.
+        쓴다. 다른 자리의 쓰기(별도 함수 안의 `app.url_map.strict_slashes = False`)는 등록과의 앞뒤를 증명하지 못하므로
+        하나뿐이어도 모른다. 먼저 단 규칙에는 닿지 않는데 그 값을 쓰면 `/strict`가 `/strict/`도 받는 것처럼 나온다.
 
         Args:
             key: 설정 열쇠.
@@ -307,7 +307,29 @@ class _Object:
                 if sequence < moment.sequence:
                     value = written
             return value
-        return writes[0][2] if len(writes) == 1 else UNKNOWN
+        return UNKNOWN
+
+    def prefix_at(self, moment: _Moment) -> object:
+        """앱에 올리는 시점에 보이는 블루프린트 자신의 `url_prefix`를 구한다.
+
+        Flask는 블루프린트를 앱에 올릴 때(`Blueprint.register`, 중첩이면 맨 위 블루프린트를 앱에 등록할 때) 옵션에
+        `url_prefix`가 없으면 `blueprint.url_prefix`를 읽는다. `parent.register_blueprint(child)` 문장의 시점이
+        아니다. 생성 뒤의 쓰기가 모두 그 등록과 같은 자리에 있으면 등록 앞의 마지막 쓰기를 쓰고, 다른 자리의 쓰기가
+        있으면 앞뒤를 증명하지 못하므로 모른다.
+
+        Args:
+            moment: 앱에 올리는 등록 시점.
+
+        Returns:
+            접두사(None이면 없음, 모르면 `UNKNOWN`).
+        """
+        if any(site != moment.site for site, _, _ in self.prefix_history):
+            return UNKNOWN
+        value = self.declared_prefix
+        for _, sequence, written in self.prefix_history:
+            if sequence < moment.sequence:
+                value = written
+        return value
 
     def converters_at(self, moment: _Moment) -> dict[str, CustomConverter]:
         """등록 시점에 보이는 사용자 변환기를 구한다.
@@ -471,8 +493,10 @@ def _emit_object(
     """객체의 규칙과 등록한 하위 블루프린트를 선언으로 낸다.
 
     앱에 직접 단 규칙은 규칙을 단 시점의, 블루프린트의 규칙은 그 블루프린트(또는 그것을 담은 블루프린트)를 앱에 등록한
-    시점의 URL 맵 설정을 읽는다(`_Moment`). 블루프린트 자신의 `url_prefix`는 등록 문장에서 본 값이다. 생성 뒤
-    `bp.url_prefix = …`를 등록과 다른 자리에서 쓰면 앞뒤를 증명하지 못하므로 접두사를 모른다.
+    시점의 URL 맵 설정을 읽는다(`_Moment`). 블루프린트 자신의 `url_prefix`도 앱에 올리는 그 시점의 값이다
+    (`_Object.prefix_at`): `parent.register_blueprint(child)` 뒤 `child.url_prefix = "/new"`를 쓰고 부모를 앱에
+    등록하면 `/new`다. 생성 뒤 `bp.url_prefix = …`를 그 등록과 다른 자리에서 쓰면 앞뒤를 증명하지 못하므로 접두사를
+    모른다.
 
     등록 경로(앱부터 이 객체까지)에 이미 있는 객체를 다시 등록하면 순환이다. Flask는 그런 앱을 등록하다 실패하므로
     (자기 등록은 ValueError, 서로 등록은 끝없는 재귀) 따라가지 않고 한계로 센다. 같은 블루프린트를 다른 경로로 다시
@@ -504,8 +528,8 @@ def _emit_object(
             continue
         if not emission.may_register():
             return
-        elsewhere = any(site != registration.moment.site for site in child.prefix_writes)
-        own_prefix = UNKNOWN if elsewhere else registration.own_prefix
+        child_moment = registration.moment if obj.kind == "app" else moment
+        own_prefix = child.prefix_at(child_moment or registration.moment)
         child_prefix = _child_prefix(prefix, registration.option, own_prefix) if registration.proven else UNKNOWN
         if not registration.proven:
             extraction.add_gap("unresolved-route-prefix:", _REBOUND_REGISTRATIONS)
@@ -514,7 +538,6 @@ def _emit_object(
                 "unresolved-route-prefix:",
                 "{count} Flask blueprint registrations use a url_prefix that is not a literal",
             )
-        child_moment = registration.moment if obj.kind == "app" else moment
         child_anchor = "base" if child_prefix is UNKNOWN else anchor
         _emit_object(child, child_prefix, emission, app, child_anchor, path, child_moment)
         _static_gap(child, child_prefix, extraction)
@@ -640,6 +663,9 @@ def _rule_shapes(rule: _Rule, prefix: object, app: _Object | None, moment: _Mome
     if strict is None:
         strict = default_strict
     policy = None if not isinstance(strict, bool) else ("strict" if strict else "optional")
+    if not isinstance(merge, bool) and "//" in full:
+        # `merge_slashes`를 모르면 `/a//b`가 `/a/b`로 합쳐지는지 모른다. 합친 경로만 내면 끈 앱에서 404다.
+        return [dynamic_shape(full, "a Flask rule has consecutive slashes and url_map.merge_slashes is not proven")]
     try:
         alternatives = rule_alternatives(full, merge is not False, converters)
     except Unconvertible as error:
@@ -900,6 +926,7 @@ class _Collector:
             obj.static = UNKNOWN
             if kind == "blueprint" and "url_prefix" not in keywords:
                 obj.url_prefix = UNKNOWN
+        obj.declared_prefix = obj.url_prefix
         self.objects[key] = obj
 
     def module_name_rebound(self, path: str, name: str) -> bool:
@@ -1699,7 +1726,7 @@ class _Registrar:
         location = node_location(self.path, call, self.has_bom)
         moment = _Moment((self.path, scope), self.collector.next_sequence())
         proven = owner_proven and child_proven
-        owner.children.append(_Registration(child, prefix, location, proven, moment, child.url_prefix))
+        owner.children.append(_Registration(child, prefix, location, proven, moment))
 
     def _call_form(self, call: ast.Call, scope: str, loops: dict[str, list[ast.expr]]) -> bool:
         """장식자를 직접 부른 등록 `X.route(rule)(view)`·`X.get(rule)(view)`를 처리한다(문장·대입·주석 대입의 값).
@@ -1808,7 +1835,7 @@ class _Registrar:
                     value = self.collector.evaluator.value(self.path, statement.value)
                     known = (isinstance(value, str) or value is None) and not self.conditional
                     owner.url_prefix = value if known else UNKNOWN
-                    owner.prefix_writes.append(site)
+                    owner.prefix_history.append((site, self.collector.next_sequence(), owner.url_prefix))
 
     def _converter(self, owner: _Object, key: ast.expr | None, value: ast.expr, scope: str) -> None:
         """사용자 변환기 등록을 쓴 자리·순서와 함께 기록한다.
