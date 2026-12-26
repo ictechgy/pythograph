@@ -10,27 +10,32 @@
 - Flask-SQLAlchemy는 이름이 없으면 `camel_to_snake_case(클래스 이름)`을 붙인다(`should_set_tablename`). 매핑된
   부모가 있을 때 자기 기본 키 컬럼이 없으면 단일 테이블 상속으로 부모 테이블을 쓴다(`__table_cls__`).
   `disable_autonaming=True`거나 `model_class`가 이미 만든 declarative 클래스면 자동 이름이 없다.
-- 컬럼 이름: `Column`·`mapped_column`의 첫 위치 문자열 또는 `name=`, 없으면 속성 이름. `x: Mapped[T]`만 있는
-  주석도 컬럼이다. 믹스인 컬럼은 각 매핑 클래스에 복사된다.
-- 스키마: `__table_args__`의 `schema`, 없으면 기반 `MetaData(schema=...)`.
+- 컬럼 이름: `Column`·`mapped_column`의 첫 위치 문자열(리터럴 또는 문자열 상수 이름) 또는 `name=`, 없으면 속성
+  이름. `x: Mapped[T]`만 있는 주석도 컬럼이다. 믹스인 컬럼은 각 매핑 클래스에 복사된다.
+- 스키마: `__table_args__`의 `schema`, 없으면 기반 `MetaData(schema=...)`. 물려받은 `__table_args__`의 값 식은 그것을
+  선언한 클래스(믹스인·추상 부모)의 모듈에서 읽는다.
+- 클래스 본문의 조건 블록·`+=`·`del`이 건드리는 `__tablename__`·`__table__`·`__table_args__`는 값을 모른다.
 """
 
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from pythograph.persistence.model import RelationName
 from pythograph.persistence.names import FSA_NAMING, MAX_FSA2_AUTONAME_LENGTH
+from pythograph.persistence.scope import conditional_names
 from pythograph.source.cancel import raise_if_cancelled
-from pythograph.source.evaluate import Evaluator
+from pythograph.source.evaluate import UNKNOWN, Evaluator
 from pythograph.source.project import SourceModule
 from pythograph.source.symbols import ExternalSymbol, ProjectSymbol, Symbol, SymbolTable, ValueSymbol
 from pythograph.source.syntax import parse_annotation
 
 #: 상속 사슬을 따라가는 최대 깊이다.
 MAX_CLASS_DEPTH = 32
+
+#: 값을 모르는 `__table_args__` 자리표시다(dict·tuple이 아니라 `_schema`가 스키마를 모르는 것으로 읽는다).
+_UNKNOWN_TABLE_ARGS = ast.Constant(value=...)
 
 #: Declarative 기반 클래스의 외부 점 경로다.
 _DECLARATIVE_BASES = frozenset(
@@ -195,6 +200,11 @@ class SqlAlchemyCatalog:
         self.unknown_tablenames = 0
         self.unsupported: set[str] = set()
         self._bodies: dict[str, _ClassBody] = {}
+        # 믹스인 사슬 조회 결과다((클래스, 속성, 깊이) → (값, 선언 모듈) 또는 없음, (클래스, 깊이) → 컬럼 선언).
+        # 다이아몬드 상속에서 같은 조상을 경로마다 다시 펴지 않게 "없음"도 기억한다. 깊이를 키에 넣어 깊이 상한에서
+        # 잘린 결과가 메모 없는 결과와 같게 둔다.
+        self._mixin_values: dict[tuple[str, str, int], tuple[object, str] | None] = {}
+        self._mixin_column_lists: dict[tuple[str, int], tuple[tuple[str, ast.Call | None, ast.AST], ...]] = {}
         self._bases: dict[str, BaseInfo | None] = {}
         self._classes: dict[str, ProjectSymbol] = {}
         # `_resolve`의 "매핑이 아니다" 결과를 기억한다. 깊이 절단이 끼지 않은 결과는 어느 깊이에서나 같아 키만으로
@@ -427,10 +437,37 @@ class SqlAlchemyCatalog:
         for keyword in call.keywords:
             if keyword.arg == "name":
                 return self.evaluator.string(path, keyword.value)
-        if call.args and isinstance(call.args[0], (ast.Constant, ast.JoinedStr)):
-            first = self.evaluator.value(path, call.args[0])
-            if isinstance(first, str):
-                return first
+        if not call.args:
+            return key
+        first = call.args[0]
+        if isinstance(first, (ast.Constant, ast.JoinedStr)):
+            value = self.evaluator.value(path, first)
+            return value if isinstance(value, str) else key
+        if isinstance(first, (ast.Name, ast.Attribute)):
+            return self._named_first_argument(path, first, key)
+        return key
+
+    def _named_first_argument(self, path: str, first: ast.Name | ast.Attribute, key: str | None) -> str | None:
+        """`Column(PK_NAME, Integer)`처럼 이름으로 적은 첫 위치 인자를 컬럼 이름 또는 타입으로 가린다.
+
+        문자열 상수로 풀리면 그것이 컬럼 이름이다. 타입(`Integer`, 프로젝트 타입 클래스, `Money = Numeric(10, 2)` 같은
+        타입 별칭)이면 이름 인자가 없는 것이므로 속성 이름을 쓴다. 호출이 아닌 식으로 만든 모듈 값인데 읽지 못하면
+        (`PK = os.environ["PK"]`) 이름일 수 있으므로 모른다.
+
+        Args:
+            path: 모듈 경로.
+            first: 첫 위치 인자.
+            key: 속성 이름.
+
+        Returns:
+            컬럼 이름, 모르면 None.
+        """
+        value = self.evaluator.value(path, first)
+        if isinstance(value, str):
+            return value
+        resolved = self.symbols.resolve_expr(path, first)
+        if value is UNKNOWN and isinstance(resolved, ValueSymbol) and not isinstance(resolved.node, ast.Call):
+            return None
         return key
 
     # ------------------------------------------------------------------ 기반
@@ -678,8 +715,25 @@ class SqlAlchemyCatalog:
         body = _ClassBody()
         for statement in node.body:
             self._read_statement(symbol, statement, body)
+        self._blur_conditional(node, body)
         self._bodies[symbol.id] = body
         return body
+
+    def _blur_conditional(self, node: ast.ClassDef, body: _ClassBody) -> None:
+        """조건 블록·`+=`·`del`이 건드리는 테이블 선언을 모르는 값으로 바꾼다.
+
+        `__tablename__ = "a"` 뒤 `if FLAG: __tablename__ = "b"`면 실행 경로에 따라 이름이 다르다. 첫 단계 대입만 읽은
+        값을 확정하지 않는다.
+
+        Args:
+            node: 클래스 정의.
+            body: 본문 재료.
+        """
+        blurred = conditional_names(node.body)
+        if blurred & {"__tablename__", "__table__"}:
+            body.tablename, body.tablename_none, body.table = ..., False, None
+        if "__table_args__" in blurred:
+            body.table_args = _UNKNOWN_TABLE_ARGS
 
     def _read_statement(self, symbol: ProjectSymbol, statement: ast.stmt, body: _ClassBody) -> None:
         """클래스 본문 문장 하나를 읽는다.
@@ -865,13 +919,16 @@ class SqlAlchemyCatalog:
                 if body is not None and body.tablename is not None:
                     return body.tablename
         for mixin in mixins:
-            found = self._mixin_value(mixin, lambda body: body.tablename, 0)
+            found = self._mixin_value(mixin, "tablename", 0)
             if found is not None:
-                return found
+                return found[0]
         return None
 
     def _schema(self, model: SaModel, body: _ClassBody, parents: list[SaModel], mixins: list[ProjectSymbol]) -> object:
         """`__table_args__`(자기·믹스인·추상 부모) 또는 기반 `MetaData`의 스키마를 구한다.
+
+        값 식은 `__table_args__`를 선언한 클래스의 모듈에서 읽는다. 다른 모듈의 믹스인이 쓴 `SCHEMA`는 그 모듈의
+        상수이지 모델 모듈의 철자 같은 이름이 아니다.
 
         Args:
             model: 매핑 클래스.
@@ -882,16 +939,18 @@ class SqlAlchemyCatalog:
         Returns:
             스키마, 없으면 None, 읽지 못하면 `...`.
         """
-        args = body.table_args
+        args, args_path = body.table_args, model.path
         if args is None:
             for parent in parents:
                 parent_body = self._bodies.get(parent.key)
                 if parent.abstract and parent_body is not None and parent_body.table_args is not None:
-                    args = parent_body.table_args
+                    args, args_path = parent_body.table_args, parent.path
         if args is None:
             for mixin in mixins:
-                found = self._mixin_value(mixin, lambda item: item.table_args, 0)
-                args = args or (found if isinstance(found, ast.expr) else None)
+                found = self._mixin_value(mixin, "table_args", 0)
+                if found is not None and isinstance(found[0], ast.expr):
+                    args, args_path = found[0], found[1]
+                    break
         if args is None:
             return model.base.schema
         options = args.elts[-1] if isinstance(args, ast.Tuple) and args.elts else args
@@ -901,30 +960,52 @@ class SqlAlchemyCatalog:
             return ...
         for key, value in zip(options.keys, options.values, strict=False):
             if isinstance(key, ast.Constant) and key.value == "schema":
-                found = self.evaluator.string(model.path, value)
-                return found if found is not None else ...
+                schema = self.evaluator.string(args_path, value)
+                return schema if schema is not None else ...
         return model.base.schema
 
-    def _mixin_value(self, mixin: ProjectSymbol, pick: Callable[[_ClassBody], object], depth: int) -> object:
-        """믹스인 사슬에서 본문 재료 값을 찾는다.
+    def _mixin_value(self, mixin: ProjectSymbol, attribute: str, depth: int) -> tuple[object, str] | None:
+        """믹스인 사슬에서 본문 재료 값과 그것을 선언한 모듈을 찾는다((클래스, 속성, 깊이)마다 기억한다).
 
         Args:
             mixin: 믹스인 클래스.
-            pick: 본문 재료 → 값 함수.
+            attribute: 본문 재료 속성 이름(`tablename`·`table_args`).
             depth: 깊이.
 
         Returns:
-            값 또는 None.
+            (값, 선언 모듈 경로) 또는 None.
         """
-        found = pick(self._body(mixin))
-        if found is not None or depth > MAX_CLASS_DEPTH:
-            return found
+        memo = (mixin.id, attribute, depth)
+        if memo in self._mixin_values:
+            return self._mixin_values[memo]
+        # 상속 순환에서 같은 열쇠로 다시 들어오면 없음으로 끊는다(계산이 끝나면 실제 결과로 바꾼다).
+        self._mixin_values[memo] = None
+        result = self._find_mixin_value(mixin, attribute, depth)
+        self._mixin_values[memo] = result
+        return result
+
+    def _find_mixin_value(self, mixin: ProjectSymbol, attribute: str, depth: int) -> tuple[object, str] | None:
+        """`_mixin_value`의 계산이다(메모 없이 클래스 하나와 그 기반을 본다).
+
+        Args:
+            mixin: 믹스인 클래스.
+            attribute: 본문 재료 속성 이름.
+            depth: 깊이.
+
+        Returns:
+            (값, 선언 모듈 경로) 또는 None.
+        """
+        own = getattr(self._body(mixin), attribute)
+        if own is not None:
+            return own, mixin.path
+        if depth > MAX_CLASS_DEPTH:
+            return None
         node = mixin.node
         assert isinstance(node, ast.ClassDef)
         for base in node.bases:
             resolved = self.symbols.resolve_expr(mixin.path, base)
             if isinstance(resolved, ProjectSymbol) and isinstance(resolved.node, ast.ClassDef):
-                found = self._mixin_value(resolved, pick, depth + 1)
+                found = self._mixin_value(resolved, attribute, depth + 1)
                 if found is not None:
                     return found
         return None
@@ -998,8 +1079,8 @@ class SqlAlchemyCatalog:
         for key, call in body.relationships:
             model.relationships[key] = SaRelationship(key, None, self._secondary(model.path, call))
 
-    def _mixin_columns(self, mixin: ProjectSymbol, depth: int) -> list[tuple[str, ast.Call | None, ast.AST]]:
-        """믹스인 사슬의 컬럼 선언을 모은다(가까운 선언이 이긴다).
+    def _mixin_columns(self, mixin: ProjectSymbol, depth: int) -> tuple[tuple[str, ast.Call | None, ast.AST], ...]:
+        """믹스인 사슬의 컬럼 선언을 모은다(가까운 선언이 이긴다. (클래스, 깊이)마다 기억한다).
 
         Args:
             mixin: 믹스인.
@@ -1008,19 +1089,23 @@ class SqlAlchemyCatalog:
         Returns:
             (속성, 호출, 위치) 목록.
         """
+        memo = (mixin.id, depth)
+        if memo in self._mixin_column_lists:
+            return self._mixin_column_lists[memo]
         found = [
             (key, call if isinstance(call, ast.Call) else None, node) for key, call, node in self._body(mixin).columns
         ]
-        if depth > MAX_CLASS_DEPTH:
-            return found
+        # 상속 순환에서 같은 열쇠로 다시 들어오면 자기 선언만 돌려준다(계산이 끝나면 실제 결과로 바꾼다).
+        self._mixin_column_lists[memo] = tuple(found)
         node = mixin.node
         assert isinstance(node, ast.ClassDef)
-        for base in node.bases:
+        for base in node.bases if depth <= MAX_CLASS_DEPTH else ():
             resolved = self.symbols.resolve_expr(mixin.path, base)
             if isinstance(resolved, ProjectSymbol) and isinstance(resolved.node, ast.ClassDef):
                 known = {key for key, _, _ in found}
                 found.extend(item for item in self._mixin_columns(resolved, depth + 1) if item[0] not in known)
-        return found
+        self._mixin_column_lists[memo] = tuple(found)
+        return self._mixin_column_lists[memo]
 
     def _column(self, path: str, key: str, call: ast.expr | None, node: ast.AST, owner: str) -> SaColumn:
         """컬럼 선언 하나를 속성으로 바꾼다.

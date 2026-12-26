@@ -40,6 +40,7 @@ from pythograph.persistence.names import (
     django_generated_name,
     django_strip_quotes,
 )
+from pythograph.persistence.scope import conditional_names
 from pythograph.source.evaluate import UNKNOWN, Evaluator, literal_value
 from pythograph.source.project import SourceModule
 from pythograph.source.symbols import ExternalSymbol, ProjectSymbol, Symbol, SymbolTable
@@ -54,6 +55,9 @@ _MODEL_ROOTS = frozenset(
 
 #: 읽는 `Meta` 속성이다.
 _META_OPTIONS = ("db_table", "app_label", "abstract", "proxy", "default_related_name")
+
+#: 어느 `Meta`가 설치되는지 증명하지 못한 모델의 자리표시 Meta다(모든 옵션을 모른다, `_meta_values`).
+_UNKNOWN_META = ast.parse("class Meta: ...").body[0]
 
 #: 백엔드 → 식별자 함수 타입이다.
 _IdentifierFor = Callable[[DjangoBackend], "str | None"]
@@ -218,6 +222,9 @@ class DjangoCatalog:
         self.unresolved_labels = 0
         self._raw: dict[str, _ModelClass] = {}
         self._model_roots: dict[str, bool] = {}
+        # `_meta_class` 결과다((클래스, 깊이) → Meta 또는 없음). 다이아몬드 상속에서 같은 조상을 경로마다 다시 찾지
+        # 않게 "없음"도 기억한다. 깊이를 키에 넣어 깊이 상한에서 잘린 결과가 메모 없는 결과와 같게 둔다.
+        self._meta_classes: dict[tuple[str, int], tuple[str, ast.ClassDef] | None] = {}
         self._add_external_models()
         for module in modules:
             self._collect_module(module)
@@ -569,7 +576,29 @@ class DjangoCatalog:
         return values
 
     def _meta_class(self, symbol: ProjectSymbol, depth: int) -> tuple[str, ast.ClassDef] | None:
-        """클래스 속성 `Meta`를 찾는다. 구체 부모의 `Meta`는 Django가 지우므로 추상 부모에서만 찾는다.
+        """클래스 속성 `Meta`를 찾는다((클래스, 깊이)마다 기억한다).
+
+        Args:
+            symbol: 클래스.
+            depth: 상속 깊이.
+
+        Returns:
+            (모듈 경로, Meta 클래스) 또는 None.
+        """
+        memo = (symbol.id, depth)
+        if memo in self._meta_classes:
+            return self._meta_classes[memo]
+        # 상속 순환에서 같은 열쇠로 다시 들어오면 없음으로 끊는다(계산이 끝나면 실제 결과로 바꾼다).
+        self._meta_classes[memo] = None
+        result = self._find_meta_class(symbol, depth)
+        self._meta_classes[memo] = result
+        return result
+
+    def _find_meta_class(self, symbol: ProjectSymbol, depth: int) -> tuple[str, ast.ClassDef] | None:
+        """`_meta_class`의 계산이다. 구체 부모의 `Meta`는 Django가 지우므로 추상 부모에서만 찾는다.
+
+        본문 첫 단계의 마지막 `class Meta`가 클래스 사전에 남는다. `Meta`를 조건 블록에서 정의하거나 대입·import로
+        다시 묶으면 어느 것이 남는지 증명하지 못하므로 모르는 Meta(`_UNKNOWN_META`)를 돌려준다.
 
         Args:
             symbol: 클래스.
@@ -580,9 +609,18 @@ class DjangoCatalog:
         """
         node = symbol.node
         assert isinstance(node, ast.ClassDef)
-        for statement in node.body:
-            if isinstance(statement, ast.ClassDef) and statement.name == "Meta":
-                return symbol.path, statement
+        assert isinstance(_UNKNOWN_META, ast.ClassDef)
+        rebound = "Meta" in conditional_names(node.body) or any(
+            isinstance(target, ast.Name) and target.id == "Meta"
+            for statement in node.body
+            if isinstance(statement, (ast.Assign, ast.AnnAssign))
+            for target in (statement.targets if isinstance(statement, ast.Assign) else [statement.target])
+        )
+        if rebound:
+            return symbol.path, _UNKNOWN_META
+        own = [item for item in node.body if isinstance(item, ast.ClassDef) and item.name == "Meta"]
+        if own:
+            return symbol.path, own[-1]
         if depth > MAX_MODEL_DEPTH:
             return None
         for base in node.bases:
@@ -599,6 +637,9 @@ class DjangoCatalog:
     def _meta_values(self, path: str, meta: ast.ClassDef, depth: int) -> dict[str, object]:
         """Meta 클래스 본문과 그 부모 Meta(`class Meta(Base.Meta)`)의 속성을 읽는다.
 
+        조건 블록·`+=`·`del`이 건드리는 옵션(`db_table = "a"` 뒤 `if FLAG: db_table = "b"`)은 실행 경로에 따라 값이
+        다르므로 모른다(`...`).
+
         Args:
             path: 모듈 경로.
             meta: Meta 클래스.
@@ -607,6 +648,8 @@ class DjangoCatalog:
         Returns:
             속성 이름 → 값.
         """
+        if meta is _UNKNOWN_META:
+            return dict.fromkeys(_META_OPTIONS, ...)
         values: dict[str, object] = {}
         if depth <= MAX_MODEL_DEPTH:
             for base in reversed(meta.bases):
@@ -627,6 +670,7 @@ class DjangoCatalog:
             for target in targets:
                 if isinstance(target, ast.Name) and target.id in _META_OPTIONS:
                     values[target.id] = self._meta_value(path, value)
+        values.update(dict.fromkeys(conditional_names(meta.body) & set(_META_OPTIONS), ...))
         return values
 
     def _meta_value(self, path: str, node: ast.expr) -> object:
