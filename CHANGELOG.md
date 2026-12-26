@@ -49,6 +49,28 @@
   `-c protocol.allow=never`를 준다.
 - 상한: `--roots-from` 입력 상한(16 MiB)을 UTF-8 바이트로, 출력 문서 상한(16 Mi)을 isthmus와 같은 UTF-16 코드 단위로
   잰다. BMP 밖 문자가 많은 문서가 문자 수로는 상한 안인데 isthmus에서 거부되던 차이를 없앴다.
+- PR #38 재검토(1차) 후속. 경고와 함께라도 틀린 정적 사실이 남던 자리를 고쳤다.
+  - graph·client: 재수출 경유 모듈의 이름을 다시 쓰거나(`helper.target = other`) 가져온 이름을 `global`로 다시 묶으면 원래
+    정의의 `direct` 간선·래퍼 호출을 내지 않는다. 한 번 대입한 별칭(`send = go`)은 후보를 모두 물려받아 동사 하나를 고르지
+    않는다. 함수 안 `import cfg2 as cfg`의 `cfg.BASE`는 `cfg2`의 값이고, 클래스 본문 안 람다·컴프리헨션 본문과 `nonlocal`은
+    클래스 이름공간을 건너뛴다. `Request` 객체를 받는 호출이 urllib 전송인지는 풀린 대상으로 정한다(사용자 함수
+    `open(req)`는 변경 가능, `urlopen as send`는 전송). `"{0:{}}"` 같은 중첩 형식 필드도 번호 상태를 함께 센다.
+  - client 선언: `pyproject.toml`은 `[project]`·`[dependency-groups]`·알려진 도구의 의존성 표·키만 읽고, 지정자 없는
+    `aiohttp` 선언이 있으면 다른 줄의 하한으로 버전을 증명하지 않는다. `--wrappers`는 파싱 전에 1 MiB(isthmus 계약)로
+    자르고 다른 언어 v2 항목의 `pathSuffix` 항목 모양을 검사한다. 도움말은 v1·v2를 안내한다.
+  - routes(Django·DRF): 읽지 못한 `http_method_names`(본문 변경, 같은 대입의 별칭, `as_view(**options)`)는 `ANY`와
+    한계다(금지된 POST를 사실로 남기지 않는다). 암시적 HEAD와 사용자 OPTIONS를 채운 뒤 허용 동사로 거르고 GET이 남을
+    때만 HEAD를 줄인다. `urlpatterns[:] = [...]`·`pop()`·`clear()`를 반영하고, 항목을 뺄 수 있는 모르는 변경은 기존 항목을
+    조건부로 내린다. `include(children)` 뒤의 목록 변경은 include 아래 경로에 반영한다. `router.urls`는 처음 읽은 결과를
+    기억하고 `register`만 지운다. 펼침 예산은 다시 들어간 include 걸음까지 세고, 형식 접미사 변환은 결과를 함께 쓴다.
+  - routes(Flask): 중첩 블루프린트의 `url_prefix`는 맨 위 블루프린트를 앱에 등록하는 시점의 값이다. 증명하지 못한
+    `merge_slashes`로 `//` 규칙을 합치지 않고, 등록과 다른 범위에서 쓴 `strict_slashes` 등은 하나뿐이어도 소급하지 않는다.
+  - persistence: 안쪽 함수의 `nonlocal` 쓰기는 바깥 이름을 바꾸고, 컴프리헨션 반복 변수는 모듈 SQL 상수를 가린다.
+    SQLAlchemy 믹스인 값은 C3 MRO에서 처음 정의한 클래스의 것을 그 클래스의 모듈에서 읽는다(간접 믹스인의 컬럼 이름 상수,
+    다이아몬드의 `__table_args__`).
+  - change-impact·revision: 패키지 표식은 대소문자를 접어 견준다(`build/__INIT__.py`). 경로 판정을 캡처·읽기·임시 기록이
+    함께 써 루트의 `a:b.md`·`a:b.py`가 중첩 경로와 같게 처리된다. `.gitignore`가 가린 `pyproject.toml`·`setup.cfg`가 있으면
+    `revision`을 싣지 않는다.
 - 같은 점 경로를 다시 정의한 함수·메서드·클래스(property setter, `@overload` 스텁 뒤 구현, `singledispatch`의
   `@f.register def _`, 모듈·클래스·함수 안 조건부 정의)는 첫 정의 본문만 훑어 뒤 정의의 호출 간선이 한계 없이 사라졌다.
   이제 모든 정의의 본문·장식자·이름 묶음을 한 정점에 모은다. `typing`·`typing_extensions`의 `@overload` 스텁만(모듈 import로

@@ -24,7 +24,7 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
 - dynamic 사실의 `channel`은 null이다. 원문 식은 userinfo·query·토큰을 담을 수 있어 싣지 않고, 증명한 접두사만 마스킹한
   `channelPrefix`로 싣는다(계약의 보안 절). dynamic 사실의 `pathAnchor`는 접두사의 앵커, 접두사가 없으면 `base`다.
 - 종료 코드: 0 성공, 2 읽을 수 없는 프로젝트·래퍼 파일(일반 파일·파이프가 아닌 디렉터리·장치 포함)·출력 상한 초과,
-  64 사용법 오류(래퍼 선언 스키마 위반·4 MiB 초과 포함). 1은 예약이다.
+  64 사용법 오류(래퍼 선언 스키마 위반·1 MiB 초과 포함). 1은 예약이다.
 
 ## 라이브러리와 확인한 소스
 
@@ -46,7 +46,10 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
   `Request`의 `data`)가 없거나 None 리터럴이면 GET, None이 아닌 리터럴이면 POST, 모르면 methodDynamic. `urlopen` 인자가
   매개변수처럼 무엇인지 모르는 값이면 Request일 수 있어 methodDynamic이다. `Request` 객체를 만든 뒤 `method`·`data`·
   `full_url`·`get_method`를 바꾸거나 다른 함수로 넘기거나 `*args`·`**kwargs`로 만들면 URL·동사를 모른다(dynamic·
-  methodDynamic). URL 식은 객체를 만든 범위에서 평가한다.
+  methodDynamic). 넘겨도 되는 호출은 **풀린 대상**이 urllib의 전송(`urllib.request.urlopen`, `build_opener()`가 돌려준
+  객체의 `.open`)일 때뿐이다. 철자로 정하지 않는다: 사용자 함수 `open(req)`·모르는 수신자의 `session.open(req)`는 객체를
+  바꿀 수 있는 호출이고, `from urllib.request import urlopen as send`의 `send(req)`는 전송이다. URL 식은 객체를 만든
+  범위에서 평가한다.
 - URL 인자: 동사 함수·메서드는 첫 위치 인자 또는 `url=`, `request`·`stream`은 두 번째 위치 인자 또는 `url=`. 그 자리 앞에
   `*args`가 있거나 인자가 없으면(`**kwargs`) dynamic이다.
 
@@ -94,7 +97,11 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
   필드(`method: str = "GET"`은 생성자 인자로 바뀐다)·`@overload` 스텁 뒤 구현 본문의 대입도 같다.
 - **지역 이름**: 한 범위에서 한 번만 대입된 이름(바깥 함수 포함, 클래스 범위는 건너뜀)은 초기식을 따라간다. 매개변수는 값이다.
   람다 매개변수·컴프리헨션 변수는 철자가 같은 모듈 상수를 가리는 값이다(컴프리헨션의 첫 반복 대상만 바깥 범위에서 평가한다).
-  `str.format` 템플릿은 ASCII 숫자만 위치 인덱스로 읽고, 자동 번호(`{}`)와 수동 번호(`{0}`)를 섞으면 풀지 않는다.
+  `str.format` 템플릿은 ASCII 숫자만 위치 인덱스로 읽고, 자동 번호(`{}`)와 수동 번호(`{0}`)를 섞으면 풀지 않는다. 형식
+  지정자 안의 중첩 필드도 같은 번호 상태를 쓴다(`"{0:{}}"`는 `ValueError`라 풀지 않는다). ASCII 제한은 보수적 정책이다:
+  CPython은 `"{٠}".format("abc")`도 받지만 pythograph는 그런 템플릿을 dynamic으로 둔다.
+  클래스 본문 안의 람다 본문·컴프리헨션 본문은 파이썬처럼 클래스 이름공간을 건너뛰어 모듈(또는 바깥 함수)의 이름을
+  읽고, 함수 안 `import cfg2 as cfg`의 `cfg.BASE`는 지역에 묶인 모듈 `cfg2`의 상수다(모듈 수준 `import cfg`가 아니다).
   끝 지역 변수의 초기식이 query 꼬리임을 증명하면(`"?" + urlencode(q)`, `f"?page={n}" if n else ""`) query 꼬리로 뗀다.
 - **전체 URL**: scheme은 http·https만 받는다. host까지 리터럴이면 host 뒤 경로가 root이고 소문자 `authority`(userinfo 제거,
   포트 보존)를 싣는다. host 자리에 값이 있으면(`f"https://{host}/v1"`) host 뒤 경로가 base 앵커다. `//`로 시작하는 리터럴과
@@ -127,7 +134,7 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
   - 3.12.0부터 base 세션의 절대 URL 요청이 base를 건너뛴다(3.11은 assert로 실패).
   - pythograph는 선언 파일(`uv.lock`·`poetry.lock`·`pdm.lock`·`Pipfile.lock`·`requirements*.txt`·`pyproject.toml`·`setup.cfg`·
     `Pipfile`)의 aiohttp 선언이 **모두** 하한을 가질 때 그중 가장 낮은 하한을 증명한 버전으로 쓴다(`==3.14.3`, `>=3.11,<4`,
-    `~=3.12.1`, poetry `^3.11`). 주석과 `description` 같은 다른 필드에 적힌 `aiohttp>=3.12`는 선언이 아니다. 3.11 이상을 증명하지 못하면 경로 있는 base와 `/` 없는 상대 경로를, 3.12 이상을 증명하지 못하면
+    `~=3.12.1`, poetry `^3.11`). 주석과 `description` 같은 다른 필드에 적힌 `aiohttp>=3.12`는 선언이 아니다. `pyproject.toml`에서는 `[project]`(`dependencies`·`optional-dependencies`), `[dependency-groups]`, 알려진 도구(`tool.poetry`·`tool.uv`·`tool.pdm`·`tool.hatch`·`tool.rye`)의 의존성 표·키만 선언이고, `[tool.<다른 도구>.packages]` 같은 표는 이름이 비슷해도 읽지 않는다. 지정자 없는 선언(`"aiohttp"`, `aiohttp[speedups]`, URL 참조)도 선언이므로 하나라도 있으면 다른 줄의 하한만으로 버전을 증명하지 않는다. 3.11 이상을 증명하지 못하면 경로 있는 base와 `/` 없는 상대 경로를, 3.12 이상을 증명하지 못하면
     base 세션의 절대 URL 요청을 주장하지 않는다(dynamic, 앞의 둘은 `ambiguous-base-join:`). 경로 있는 base가 `/`로 끝나지 않으면
     세션 생성이 실패하므로 그 세션의 모든 요청이 dynamic이다. `//`로 시작하는 경로는 yarl이 절대 URL로 읽어 주장하지 않는다.
 - **`urllib.parse.urljoin`**: 벡터가 없는 결합이라 결과를 주장하지 않는다(계약 "그 밖"). 두 번째 인자가 절대 URL이면 그대로
@@ -140,11 +147,12 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
 `"language": "python"` 항목만 적용한다. 다른 언어 항목(swift·kotlin·dart·js·go·rust)도 스키마는 검사한다(모르는 필드·잘못된
 값은 64 — 조용히 무시하면 낡은 선언이 호출 0건을 내어 "호출 없음"으로 읽힌다). `version`은 정수 1 또는 2다(불리언 `true`는
 1이 아니다). `index`는 음이 아닌 정수이고 null을 받지 않는다. v2의 `pathSuffix`는 v1 파일과 파이썬 항목에서 거부한다(64 — 적용하지
-못하는 필드를 조용히 무시하지 않는다).
+못하는 필드를 조용히 무시하지 않는다). 다른 언어 v2 항목의 `pathSuffix`는 계약 모양을 검사한다: 최대 32개, 항목마다
+`{"literal": 문자열}` 또는 `{"argument": {index·label}, "shape": "scalar"|"array"}`이고 그 밖의 키·값은 64다.
 
 선언 파일은 일반 파일과 파이프(FIFO, 셸 프로세스 치환 `--wrappers <(…)`)만 읽는다. 마지막 심볼릭 링크는 따라가지만(모노레포의
 공유 선언), 디렉터리·장치는 내용을 읽지 않고 2로 끝난다 — `/dev/zero`는 끝이 없다. 파이프는 쓰는 쪽이 끝낼 때까지 읽고, 쓰는
-쪽이 없는 FIFO는 기다리지 않고 빈 입력(선언 오류 64)으로 읽는다. 크기는 4 MiB까지이고 상한보다 1바이트만 더 읽어 판정한다
+쪽이 없는 FIFO는 기다리지 않고 빈 입력(선언 오류 64)으로 읽는다. 크기는 isthmus 계약과 같은 1 MiB까지이고 파싱하기 전에 상한보다 1바이트만 더 읽어 판정한다
 (넘으면 64).
 
 - `owner`(pythograph id와 같은 모양): 메서드·생성자는 소유 클래스 id(`shopclient/api.py#Gateway`), 모듈 수준 함수는 모듈 파일

@@ -150,8 +150,10 @@ pythograph가 Django(+Django REST framework)·Flask 프로젝트에서 isthmus h
 | `@api_view(methods)`는 인자가 없으면 `["GET"]`이다 | `rest_framework/decorators.py` `api_view` |
 | `APIView`는 `http_method_names` 중 핸들러가 있는 method를 받는다(`allowed_methods`). generic view 핸들러: `ListAPIView` get, `CreateAPIView` post, `RetrieveAPIView` get, `DestroyAPIView` delete, `UpdateAPIView` put·patch, 조합형은 합집합. mixin: `ListModelMixin` list 등 | `rest_framework/views.py`, `generics.py`, `mixins.py`, `viewsets.py`(설치 패키지 조사) |
 
-DRF 사실은 Django 규칙 위에서 같은 방식으로 만든다. `router.urls`는 **접근 시점**의 등록만 담는다(DRF도
-`include(router.urls)`를 평가할 때 목록을 만든다). 모르는 기반 클래스를 가진 viewset, 리터럴이 아닌
+DRF 사실은 Django 규칙 위에서 같은 방식으로 만든다. `router.urls`는 **처음 접근한 시점**의 등록·속성으로 만든 목록이고
+(`BaseRouter.urls`가 `_urls`에 기억한다), `register`만 그 기억을 지운다. 그래서 `first = r.urls` 뒤의
+`r.trailing_slash = ""`는 다음 `r.urls`에 보이지 않고(`/x/` 그대로), 그 뒤에 `r.register(...)`가 있으면 새 속성으로 다시
+만든다. 조건문 안에서 처음 읽었으면 기억했는지 모르므로 뒤의 속성 대입부터 불투명이다. 모르는 기반 클래스를 가진 viewset, 리터럴이 아닌
 `trailing_slash`·lookup 속성, 사용자 라우터 하위 클래스는 등록 prefix 아래 `route-coverage:` 스코프로 남긴다.
 DefaultRouter의 상세 경로 형식 접미사 변형(`/orders/{}.{}`)은 한 세그먼트에 파라미터가 둘이라 계약대로 dynamic이다.
 
@@ -159,21 +161,32 @@ DRF가 실제로 받는 동사와 URLconf의 최종 모양은 증명한 만큼�
 
 - 라우터 등록과 수동 `ViewSet.as_view({...})`는 같은 판정을 쓴다. 연결한 동사와 `http_method_names`(클래스 사슬,
   `as_view(http_method_names=…)`)의 교집합만 낸다(DRF `dispatch`는 목록에 없는 동사를 405로 거부한다).
-  `as_view(**options)`나 읽지 못한 목록이면 알려진 연결을 내고 `route-coverage:`를 남긴다. 클래스 본문이 목록을 제자리에서
-  바꾸면(`http_method_names.remove("post")`, 별칭, 첨자 대입) 처음 적은 리터럴을 최종 값으로 쓰지 않는다(Flask 클래스 뷰
-  `methods`도 같다).
+  `as_view(**options)`나 읽지 못한 목록이면 연결한 동사 가운데 무엇이 405인지 모르므로 동사를 확정하지 않고 `ANY`와
+  `route-coverage:`로 낸다(금지된 POST를 정적 사실로 남기지 않는다). 클래스 본문이 목록을 제자리에서 바꾸면
+  (`http_method_names.remove("post")`, 별칭, 첨자 대입, `http_method_names = alias = [...]` 뒤 `alias.remove("post")`)
+  처음 적은 리터럴을 최종 값으로 쓰지 않는다(Flask 클래스 뷰 `methods`도 같다).
+- HEAD·OPTIONS: 허용 동사로 거르기 **전에** 프레임워크가 묶는 모양을 채운다. `get`이 있고 `head`가 없으면 `head`도 같은
+  핸들러이고(`View.setup`, `ViewSetMixin.as_view`), 프로젝트 클래스가 직접 정의한 `options`는 핸들러다. 거른 뒤 GET이
+  남을 때만 HEAD를 GET으로 줄인다. `http_method_names = ["head", "options"]`인 뷰는 GET이 405이므로 HEAD(와 사용자
+  OPTIONS)를 그대로 낸다.
 - `@action`은 클래스 사전에 남는 정의만 본다. 자식의 일반 메서드·새 `@action`·대입은 부모 action과 그 `.mapping`을
   가린다. `url_path=""`는 DRF처럼 함수 이름이다.
 - `DefaultRouter`의 풀지 못한 등록은 스코프를 부모 경로로 넓혀 형식 접미사(`.json`) 요청도 덮는다.
 - `urlpatterns` 변경: 이름 대입은 같은 목록을 가리킨다(`extra = urlpatterns; extra.append(...)`). 리터럴 자리의 원소
-  교체·삭제는 반영하고, 슬라이스 대입·`del`·`match`·`try*`·반복문 재대입·모르는 함수로의 전달·전역을 쓰는 헬퍼 호출은 닿은
-  목록에 불투명 항목(`route-coverage:`)을 남긴다. include한 뒤에 바뀐 목록도 한계로 남긴다. `i18n_patterns(*목록)`의 풀기
+  교체·삭제, 전체 조각 대입(`urlpatterns[:] = [...]`은 내용을 통째로 바꾼다), `pop()`·`pop(<정수>)`·`clear()`는 반영하고,
+  그 밖의 슬라이스 대입·`del`·`match`·`try*`·반복문 재대입·모르는 함수로의 전달·전역을 쓰는 헬퍼 호출은 닿은
+  목록에 불투명 항목(`route-coverage:`)을 남긴다. 그 문장이 항목을 뺄 수 있으면(모르는 자리의 삭제·대입, `remove`, 조건부
+  전체 교체) 기존 항목도 조건부 한계로 내린다 — 사라졌을 수 있는 경로를 정적 사실로 남기지 않는다. `include(children)`는
+  목록 객체를 물고 있고 Django는 첫 요청 때 읽으므로, include 뒤의 `children.insert(0, …)`·`append`·`clear`·전체 교체는
+  모듈이 끝난 시점의 목록으로 include 아래 경로에 반영한다(`format_suffix_patterns`가 복제한 include만 한계로 남긴다). `i18n_patterns(*목록)`의 풀기
   인자를 읽고, `if DEBUG: urlpatterns = [debug] + urlpatterns`는 새 항목만 조건부로 둔다.
 - 라우터 변경: `SimpleRouter(**kwargs)`와 제3 모듈이 등록한 공유 라우터는 모르는 라우터다. 생성 뒤
   `include_root_view`·`include_format_suffixes`·`trailing_slash` 대입은 반영하고, 그 밖의 속성 대입·`registry` 변경은
   불투명이다.
-- 같은 하위 목록을 반복해 펴는 항목 수에 예산을 둔다. 깊은 다이아몬드 include(깊이 22면 400만 경로)는 끝까지 펴지 않고
-  예산 밖 패턴을 `route-coverage:`("the expansion budget")로 남긴다.
+- 같은 하위 목록을 반복해 펴는 걸음 수(낸 항목과 다시 들어간 include)에 예산을 둔다. 깊은 다이아몬드 include(깊이 22면
+  400만 경로)는 끝까지 펴지 않고 예산 밖 패턴을 `route-coverage:`("the expansion budget")로 남긴다. 말단이 빈 목록이라
+  아무것도 내지 않는 다이아몬드도 같은 예산에서 멈춘다. `format_suffix_patterns`는 같은 include를 한 번만 변환해 결과를
+  함께 쓴다.
 
 ## Flask(Werkzeug)
 
@@ -182,7 +195,7 @@ DRF가 실제로 받는 동사와 URLconf의 최종 모양은 증명한 만큼�
 | `add_url_rule(rule, endpoint=None, view_func=None, provide_automatic_options=None, **options)`: `methods`가 없으면 `view_func.methods` 또는 `("GET",)`. `PROVIDE_AUTOMATIC_OPTIONS`면 OPTIONS를 더한다 | `flask/sansio/app.py` `App.add_url_rule` |
 | `@route`는 `add_url_rule`을 부르고 `@get`·`@post`·`@put`·`@delete`·`@patch`(2.0+)는 `methods=[동사]`다 | `flask/sansio/scaffold.py` `route`·`_method_route` |
 | Werkzeug `Rule`: `GET`이 있고 `HEAD`가 없으면 `HEAD`를 더한다 | `werkzeug/routing/rules.py` `Rule.__init__` |
-| 블루프린트 규칙: `url_prefix.rstrip("/") + "/" + rule.lstrip("/")`, 규칙이 비면 접두사 그대로. 등록 옵션 `url_prefix`가 블루프린트 값보다 앞선다. 중첩은 부모 접두사와 같은 방식으로 잇는다 | `flask/sansio/blueprints.py` `BlueprintSetupState.__init__`·`add_url_rule`, `Blueprint.register` |
+| 블루프린트 규칙: `url_prefix.rstrip("/") + "/" + rule.lstrip("/")`, 규칙이 비면 접두사 그대로. 등록 옵션 `url_prefix`가 블루프린트 값보다 앞선다. 중첩은 부모 접두사와 같은 방식으로 잇고, 중첩 블루프린트 자신의 `url_prefix`는 맨 위 블루프린트를 앱에 등록할 때 읽는다 | `flask/sansio/blueprints.py` `BlueprintSetupState.__init__`·`add_url_rule`, `Blueprint.register` |
 | `MethodView` 하위 클래스는 본문이 `methods`를 정의하지 않으면 만들어질 때 직접 기반마다 참인 `getattr(base, "methods")`와 `hasattr(cls, 이름)`인 핸들러(get·post·head·options·delete·put·trace·patch) 대문자의 합집합을 `cls.methods`로 둔다(비면 두지 않는다). 본문이 정의하면 그 값이다. 그 밖의 클래스는 보통 속성 조회이고 `View.methods`는 None이다. `as_view`는 `view.methods = cls.methods`로 옮긴다 | `flask/views.py` `MethodView.__init_subclass__`, `View.methods`, `View.as_view` |
 | 규칙 문법 `<변환기(인자):이름>`, 인자는 불리언·숫자·따옴표 문자열 | `rules.py` `_part_re`·`parse_converter_args`·`_pythonize` |
 | 기본 변환기: `default`·`string`(`[^/]{minlength,maxlength}`, 기본 minlength 1), `int`(`\d+`, signed면 `-?`), `float`(`\d+\.\d+`), `uuid`, `path`(`[^/].*?`, `/`를 넘음), `any(a, b)`, 사용자 변환기는 `url_map.converters` | `werkzeug/routing/converters.py` |
@@ -315,9 +328,12 @@ DRF가 실제로 받는 동사와 URLconf의 최종 모양은 증명한 만큼�
 - 등록 시점: `url_map.strict_slashes`·`merge_slashes`·사용자 변환기(`url_map.converters[...]`)는 규칙을 맵에 넣는 시점의
   값으로 읽는다(Werkzeug `Map.add`가 그때 규칙에 묶는다). 앱 규칙은 규칙을 단 문장, 블루프린트 규칙은 `register_blueprint`
   문장이 그 시점이다. 뒤에 바꾼 설정은 앞서 단 규칙에 닿지 않는다. 조건 블록 안의 쓰기와, 등록과 다른 자리(다른 함수·모듈)에서
-  여러 번 쓴 설정은 값을 확정하지 않는다(trailingSlash 생략, 변환기는 dynamic). 등록과 다른 자리에서 한 번만 쓴 설정은 그
-  값으로 읽는다. `bp.url_prefix = …`도 등록 문장 순서로 반영하고, 다른 함수에서 쓴 접두사는 `pathAnchor: "base"`와
-  `unresolved-route-prefix:`다.
+  쓴 설정은 한 번뿐이어도 등록과의 앞뒤를 증명하지 못하므로 값을 확정하지 않는다(trailingSlash 생략, 변환기는 dynamic).
+  먼저 단 `/strict`에 별도 함수의 `strict_slashes = False`를 소급하지 않는다. `merge_slashes`를 증명하지 못했는데 규칙에
+  `//`가 있으면 합친 경로(`/a/b`)만 내지 않고 dynamic과 `route-coverage:`로 낸다. 블루프린트 자신의 `url_prefix`는 **앱에
+  올리는 등록 시점**의 값이다: `parent.register_blueprint(child)` 뒤 `child.url_prefix = "/new"`를 쓰고
+  `app.register_blueprint(parent)`를 부르면 `/p/new/x`다(등록 옵션 `url_prefix`가 있으면 그 값). 그 등록과 다른 자리에서 쓴
+  접두사는 `pathAnchor: "base"`와 `unresolved-route-prefix:`다.
 - `**options`로 넘긴 인자는 기본값으로 두지 않는다. 규칙의 `methods`는 `ANY`와 `route-coverage:`, `strict_slashes`는 생략,
   블루프린트·등록의 `url_prefix`는 base 앵커, 앱의 정적 경로는 스코프 없는 `framework-provided-routes:`다.
 - `register_blueprint(blueprint=bp)` 키워드도 읽는다. 풀지 못한 인자(함수 반환값, 모르는 이름)는 `route-coverage:`로 남기고,
@@ -344,8 +360,8 @@ DRF가 실제로 받는 동사와 URLconf의 최종 모양은 증명한 만큼�
 | 지원하지 않는 서버 프레임워크(FastAPI·Starlette·Litestar·Sanic·Falcon·Tornado·`aiohttp.web`·Bottle·Pyramid·Quart) import | 그 라우트는 사실이 되지 않고, import한 모듈 수를 `route-coverage:`(스코프 없음)로 센다. Django·Flask 사실은 그대로다 |
 | Flask 블루프린트 등록 순환(자기 자신이나 등록 경로의 조상을 다시 등록. Flask는 그런 앱을 등록하다 실패한다) | 순환을 닫는 등록을 따라가지 않고 `route-coverage:`(스코프 없음). 순환에 닿기 전 등록의 사실은 그대로다 |
 | 풀지 못한 `register_blueprint` 인자(함수 반환값, 모르는 이름, `**options`로만 준 블루프린트) | 그 블루프린트의 규칙은 사실이 되지 않고 등록마다 `route-coverage:`. 소유자가 증명한 앱이고 접두사가 리터럴이면 `templatePrefixes` 스코프, 아니면 스코프 없음 |
-| 모델링하지 않은 `urlpatterns`·라우터 변경(슬라이스 대입·`del`·`match`·`try*`·반복문 재대입·모르는 함수로의 전달·전역을 쓰는 헬퍼, include 뒤 변경, `SimpleRouter(**kwargs)`, 제3 모듈이 등록한 공유 라우터) | 읽은 패턴은 그대로 내고 닿은 목록마다 `route-coverage:`(include 접두사를 알면 그 스코프) |
-| 같은 하위 목록을 반복해 펴는 include 격자가 펼침 예산을 넘음 | 예산 밖 패턴을 내지 않고 `route-coverage:`(스코프 없음) |
+| 모델링하지 않은 `urlpatterns`·라우터 변경(전체가 아닌 슬라이스 대입·모르는 자리의 `del`·`remove`·`match`·`try*`·반복문 재대입·모르는 함수로의 전달·전역을 쓰는 헬퍼, `format_suffix_patterns`가 복제한 include 뒤 변경, `SimpleRouter(**kwargs)`, 제3 모듈이 등록한 공유 라우터) | 닿은 목록마다 `route-coverage:`(include 접두사를 알면 그 스코프). 항목을 뺄 수 있는 문장이면 읽은 패턴도 조건부 한계로 내리고, 더하기만 하는 문장이면 읽은 패턴은 그대로 낸다 |
+| 같은 하위 목록을 반복해 펴는 include 격자가 펼침 예산(낸 항목과 다시 들어간 include 걸음)을 넘음 | 예산 밖 패턴을 내지 않고 `route-coverage:`(스코프 없음) |
 | 같은 블루프린트를 여러 경로로 등록한 격자(Flask는 경로마다 규칙을 다시 등록한다) | 경로마다 펼친다. 펼친 하위 등록이 200,000개(사실 상한의 두 배)를 넘으면 나머지를 따라가지 않고 `route-coverage:`(스코프 없음). 펼치는 도중 계약 동사 사실이 100,000개를 넘으면 바로 멈추고 사실 상한 오류(종료 2)로 끝난다 |
 | method를 확정하지 못한 뷰(모르는 기반 클래스·장식자 인자·뷰 식) | 아는 method 또는 `ANY` + 그 템플릿 `templates` 스코프의 `route-coverage:` |
 | 알려진 Flask 앱·블루프린트로 찾지 못한 수신자의 등록(`def register(app)` 같은 함수 매개변수, 매개변수·클래스 본문이 가린 이름, `self.app` 같은 속성, `app = create_app()`처럼 호출 결과를 담은 이름, `current_app`, 다른 패키지에서 import한 앱, Flask 하위 클래스 인스턴스), 수신자를 모르는 `x.route(rule)(view)`, 걷개의 모양 밖에서 쓴 알려진 앱의 등록 메서드 | 사실로 내지 않고 등록마다 `route-coverage:`(스코프 없음, 그 객체가 접두사 있는 블루프린트일 수 있다). 테스트 대역(`mock`·`unittest.mock`)과 지원하지 않는 서버 프레임워크의 이름·그 생성자로 만든 객체(`bottle.route`, 모듈·함수 안과 메서드의 `self.X`에 담은 `FastAPI()`·`APIRouter()`·`bottle.Bottle()`·`Quart()`)는 그 import 한계가 이미 세므로 세지 않는다(`h.web = bottle.Bottle()`·`bottle.default_app().route`는 센다). Flask 하위 클래스(`class MyFlask(Flask)`)는 `route`·`add_url_rule`을 재정의할 수 있어 앱으로 모델링하지 않고 센다 |

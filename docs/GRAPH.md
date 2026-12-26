@@ -80,7 +80,12 @@ pythograph impact (reach와 같은 옵션)
   `try: from django.views.generic import ListView except ImportError: ListView = object`) 프로젝트 간선이 없으므로 평소 해석
   (정의 → import → 대입 순)을 그대로 쓴다 — 외부 기반 클래스의 프레임워크 정점과 routes usr가 유지된다. 다른 모듈이 그 이름을
   import하거나(`from pkg import parse`) 모듈 속성으로 읽어도(`pkg.parse()`), 재수출 사슬의 어느 모듈이든 그 이름을 다시 묶었으면
-  같은 판정을 쓴다.
+  같은 판정을 쓴다. 경유 모듈의 이름을 밖에서 다시 써도(`helper.target = other`) 그 모듈의 함수가 `global target`으로 다시
+  묶어도 같다 — 정의 모듈뿐 아니라 이름이 거친 모듈마다 쓰기를 본다. 한 번 대입한 별칭(`send = go`)은 그 이름의 후보를
+  모두 물려받으므로, 여러 대상으로 묶인 이름의 별칭도 대상 하나로 확정하지 않는다.
+- 클래스 본문 안의 람다 본문과 컴프리헨션 본문(첫 반복 대상 식 제외)은 파이썬처럼 클래스 이름공간을 보지 못한다.
+  `rows = [load() for _ in [1]]`의 `load`는 클래스의 `load`가 아니라 모듈의 `load`다. `nonlocal`도 사이의 클래스 본문을
+  건너뛰어 바깥 함수의 이름을 다시 묶는다.
 - 수신자: 메서드 첫 매개변수(`self`는 그 클래스 또는 하위 클래스, `classmethod`의 `cls`), 프로젝트 클래스 주석
   (`Optional[X]`·`X | None`·`Annotated[X, …]`·문자열 주석 포함), 생성자 결과(정확한 클래스), 프로젝트 클래스 반환 주석,
   `type(self)`, 인자 없는 `super()`.
@@ -315,7 +320,8 @@ tsograph는 기본이 `bound`지만 pythograph는 `direct`를 유지한다. [DOG
   - HEAD가 분석한 소스를 가리키지 않을 수 있는 경우도 revision을 싣지 않고 `revision-unverified:` 한계를 단다. git이 찾은
     저장소 루트(`rev-parse --show-toplevel`)가 프로젝트 루트가 아닌 경우(빈·깨진 `.git` 아래에서 git이 부모 저장소로 올라간다),
     인덱스 항목에 assume-unchanged·skip-worktree 표시가 있는 경우(status가 그 파일의 변경을 보고하지 않는다. sparse checkout도
-    여기에 든다), 분석한 파이썬 파일이 인덱스에 없는 경우(`.gitignore`가 가린 생성 파일은 status에 나오지 않는다), git 출력이
+    여기에 든다), 분석한 파이썬 파일이나 탐색·라이브러리 판정에 쓴 설정 파일(`pyproject.toml`·`setup.cfg`)이 인덱스에 없는 경우(`.gitignore`가
+    가린 파일은 status에 나오지 않는다. 가려진 `pyproject.toml`의 `[project]`도 그래프를 바꾼다), git 출력이
     64 MiB를 넘은 경우다. 인덱스 목록은 통째로 나누지 않고 항목 하나씩 훑는다.
   - 모든 git 호출에 `GIT_NO_REPLACE_OBJECTS=1`(대체 참조 `git replace`를 따르지 않는다)과 `GIT_ALLOW_PROTOCOL=""`·
     `-c protocol.allow=never`(어떤 전송도 시작하지 않는다)를 준다.

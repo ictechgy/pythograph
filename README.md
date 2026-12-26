@@ -314,7 +314,7 @@ recording, and the end-to-end trace is in
   becomes `{}` only when it fills a whole segment; otherwise the fact is `dynamic` with a masked `channelPrefix`
   (`channel` is `null`, so no raw URL text leaves the tool). A literal host gives `root` plus `authority`; a dynamic
   host or an unknown base gives `base`.
-- **Wrappers** (`--wrappers`, isthmus `http-wrappers` v1): `"language": "python"` entries; `owner` is a pythograph class
+- **Wrappers** (`--wrappers`, isthmus `http-wrappers` v1 or v2, at most 1 MiB): `"language": "python"` entries; `owner` is a pythograph class
   id (`api/client.py#Gateway`) for methods and constructors (`name: "__init__"`, dataclasses included) or a module path
   (`api/net.py`) for module functions. `label` is a keyword argument, `index` a positional argument (receiver excluded).
   Unknown fields and malformed entries exit 64; declarations that match nothing report `http-wrapper-unresolved:`.
@@ -425,7 +425,7 @@ strings as `symbol.usr` in `routes` and `schema`. The full rules are in [docs/GR
   `revision-unverified:` limitation in the snapshot and the traversal documents, when a clean tree cannot be checked
   without running the repository's git configuration: a work tree with submodules, or a partial clone that lacks
   objects the check reads, and when `HEAD` may not be the analyzed source: index entries marked assume-unchanged or
-  skip-worktree, analyzed Python files that git does not track, or a `.git` that resolves to another repository, see
+  skip-worktree, analyzed Python or project configuration files that git does not track, or a `.git` that resolves to another repository, see
   [Security](#security));
   `graphRevision` is a SHA-256 of the graph content.
 
@@ -490,7 +490,7 @@ documents as input errors. `--dispatch specificity` remains for those older rele
 ## Bounded source scanning
 
 Source reads request at most 4 MiB plus one overflow byte and allocate only for the content that is there (the file's
-size, or 64 KiB pieces for pipes and text input), never the whole cap up front; `--wrappers` (4 MiB cap) and
+size, or 64 KiB pieces for pipes and text input), never the whole cap up front; `--wrappers` (1 MiB cap) and
 `--roots-from` (16 MiB cap, counted in UTF-8 bytes) read the same way. Directory enumeration consumes at most 200,000 entries plus one overflow
 entry, with a maximum depth of 64. An oversized directory is omitted as a whole rather than selecting an arbitrary
 filesystem-order subset; files from previously completed directories remain available. Unreadable directory
@@ -722,7 +722,8 @@ What this changes:
   analyzed source: git resolved a repository whose root is not the project directory (an empty or broken `.git`
   makes git climb to a parent repository), an index entry is marked assume-unchanged or skip-worktree (`git status`
   does not report changes to those files, so a sparse checkout gets no automatic `revision`), an analyzed Python
-  file is not tracked (for example a generated file hidden by `.gitignore`), or a git command wrote more than
+  file or project configuration file (`pyproject.toml`, `setup.cfg`) is not tracked (for example a file hidden by
+  `.gitignore`), or a git command wrote more than
   64 MiB. `change-impact` rejects a `--project` that is not the repository root.
 - The rest of the git configuration still decides what git reports (for example `core.worktree`), and pythograph
   trusts every setting outside the paths above, so an automatic `revision` is only as trustworthy as the `.git`
