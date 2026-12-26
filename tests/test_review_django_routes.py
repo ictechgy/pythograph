@@ -309,7 +309,7 @@ def test_opaque_default_router_scope_covers_format_suffix_requests(make_project:
 
 
 def test_urlconf_aliases_and_element_writes(make_project: MakeProject) -> None:
-    """목록 별칭은 같은 객체이고, 리터럴 자리의 원소 교체·삭제를 반영하며, include 뒤 변경은 한계로 남는다."""
+    """목록 별칭은 같은 객체이고, 리터럴 자리의 원소 교체·삭제와 include 뒤에 더한 항목을 반영한다."""
     root = make_project(
         {
             **BASE,
@@ -330,8 +330,9 @@ def test_urlconf_aliases_and_element_writes(make_project: MakeProject) -> None:
         }
     )
     found = rows(root)
-    assert {channel for _, channel in found} == {"/new/", "/kept/", "/extra/"}
-    assert any("changed after they were passed to include()" in text for text in limitation_texts(root))
+    # `include(late)`는 목록 객체를 물고 있어 뒤에 더한 `late/`도 include 아래의 경로다(Django는 첫 요청 때 읽는다).
+    assert {channel for _, channel in found} == {"/new/", "/kept/", "/extra/", "/include/late/"}
+    assert limitation_texts(root) == []
 
 
 def test_urlconf_unmodeled_statements_leave_a_limitation(make_project: MakeProject) -> None:

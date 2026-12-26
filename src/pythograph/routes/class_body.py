@@ -103,6 +103,29 @@ def class_scope_reads(node: ast.ClassDef) -> frozenset[str]:
     return frozenset(found)
 
 
+def reads_shared_value(node: ast.ClassDef, name: str) -> bool:
+    """본문이 `name`에 묶은 값 객체를 그 이름이나 같은 대입의 다른 이름으로 다시 읽는지 본다.
+
+    `http_method_names = alias = ["get", "post"]`는 두 이름이 한 리스트를 가리킨다. `alias.remove("post")`는
+    `http_method_names`라는 이름을 읽지 않고도 그 값을 바꾼다. 그래서 같은 대입문의 대상 이름을 한 묶음으로 보고 그중
+    하나라도 읽으면 참이다(`alias = http_method_names`는 이름 자체를 읽으므로 이미 잡힌다).
+
+    Args:
+        node: 클래스 정의.
+        name: 속성 이름.
+
+    Returns:
+        다시 읽으면 True.
+    """
+    shared = {name}
+    for statement in node.body:
+        if isinstance(statement, ast.Assign):
+            targets = {target.id for target in statement.targets if isinstance(target, ast.Name)}
+            if name in targets:
+                shared |= targets
+    return not shared.isdisjoint(class_scope_reads(node))
+
+
 def scope_declarations(node: ast.ClassDef) -> frozenset[str]:
     """본문이 `global`·`nonlocal`로 선언한 이름을 모은다. 그 이름의 묶음은 선언 위치와 무관하게 클래스 사전이 아니라
     바깥 범위에 간다. 안쪽 함수·클래스·람다·내포 식의 선언은 그 범위의 것이라 보지 않는다.

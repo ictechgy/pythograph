@@ -96,11 +96,20 @@ class Opaque:
 
 @dataclass(frozen=True)
 class Include:
-    """접두사와 하위 패턴 목록."""
+    """접두사와 하위 패턴 목록.
+
+    Attributes:
+        piece: 접두사 조각.
+        children: include를 만든 시점의 하위 패턴.
+        conditional: 조건부 등록인지.
+        source: `include(<이 모듈의 목록 이름>)`이면 그 목록 객체다. Django는 첫 요청 때 목록을 읽으므로 모듈 해석이
+            끝난 뒤 그 목록의 마지막 내용으로 `children`을 바꿔 끼운다. 사본(`replace`)도 같은 목록을 가리킨다.
+    """
 
     piece: Piece
     children: tuple[Entry, ...]
     conditional: bool = False
+    source: list[object] | None = field(default=None, compare=False, repr=False)
 
 
 #: URL 패턴 트리 항목이다.
@@ -122,6 +131,8 @@ class RouterState:
         include_format_suffixes: `DefaultRouter.include_format_suffixes`(생성 뒤 대입을 반영한다).
         unknown: 모델링하지 않은 문장(반복문 안 등록, 함수로 전달, `registry` 직접 변경, 모르는 속성 대입)이 상태를
             바꿨을 수 있는지. 그러면 `router.urls`는 불투명 항목이다.
+        cached: 처음 읽은 `router.urls`의 패턴(`BaseRouter.urls`는 `_urls`에 기억한다). `register`가 지운다.
+        read_conditionally: 조건문 안에서 처음 `router.urls`를 읽었는지(기억했는지 모른다).
     """
 
     kind: str | None
@@ -133,6 +144,8 @@ class RouterState:
     include_root_view: bool = True
     include_format_suffixes: bool = True
     unknown: bool = False
+    cached: list[Entry] | None = None
+    read_conditionally: bool = False
 
 
 @dataclass
@@ -144,6 +157,9 @@ class ConverterRegistry:
 
 #: 수신자를 바꾸지 않는 메서드 이름이다(추적하는 목록·라우터에 걸어도 상태가 그대로다).
 _READ_ONLY_METHODS = frozenset({"copy", "count", "index", "get_urls", "get_routes", "get_default_basename"})
+
+#: 목록에 항목을 더하기만 하는 메서드 이름이다(기존 항목은 그대로 남는다).
+_ADDING_METHODS = frozenset({"append", "extend", "insert"})
 
 #: 인자를 바꾸지 않는 내장 함수 이름이다(다시 묶지 않았을 때만).
 _READ_ONLY_BUILTINS = frozenset({"bool", "id", "isinstance", "len", "list", "print", "repr", "sorted", "str", "tuple"})
@@ -321,7 +337,9 @@ class _ModuleInterpreter:
         self.has_bom = has_bom
         self._changed_imported_routers: set[tuple[str, str]] = set()
         self._included: list[list[object]] = []
-        self._late: list[Opaque] = []
+        self._include_source: list[object] | None = None
+        self._cloned = False
+        self._late: list[tuple[list[object], Opaque]] = []
         self._functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] | None = None
 
     def run(self, statements: list[ast.stmt], conditional: bool) -> None:
@@ -385,14 +403,29 @@ class _ModuleInterpreter:
                 self._write_target(target, None, statement, conditional)
 
     def finish(self) -> None:
-        """모듈 해석이 끝난 뒤, include한 뒤에 바뀐 목록의 공백을 이 모듈의 `urlpatterns`에 싣는다.
+        """모듈 해석이 끝난 뒤, include한 뒤에 바뀐 목록을 include 자리에 다시 싣는다.
 
-        `include(late)`는 목록 객체를 그대로 물고 있어 뒤의 `late.append(...)`가 경로를 더한다. include 자리의 하위
-        패턴은 이미 굳혔으므로 더한 경로는 모듈 패턴 전체 범위의 불투명 항목으로 남긴다.
+        `include(late)`는 목록 객체를 그대로 물고 있고 Django는 첫 요청 때 그 목록을 읽는다. 그래서 뒤의
+        `late.insert(0, …)`·`late.clear()`·`late[:] = […]`는 include 자리의 하위 패턴을 바꾼다. include를 만들 때 굳힌
+        하위 패턴을 모듈이 끝난 시점의 목록으로 바꿔 끼운다(더한 경로는 사실이 되고 뺀 경로는 사라진다).
+        `format_suffix_patterns`가 include를 변환해 복제한 모듈은 복제본의 하위 패턴을 다시 만들 수 없으므로 모듈 패턴
+        전체 범위의 불투명 항목도 남긴다.
         """
+        changed = {id(target) for target, _ in self._late}
+        if not changed:
+            return
+        swapper = _IncludeSwapper(changed)
+        walked: set[int] = set()
+        for name, value in list(self.namespace.items()):
+            if isinstance(value, list):
+                if id(value) not in walked:
+                    walked.add(id(value))
+                    value[:] = [swapper.swap(entry) for entry in value]
+            elif isinstance(value, Include):
+                self.namespace[name] = swapper.swap(value)
         patterns = self.namespace.get("urlpatterns")
-        if isinstance(patterns, list):
-            patterns.extend(self._late)
+        if self._cloned and isinstance(patterns, list):
+            patterns.extend(opaque for _, opaque in self._late)
 
     def _write_target(self, target: ast.expr, value: ast.expr | None, statement: ast.stmt, conditional: bool) -> None:
         """이름이 아닌 대입·삭제 대상(`urlpatterns[0] = …`, `del urlpatterns[0]`, `router.trailing_slash = …`,
@@ -413,6 +446,9 @@ class _ModuleInterpreter:
             return
         if not conditional and self._element_write(target, value, statement):
             return
+        if self._slice_write(target, value, statement, conditional):
+            return
+        removes = isinstance(target, ast.Subscript) or isinstance(statement, ast.Delete)
         root = target.value if isinstance(target, ast.Starred) else target
         direct = isinstance(root, ast.Attribute) and isinstance(root.value, ast.Name)
         while isinstance(root, (ast.Attribute, ast.Subscript)):
@@ -421,10 +457,11 @@ class _ModuleInterpreter:
             return
         router = self.namespace.get(root.id)
         if direct and isinstance(target, ast.Attribute) and isinstance(router, RouterState) and value is not None:
-            if conditional or not self._router_attribute(router, target.attr, value):
+            if conditional or not self._router_attribute(router, target.attr, value) or router.read_conditionally:
+                # 조건문 안에서 처음 읽은 `urls`는 기억됐는지 모른다. 그 뒤의 속성 대입이 다음 조회에 보이는지도 모른다.
                 router.unknown = True
             return
-        self._poison(root.id, statement)
+        self._poison(root.id, statement, removes)
 
     def _element_write(self, target: ast.expr, value: ast.expr | None, statement: ast.stmt) -> bool:
         """`urlpatterns[0] = path(...)`·`del urlpatterns[0]`처럼 리터럴 정수 자리의 원소 교체·삭제를 목록에 반영한다.
@@ -458,6 +495,39 @@ class _ModuleInterpreter:
         self._late_change(entries, statement)
         return True
 
+    def _slice_write(self, target: ast.expr, value: ast.expr | None, statement: ast.stmt, conditional: bool) -> bool:
+        """`urlpatterns[:] = [...]`처럼 목록 전체를 바꾸는 조각 대입을 목록에 반영한다.
+
+        전체 조각 대입은 목록 객체를 그대로 두고 내용만 바꾼다. 기존 항목은 사라지므로 남기지 않는다(남기면 404인
+        경로가 정적 사실이 된다). 조건문 안이면 기존 항목이 남는지 모르므로 기존·새 항목을 모두 조건부로 둔다.
+
+        Args:
+            target: 대상 식.
+            value: 대입한 값 식(누적 대입·삭제면 None).
+            statement: 문장.
+            conditional: 조건문 안인지.
+
+        Returns:
+            반영했으면 True.
+        """
+        if not isinstance(target, ast.Subscript) or not isinstance(target.value, ast.Name):
+            return False
+        if not isinstance(statement, (ast.Assign, ast.AnnAssign)) or value is None:
+            return False
+        whole = target.slice
+        if not isinstance(whole, ast.Slice) or whole.lower or whole.upper or whole.step:
+            return False
+        entries = self.namespace.get(target.value.id)
+        if not isinstance(entries, list):
+            return False
+        replacement = self._entries(value, conditional)
+        if conditional:
+            entries[:] = [*_mark_conditional(entries), *_mark_conditional(replacement)]
+        else:
+            entries[:] = replacement
+        self._late_change(entries, statement)
+        return True
+
     def _router_attribute(self, router: RouterState, name: str, value: ast.expr) -> bool:
         """라우터 속성 대입(`router.include_root_view = False`)을 상태에 반영한다.
 
@@ -483,19 +553,24 @@ class _ModuleInterpreter:
             return False
         return True
 
-    def _poison(self, name: str, node: ast.AST) -> None:
+    def _poison(self, name: str, node: ast.AST, removes: bool = False) -> None:
         """이름이 가리키는 패턴 목록·라우터를 "모델링하지 않은 문장이 바꿨을 수 있음"으로 표시한다.
 
-        목록에는 불투명 항목을 더하고(기존 항목은 남긴다), 라우터는 `unknown`으로 두며, 다른 모듈에서 import한
-        라우터는 이 모듈이 바꾼 것으로 기록한다. 조용히 무시하면 더해진 경로가 사실도 한계도 없이 사라진다.
+        목록에는 불투명 항목을 더하고, 라우터는 `unknown`으로 두며, 다른 모듈에서 import한 라우터는 이 모듈이 바꾼
+        것으로 기록한다. 조용히 무시하면 더해진 경로가 사실도 한계도 없이 사라진다. 문장이 항목을 뺄 수 있으면
+        (`del urlpatterns[i:]`, `urlpatterns[x] = …`, `.pop()`·`.remove(…)`) 기존 항목도 조건부로 내린다(빠진 경로를
+        정적 사실로 남기지 않는다). 인자로 넘기기만 한 목록은 기존 항목을 남긴다.
 
         Args:
             name: 이름.
             node: 위치 노드.
+            removes: 문장이 기존 항목을 빼거나 바꿀 수 있는지.
         """
         target = self.namespace.get(name)
         if isinstance(target, list):
             reason = "{count} URL pattern lists are changed by a statement that is not modeled"
+            if removes:
+                target[:] = _mark_conditional(target)
             target.append(self._opaque(reason, node, False))
             self._late_change(target, node)
         elif isinstance(target, RouterState):
@@ -514,7 +589,7 @@ class _ModuleInterpreter:
         """
         if any(target is included for included in self._included):
             reason = "{count} URL pattern lists are changed after they were passed to include()"
-            self._late.append(self._opaque(reason, node, False))
+            self._late.append((target, self._opaque(reason, node, False)))
 
     def _escapes(self, node: ast.expr) -> None:
         """식 안의 모르는 호출이 패턴 목록·라우터를 받거나 바꿀 수 있으면 그 객체를 모르는 상태로 바꾼다.
@@ -538,7 +613,7 @@ class _ModuleInterpreter:
                 root = root.value
             if isinstance(root, ast.Name) and isinstance(call.func, ast.Attribute):
                 if call.func.attr not in _READ_ONLY_METHODS:
-                    self._poison(root.id, call)
+                    self._poison(root.id, call, call.func.attr not in _ADDING_METHODS)
             elif isinstance(call.func, ast.Name):
                 self._poison_function_globals(call.func.id, call)
 
@@ -700,14 +775,61 @@ class _ModuleInterpreter:
             entry = self._entry(call.args[1], conditional)
             if isinstance(position, int) and not isinstance(position, bool) and not conditional:
                 target.insert(position, entry)
+                self._late_change(target, call)
                 return
             added = [entry]
+        elif method == "clear" and not call.args and not call.keywords and not conditional:
+            target.clear()
+            self._late_change(target, call)
+            return
+        elif method == "pop" and not conditional and self._pop(target, call):
+            self._late_change(target, call)
+            return
+        elif method in _READ_ONLY_METHODS:
+            return
         else:
+            # `.pop()`·`.remove(…)`·조건부 `.clear()`·`.sort()`는 항목을 빼거나 옮긴다. 남은 항목을 확정하지 않는다.
+            target[:] = _mark_conditional(target)
             added = [
                 self._opaque("{count} URL pattern lists are changed by a call that is not modeled", call, conditional)
             ]
         target.extend(_mark_conditional(added) if conditional else added)
         self._late_change(target, call)
+
+    def _pop(self, target: list[object], call: ast.Call) -> bool:
+        """무조건 실행되는 `urlpatterns.pop()`·`urlpatterns.pop(<정수 리터럴>)`을 목록에 반영한다.
+
+        자리 번호를 적은 `pop(i)`는 목록의 모든 항목이 무조건 등록한 패턴일 때만 반영한다(`_element_write`와 같은
+        이유). 인자 없는 `pop()`은 실행 시점 목록의 마지막 원소를 뺀다. 꼬리의 조건부·불투명 항목은 원소가 없을 수
+        있으므로, 꼬리에서 거슬러 처음 만나는 무조건 패턴까지가 빠질 수 있는 후보다. 그 패턴이 맨 끝이면 정확히
+        빼고, 아니면 조건부로 내린다(그 앞의 항목은 그대로 사실이다).
+
+        Args:
+            target: 대상 목록.
+            call: 호출 식.
+
+        Returns:
+            반영했으면 True.
+        """
+        if call.keywords or len(call.args) > 1:
+            return False
+        if call.args:
+            position = self.reader.evaluator.value(self.path, call.args[0])
+            exact = all(isinstance(entry, (Endpoint, Include)) and not entry.conditional for entry in target)
+            if not exact or not isinstance(position, int) or isinstance(position, bool):
+                return False
+            if -len(target) <= position < len(target):
+                del target[position]
+            return True
+        for index in range(len(target) - 1, -1, -1):
+            entry = target[index]
+            if isinstance(entry, (Endpoint, Include)) and not entry.conditional:
+                if index == len(target) - 1:
+                    del target[index]
+                else:
+                    target[index] = _with_conditional(entry, True)
+                break
+        return True
 
     def _loop(self, statement: ast.For | ast.AsyncFor | ast.While, conditional: bool) -> None:
         """반복문이 건드리는 목록에는 불투명 항목을 남기고 라우터는 모르는 상태로 바꾼다.
@@ -745,6 +867,9 @@ class _ModuleInterpreter:
         prefix = self.reader.evaluator.string(self.path, prefix_node)
         location = self._location(prefix_node if prefix_node is not None else call)
         router.registrations.append((prefix, self.path, viewset_node, location))
+        # `BaseRouter.register`는 기억한 `_urls`를 지운다. 다음 조회는 그때의 등록·속성으로 다시 만든다.
+        router.cached = None
+        router.read_conditionally = False
 
     def _register_converter(self, call: ast.Call) -> None:
         """`register_converter(Class, "name")`를 기록한다. 클래스의 `regex`를 정적으로 읽는다.
@@ -857,7 +982,7 @@ class _ModuleInterpreter:
         if isinstance(node, ast.Attribute) and node.attr == "urls":
             router = self.namespace.get(node.value.id) if isinstance(node.value, ast.Name) else None
             if isinstance(router, RouterState):
-                return self._router_entries(router, node, conditional)
+                return self._router_entries(router, node, conditional, own=True)
             imported = self._imported_router(node.value)
             if imported is not None:
                 symbol, router = imported
@@ -889,13 +1014,18 @@ class _ModuleInterpreter:
         value = namespace.get(symbol.name) if namespace is not None else None
         return (symbol, value) if isinstance(value, RouterState) else None
 
-    def _router_entries(self, router: RouterState, node: ast.expr, conditional: bool) -> list[Entry]:
-        """라우터의 현재 등록으로 패턴을 만든다(`router.urls`는 접근 시점의 등록을 담는다).
+    def _router_entries(self, router: RouterState, node: ast.expr, conditional: bool, own: bool = False) -> list[Entry]:
+        """라우터의 `urls`를 읽는다. 처음 읽을 때의 등록·속성으로 만든 패턴을 기억하고 `register` 전까지 그대로 낸다.
+
+        DRF `BaseRouter.urls`는 `_urls`가 없을 때만 `get_urls()`를 부르고 `register`만 `_urls`를 지운다. 그래서
+        `first = r.urls` 뒤의 `r.trailing_slash = ""`는 다음 `r.urls`에 보이지 않는다(런타임은 여전히 `/x/`).
 
         Args:
             router: 라우터 상태.
             node: `router.urls` 식.
             conditional: 조건문 안인지.
+            own: 이 모듈이 만든 라우터인지(다른 모듈의 라우터 상태에는 기억을 쓰지 않는다. 가져온 뒤에는 정의 모듈의
+                상태가 더 바뀌지 않으므로 결과는 같다).
 
         Returns:
             패턴 목록.
@@ -905,13 +1035,28 @@ class _ModuleInterpreter:
         if router.unknown:
             reason = "{count} Django REST framework routers are changed by statements that are not modeled"
             return [self._opaque(reason, node, conditional)]
+        entries = router.cached
+        if entries is None:
+            entries = self._built_router(router, node)
+            if own and not conditional:
+                router.cached = entries
+            elif own:
+                router.read_conditionally = True
+        return _mark_conditional(entries) if conditional else list(entries)
+
+    def _built_router(self, router: RouterState, node: ast.expr) -> list[Entry]:
+        """라우터의 지금 등록·속성으로 패턴을 만든다(`get_urls()`).
+
+        Args:
+            router: 라우터 상태.
+            node: `router.urls` 식.
+
+        Returns:
+            패턴 목록(모델링하지 않은 옵션이면 불투명 항목 하나).
+        """
         if router.kind is None or router.trailing_slash is None or router.use_regex is None:
-            return [
-                self._opaque(
-                    "{count} Django REST framework routers use options that are not modeled", node, conditional
-                )
-            ]
-        return self.reader.router_builder.expand(router, conditional)
+            return [self._opaque("{count} Django REST framework routers use options that are not modeled", node, False)]
+        return self.reader.router_builder.expand(router, False)
 
     def _imported_list(self, node: ast.expr) -> list[Entry] | None:
         """다른 모듈에서 import한 패턴 목록(`from x.urls import urlpatterns as p`, `module.urlpatterns`)을 푼다.
@@ -959,6 +1104,7 @@ class _ModuleInterpreter:
                     children.append(self._entry(argument, conditional))
             return [Include(Piece("locale", None, False), tuple(children), conditional)]
         if kind == "suffix" and call.args:
+            self._cloned = True
             converted = self.reader.router_builder.suffix(self._entries(call.args[0], conditional), call, self.path)
             if converted is not None:
                 return converted
@@ -1043,9 +1189,10 @@ class _ModuleInterpreter:
         view_node = call.args[1] if len(call.args) > 1 else _keyword(call, "view")
         text = self.reader.evaluator.string(self.path, route_node)
         location = self._location(route_node if route_node is not None else call)
+        self._include_source = None
         children = self._include_children(view_node, conditional) if view_node is not None else None
         if children is not None:
-            return Include(Piece(kind, text, False), tuple(children), conditional)
+            return Include(Piece(kind, text, False), tuple(children), conditional, self._include_source)
         return Endpoint(Piece(kind, text, True), self.path, view_node, location, conditional)
 
     def _include_children(self, node: ast.expr, conditional: bool) -> list[Entry] | None:
@@ -1064,10 +1211,22 @@ class _ModuleInterpreter:
                 target = node.args[0] if node.args else _keyword(node, "arg")
                 return self._include_target(target, node, conditional)
         if isinstance(node, ast.Tuple) and len(node.elts) == 3:
+            self._track_included(node.elts[0])
             return self._entries(node.elts[0], conditional)
         if isinstance(node, ast.Attribute) and node.attr == "urls":
             return self._urls_attribute(node, conditional)
         return None
+
+    def _track_included(self, node: ast.expr) -> None:
+        """include 대상이 이 모듈의 목록 이름이면 그 목록 객체를 기록한다(뒤의 변경을 include 자리에 반영하려고).
+
+        Args:
+            node: include 대상 식.
+        """
+        included = self.namespace.get(node.id) if isinstance(node, ast.Name) else None
+        if isinstance(included, list):
+            self._included.append(included)
+            self._include_source = included
 
     def _urls_attribute(self, node: ast.Attribute, conditional: bool) -> list[Entry]:
         """`X.urls` 뷰 인자(`admin.site.urls`, DRF 라우터, 제3자 API 객체)를 해석한다.
@@ -1111,9 +1270,7 @@ class _ModuleInterpreter:
             return self._module_entries(symbol.path, call, conditional)
         if isinstance(symbol, ExternalSymbol):
             return [self._external_include(symbol.dotted, call, conditional)]
-        included = self.namespace.get(node.id) if isinstance(node, ast.Name) else None
-        if isinstance(included, list):
-            self._included.append(included)
+        self._track_included(node)
         return self._entries(node, conditional)
 
     def _include_module(self, module_name: str, call: ast.Call, conditional: bool) -> list[Entry]:
@@ -1209,6 +1366,64 @@ class _ModuleInterpreter:
             위치.
         """
         return node_location(self.path, node, self.has_bom)
+
+
+class _IncludeSwapper:
+    """패턴 트리에서 바뀐 목록을 물고 있는 include의 하위 패턴을 그 목록의 지금 내용으로 바꿔 끼운다.
+
+    항목마다 한 번만 계산한다(같은 항목을 여러 목록이 함께 쓴다).
+    """
+
+    def __init__(self, changed: set[int]) -> None:
+        """바뀐 목록을 받는다.
+
+        Args:
+            changed: include에 넘긴 뒤 바뀐 목록 객체의 정체(`id`) 집합.
+        """
+        self._changed = changed
+        self._done: dict[int, tuple[Include, Include]] = {}
+
+    def swap(self, entry: object) -> object:
+        """항목 하나를 바꿔 끼운다. include면 하위 항목도 따라 내려간다.
+
+        자기 자신을 include한 목록(`late.append(path("x/", include(late)))`)은 안쪽 참조를 옛 항목으로 남겨 재귀를
+        끊는다.
+
+        Args:
+            entry: 항목(목록에 든 값).
+
+        Returns:
+            바꿔 끼운 항목(바뀐 것이 없으면 받은 객체 그대로).
+        """
+        if not isinstance(entry, Include):
+            return entry
+        known = self._done.get(id(entry))
+        if known is not None:
+            return known[1]
+        self._done[id(entry)] = (entry, entry)
+        children = entry.children
+        if entry.source is not None and id(entry.source) in self._changed:
+            children = tuple(child for child in entry.source if isinstance(child, (Endpoint, Include, Opaque)))
+        swapped = tuple(self._child(child) for child in children)
+        same = len(swapped) == len(entry.children) and all(
+            new is old for new, old in zip(swapped, entry.children, strict=True)
+        )
+        result = entry if same else replace(entry, children=swapped)
+        self._done[id(entry)] = (entry, result)
+        return result
+
+    def _child(self, entry: Entry) -> Entry:
+        """하위 항목 하나를 바꿔 끼운다(형을 좁힌 `swap`).
+
+        Args:
+            entry: 하위 항목.
+
+        Returns:
+            바꿔 끼운 항목.
+        """
+        swapped = self.swap(entry)
+        assert isinstance(swapped, (Endpoint, Include, Opaque))
+        return swapped
 
 
 def converter_regex(symbols: SymbolTable, evaluator: Evaluator, path: str, node: ast.expr) -> str | None:

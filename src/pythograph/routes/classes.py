@@ -20,8 +20,8 @@ from dataclasses import dataclass, field
 
 from pythograph.routes.class_body import (
     NAMESPACE_WRITES,
-    class_scope_reads,
     irregular_names,
+    reads_shared_value,
     scope_declarations,
     statement_irregular_names,
 )
@@ -831,15 +831,14 @@ def _body_values(node: ast.ClassDef) -> dict[str, ast.expr | None]:
     for name in scope_declarations(node):
         values[name] = None
     bound = frozenset(values)
-    reads = class_scope_reads(node)
     for name, expression in values.items():
         if expression is None:
             continue
         if any(isinstance(item, ast.Name) and item.id in bound for item in ast.walk(expression)):
             values[name] = None
-        elif name in reads and not isinstance(expression, ast.Constant):
-            # 변경 가능한 값을 본문이 다시 읽으면(`names.remove("post")`, `alias = names`) 적힌 리터럴은 최종 값이
-            # 아니다.
+        elif not isinstance(expression, ast.Constant) and reads_shared_value(node, name):
+            # 변경 가능한 값을 본문이 다시 읽으면(`names.remove("post")`, `alias = names`, 같은 대입의 다른 이름으로
+            # `alias.remove("post")`) 적힌 리터럴은 최종 값이 아니다.
             values[name] = None
     return values
 

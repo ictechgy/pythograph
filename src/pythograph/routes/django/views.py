@@ -185,13 +185,12 @@ class ViewResolver:
         names = self._method_names(info, path, call)
         if names is None:
             return _unknown("http_method_names is not a literal list")
-        # 프레임워크가 주는 자동 OPTIONS만 뺀다. 프로젝트 클래스가 직접 정의한 `options`는 핸들러다.
-        handlers = [
-            name for name in names if name in info.names and (name != "options" or defines_method(info, "options"))
-        ]
-        if "head" in handlers and "get" in handlers:
-            handlers.remove("head")
-        resolved = tuple(_class_handler(info, name, name.upper()) for name in handlers)
+        bound = _bound_members(info, names)
+        resolved = tuple(
+            _class_handler(info, member, verb.upper())
+            for verb, member in bound
+            if not (verb == "head" and any(other == "get" for other, _ in bound))
+        )
         if not resolved:
             return _unknown("the class defines no handler")
         return ViewResolution(resolved, info.unknown_bases)
@@ -242,6 +241,31 @@ class ViewResolver:
         return viewset_resolution(info, tuple(mapping), self._method_names(info, path, call))
 
 
+def _bound_members(info: ClassInfo, names: list[str]) -> list[tuple[str, str]]:
+    """허용 동사마다 요청을 받는 클래스 멤버를 정한다(`View.setup`·`View.dispatch`).
+
+    `View.setup`은 `get`이 있고 `head`가 없으면 `self.head = self.get`으로 묶는다. 그래서 `http_method_names`가 `get`을
+    빼고 `head`만 남겨도 HEAD는 `get` 멤버가 받는다(GET은 405). 프레임워크가 주는 자동 OPTIONS는 내지 않고, 프로젝트
+    클래스가 직접 정의한 `options`만 핸들러다. HEAD를 GET으로 줄일지는 허용 동사로 거른 뒤에 부르는 쪽이 정한다.
+
+    Args:
+        info: 클래스 분석 결과.
+        names: 허용 동사(소문자).
+
+    Returns:
+        (동사, 멤버 이름) 목록(허용 동사 순서).
+    """
+    bound: list[tuple[str, str]] = []
+    for name in names:
+        if name == "options" and not defines_method(info, "options"):
+            continue
+        if name in info.names:
+            bound.append((name, name))
+        elif name == "head" and "get" in info.names:
+            bound.append((name, "get"))
+    return bound
+
+
 def class_method_names(info: ClassInfo) -> list[str] | None:
     """클래스 속성 `http_method_names`를 읽는다(사슬에서 처음 묶은 클래스의 값).
 
@@ -286,9 +310,14 @@ def viewset_resolution(
     """viewset의 동사 → action 연결을 핸들러로 바꾼다(라우터 등록과 수동 `as_view({...})`가 함께 쓴다).
 
     DRF `APIView.dispatch`는 요청 동사가 `http_method_names`에 없으면 연결한 action이 있어도 405다. 그래서 연결과
-    허용 동사의 교집합만 낸다. 허용 동사를 읽지 못하면 연결을 그대로 내고 불확실로 표시한다. HEAD는 같은 연결에 GET이
-    있을 때만 줄인다(`head-as-get`). HEAD만 연결한 action은 GET으로 대신 맞출 수 없으므로 남긴다. 사전의 키 순서와
-    무관하다.
+    허용 동사의 교집합만 낸다. 허용 동사를 읽지 못하면(본문이 목록을 바꾸거나 `as_view(**options)`) 연결한 동사 중
+    어느 것이 405인지 모르므로 동사를 확정하지 않고 `ANY` 하나와 불확실로 낸다(금지된 동사를 정적 사실로 남기지
+    않는다).
+
+    연결은 `ViewSetMixin.as_view`가 실제로 묶는 모양으로 먼저 채운다: `get`을 연결하고 `head`를 연결하지 않았으면
+    `head`도 같은 action이고(`actions["head"] = actions["get"]`), 프로젝트 클래스가 직접 정의한 `options`는 연결에
+    없어도 `dispatch`가 부른다. 그 다음 허용 동사로 거르고, 남은 것에 GET이 있을 때만 HEAD를 줄인다(`head-as-get`).
+    GET이 걸러졌거나 HEAD만 연결한 action은 GET으로 대신 맞출 수 없으므로 HEAD를 남긴다. 사전의 키 순서와 무관하다.
 
     Args:
         info: viewset 분석 결과.
@@ -298,13 +327,20 @@ def viewset_resolution(
     Returns:
         해석 결과.
     """
-    verbs = {method for method, _ in mapping}
+    if allowed is None:
+        return _unknown("http_method_names is not a literal list")
+    bound = dict(mapping)
+    if "get" in bound:
+        bound.setdefault("head", bound["get"])
+    if defines_method(info, "options"):
+        bound.setdefault("options", "options")
+    kept = {method: action for method, action in bound.items() if method in allowed}
     handlers = tuple(
         _class_handler(info, action, method.upper())
-        for method, action in mapping
-        if (allowed is None or method in allowed) and not (method == "head" and "get" in verbs)
+        for method, action in kept.items()
+        if not (method == "head" and "get" in kept)
     )
-    return ViewResolution(handlers, info.unknown_bases or allowed is None)
+    return ViewResolution(handlers, info.unknown_bases)
 
 
 def _class_handler(info: ClassInfo, member: str, method: str) -> Handler:
