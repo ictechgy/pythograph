@@ -185,7 +185,10 @@ class ViewResolver:
         names = self._method_names(info, path, call)
         if names is None:
             return _unknown("http_method_names is not a literal list")
-        handlers = [name for name in names if name in info.names and name != "options"]
+        # 프레임워크가 주는 자동 OPTIONS만 뺀다. 프로젝트 클래스가 직접 정의한 `options`는 핸들러다.
+        handlers = [
+            name for name in names if name in info.names and (name != "options" or defines_method(info, "options"))
+        ]
         if "head" in handlers and "get" in handlers:
             handlers.remove("head")
         resolved = tuple(_class_handler(info, name, name.upper()) for name in handlers)
@@ -207,12 +210,9 @@ class ViewResolver:
         for keyword in call.keywords:
             if keyword.arg == "http_method_names":
                 return self.evaluator.string_list(path, keyword.value)
-        value = attribute_literal(info, "http_method_names")
-        if value is None:
-            return list(DEFAULT_HTTP_METHOD_NAMES)
-        if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
-            return [str(item) for item in value]
-        return None
+        if any(keyword.arg is None for keyword in call.keywords):
+            return None  # `as_view(**options)`에 `http_method_names`가 들어 있을 수 있다.
+        return class_method_names(info)
 
     def _manual_viewset(self, info: ClassInfo, path: str, call: ast.Call) -> ViewResolution:
         """`ViewSet.as_view({"get": "list"})`처럼 직접 연결한 viewset을 푼다.
@@ -232,29 +232,79 @@ class ViewResolver:
         )
         if not isinstance(mapping_node, ast.Dict):
             return _unknown("the viewset action mapping is not a literal dict")
-        handlers: list[Handler] = []
+        mapping: list[tuple[str, str]] = []
         for key_node, value_node in zip(mapping_node.keys, mapping_node.values, strict=False):
-            method = self.evaluator.string(path, key_node)
+            method = self.evaluator.string(path, key_node) if key_node is not None else None
             action = self.evaluator.string(path, value_node)
             if method is None or action is None:
                 return _unknown("the viewset action mapping is not literal")
-            if method.lower() != "head" or "get" not in [h.method.lower() for h in handlers]:
-                handlers.append(_class_handler(info, action, method.upper()))
-        return ViewResolution(tuple(handlers), info.unknown_bases)
+            mapping.append((method.lower(), action))
+        return viewset_resolution(info, tuple(mapping), self._method_names(info, path, call))
 
 
-def viewset_handler(info: ClassInfo, action: str, method: str) -> Handler:
-    """라우터가 연결한 viewset action의 핸들러를 만든다.
+def class_method_names(info: ClassInfo) -> list[str] | None:
+    """클래스 속성 `http_method_names`를 읽는다(사슬에서 처음 묶은 클래스의 값).
+
+    Args:
+        info: 클래스 분석 결과.
+
+    Returns:
+        소문자 동사 목록, 리터럴 목록이 아니거나 본문이 값을 바꿀 수 있으면 None.
+    """
+    value = attribute_literal(info, "http_method_names")
+    if value is None:
+        return list(DEFAULT_HTTP_METHOD_NAMES)
+    if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
+        return [str(item) for item in value]
+    return None
+
+
+def defines_method(info: ClassInfo, name: str) -> bool:
+    """사슬의 프로젝트 클래스가 그 이름의 메서드를 본문에 직접 정의했는지 본다.
+
+    Args:
+        info: 클래스 분석 결과.
+        name: 메서드 이름.
+
+    Returns:
+        정의했으면 True(프레임워크 클래스가 주는 기본 구현만 있으면 False).
+    """
+    return any(
+        isinstance(entry, ProjectSymbol)
+        and isinstance(entry.node, ast.ClassDef)
+        and any(
+            isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name == name
+            for statement in entry.node.body
+        )
+        for entry in info.chain
+    )
+
+
+def viewset_resolution(
+    info: ClassInfo, mapping: tuple[tuple[str, str], ...], allowed: list[str] | None
+) -> ViewResolution:
+    """viewset의 동사 → action 연결을 핸들러로 바꾼다(라우터 등록과 수동 `as_view({...})`가 함께 쓴다).
+
+    DRF `APIView.dispatch`는 요청 동사가 `http_method_names`에 없으면 연결한 action이 있어도 405다. 그래서 연결과
+    허용 동사의 교집합만 낸다. 허용 동사를 읽지 못하면 연결을 그대로 내고 불확실로 표시한다. HEAD는 같은 연결에 GET이
+    있을 때만 줄인다(`head-as-get`). HEAD만 연결한 action은 GET으로 대신 맞출 수 없으므로 남긴다. 사전의 키 순서와
+    무관하다.
 
     Args:
         info: viewset 분석 결과.
-        action: action(메서드) 이름.
-        method: 대문자 HTTP 동사.
+        mapping: (소문자 동사, action 이름) 목록.
+        allowed: 허용 동사(소문자), 모르면 None.
 
     Returns:
-        핸들러.
+        해석 결과.
     """
-    return _class_handler(info, action, method)
+    verbs = {method for method, _ in mapping}
+    handlers = tuple(
+        _class_handler(info, action, method.upper())
+        for method, action in mapping
+        if (allowed is None or method in allowed) and not (method == "head" and "get" in verbs)
+    )
+    return ViewResolution(handlers, info.unknown_bases or allowed is None)
 
 
 def _class_handler(info: ClassInfo, member: str, method: str) -> Handler:

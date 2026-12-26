@@ -13,13 +13,19 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pythograph.routes.classes import analyze_class
 from pythograph.routes.django.drf import DrfRouterBuilder
 from pythograph.routes.django.settings import DjangoSettings, load_settings
 from pythograph.routes.django.urlconf import DrfBinding, Endpoint, Entry, Include, Opaque, Piece, UrlconfReader
-from pythograph.routes.django.views import Handler, ViewResolution, ViewResolver, viewset_handler
+from pythograph.routes.django.views import (
+    Handler,
+    ViewResolution,
+    ViewResolver,
+    class_method_names,
+    viewset_resolution,
+)
 from pythograph.routes.model import Extraction, RouteDecl, RouteOrder, RouteShape, ScopeRange
 from pythograph.routes.pattern import (
     ExpansionCapped,
@@ -64,6 +70,61 @@ class DjangoOptions:
     settings_module: str | None
     include_tests: bool
     dispatch: str
+
+
+#: 편 URL 패턴 항목 수의 절대 상한이다(반복 예산이 잡지 못한 경우의 마지막 방어선).
+MAX_FLAT_ENTRIES = 20_000
+
+#: 이미 한 번 편 하위 목록을 다시 펴면서 낼 수 있는 항목 수다. 같은 모듈을 두 번씩 include한 깊이 22 다이아몬드는
+#: 400만 항목으로 펴진다. 같은 모듈을 `/v1`·`/v2` 아래에 두는 보통의 재사용은 이 예산 안이다.
+MAX_REPEATED_ENTRIES = 2_000
+
+
+@dataclass
+class _FlattenBudget:
+    """URL 패턴 트리를 펼 때 같은 하위 목록의 반복 펼침을 세는 예산.
+
+    Attributes:
+        seen: 이미 편 하위 목록의 열쇠(첫 항목의 정체와 길이).
+        repeated: 반복 펼침으로 낸 항목 수.
+        capped: 예산이 떨어져 펼침을 멈췄는지.
+    """
+
+    seen: set[tuple[int, int]] = field(default_factory=set)
+    repeated: int = 0
+    capped: bool = False
+
+    def seen_before(self, include: Include) -> bool:
+        """include의 하위 목록을 전에 편 적이 있는지 보고 기록한다.
+
+        include마다 하위 튜플은 새로 만들지만 그 안의 항목 객체는 모듈 캐시가 공유한다. 첫 항목의 정체와 길이로 같은
+        목록인지 본다.
+
+        Args:
+            include: include 항목.
+
+        Returns:
+            전에 폈으면 True.
+        """
+        if not include.children:
+            return False
+        key = (id(include.children[0]), len(include.children))
+        if key in self.seen:
+            return True
+        self.seen.add(key)
+        return False
+
+    def spend(self) -> bool:
+        """반복 펼침 항목 하나를 예산에서 뺀다.
+
+        Returns:
+            예산이 남았으면 True, 떨어졌으면 False(`capped`를 켠다).
+        """
+        self.repeated += 1
+        if self.repeated > MAX_REPEATED_ENTRIES:
+            self.capped = True
+            return False
+        return True
 
 
 @dataclass(frozen=True)
@@ -113,8 +174,18 @@ def extract_django(symbols: SymbolTable, options: DjangoOptions) -> Extraction:
     context = _Context(
         symbols, evaluator, converters, options, extraction, _anchor(settings, extraction), f"django:{root}"
     )
-    for index, flat in enumerate(_flatten(patterns, (), False)):
+    budget = _FlattenBudget()
+    for index, flat in enumerate(_flatten(patterns, (), False, budget)):
+        if index >= MAX_FLAT_ENTRIES:
+            budget.capped = True
+            break
         context.emit(flat, index)
+    if budget.capped:
+        extraction.add_gap(
+            "route-coverage:",
+            "the URL pattern tree includes the same pattern lists so many times that expanding every path exceeds "
+            "the expansion budget; patterns past that budget were not extracted",
+        )
     _settings_gaps(settings, extraction)
     return extraction
 
@@ -312,10 +383,7 @@ class _Context:
         )
         if info is None:
             return ViewResolution((Handler("ANY", None, "unresolved-view"),), True)
-        handlers = tuple(
-            viewset_handler(info, action, method.upper()) for method, action in binding.mapping if method != "head"
-        )
-        return ViewResolution(handlers, info.unknown_bases)
+        return viewset_resolution(info, binding.mapping, class_method_names(info))
 
     def _shapes(self, pieces: tuple[Piece, ...]) -> list[RouteShape]:
         """경로 조각을 정규 템플릿 판정으로 바꾼다.
@@ -487,25 +555,42 @@ def strip_leading_dynamic_prefix(pieces: tuple[Piece, ...]) -> tuple[tuple[Piece
     return pieces, False
 
 
-def _flatten(entries: tuple[Entry, ...], pieces: tuple[Piece, ...], conditional: bool) -> Iterator[_Flat]:
+def _flatten(
+    entries: tuple[Entry, ...], pieces: tuple[Piece, ...], conditional: bool, budget: _FlattenBudget
+) -> Iterator[_Flat]:
     """URL 패턴 트리를 깊이 우선(등록 순서)으로 편다.
+
+    같은 모듈을 여러 경로로 include하면(다이아몬드) 편 항목 수가 include 깊이의 지수로 늘 수 있다. 같은 하위 목록을
+    두 번째부터 펴는 동안 낸 항목은 예산(`_FlattenBudget`)에서 빼고, 예산이 떨어지면 멈춘다(호출자가 한계를 낸다).
+    재귀 대신 명시적 스택을 써 깊은 include에서도 스택이 넘치지 않는다.
 
     Args:
         entries: 항목 목록.
         pieces: 지금까지의 접두사 조각.
         conditional: 상위가 조건부인지.
+        budget: 반복 펼침 예산.
 
     Yields:
         편 항목.
     """
-    for entry in entries:
-        is_conditional = conditional or entry.conditional
+    pending: list[tuple[Iterator[Entry], tuple[Piece, ...], bool, bool]] = [(iter(entries), pieces, conditional, False)]
+    while pending:
+        iterator, prefix, outer, repeated = pending[-1]
+        entry = next(iterator, None)
+        if entry is None:
+            pending.pop()
+            continue
+        is_conditional = outer or entry.conditional
         if isinstance(entry, Include):
-            yield from _flatten(entry.children, (*pieces, entry.piece), is_conditional)
-        elif isinstance(entry, Endpoint):
-            yield _Flat((*pieces, entry.piece), entry, is_conditional)
+            again = repeated or budget.seen_before(entry)
+            pending.append((iter(entry.children), (*prefix, entry.piece), is_conditional, again))
+            continue
+        if repeated and not budget.spend():
+            return
+        if isinstance(entry, Endpoint):
+            yield _Flat((*prefix, entry.piece), entry, is_conditional)
         else:
-            yield _Flat(pieces, entry, is_conditional)
+            yield _Flat(prefix, entry, is_conditional)
 
 
 def _regex_alternatives(piece: Piece, regex: str) -> list[Skeleton]:

@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 
 from pythograph.routes.class_body import (
     NAMESPACE_WRITES,
+    class_scope_reads,
     irregular_names,
     scope_declarations,
     statement_irregular_names,
@@ -259,6 +260,8 @@ class ClassInfo:
             None, 외부 클래스를 분석하면 빈 튜플). 속성 조회 순서를 따지는 호출자가 사슬을 다시 펴지 않도록 남긴다. 위
             결과를 만든 부산물이라 비교에 넣지 않는다.
         order_known: 사슬 순서를 C3 선형화로 정했는지(병합에 실패한 모순 계층이면 False, 속성은 모두 모른다).
+        bound: 사슬에서 지금까지 본 프로젝트 클래스가 본문에서 묶은 이름. 속성 조회는 사슬에서 이름을 처음 묶은
+            클래스에서 멈추므로, 뒤 클래스의 `@action`은 앞 클래스가 같은 이름을 묶었으면 보이지 않는다.
     """
 
     symbol: ProjectSymbol | ExternalSymbol
@@ -269,6 +272,7 @@ class ClassInfo:
     unknown_bases: bool = False
     chain: tuple[_Entry, ...] = field(default=(), compare=False)
     order_known: bool = field(default=True, compare=False)
+    bound: set[str] = field(default_factory=set, compare=False)
 
 
 def framework_class(dotted: str) -> _FrameworkClass | None:
@@ -735,18 +739,45 @@ def _add_project(symbols: SymbolTable, info: ClassInfo, symbol: ProjectSymbol, s
     """
     node = symbol.node
     assert isinstance(node, ast.ClassDef)
+    final = _final_functions(node)
     for statement in node.body:
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
             info.names.add(statement.name)
-            action = _action_info(symbols, symbol, statement)
-            if action is not None and all(existing.name != action.name for existing in info.actions):
-                info.actions.append(action)
+            # 클래스 사전에 남는 정의만 action이다: 사슬의 앞 클래스가 같은 이름을 묶었거나(일반 메서드·새 action·대입)
+            # 같은 본문의 뒤 문장이 다시 묶었으면 이 정의는 속성 조회에 보이지 않는다.
+            if statement.name not in info.bound and final.get(statement.name) is statement:
+                action = _action_info(symbols, symbol, statement)
+                if action is not None:
+                    info.actions.append(action)
             _merge_mapping(symbols, info, symbol, statement)
         for name, _ in _class_assignments(statement):
             info.names.add(name)
+    values = class_body_values(node)
     if NAMESPACE_WRITES not in info.attributes:
-        for name, value in class_body_values(node).items():
+        for name, value in values.items():
             info.attributes.setdefault(name, (symbol.path, None if shadowed else value))
+    info.bound.update(values)
+
+
+def _final_functions(node: ast.ClassDef) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    """클래스 본문이 끝났을 때 이름에 남아 있는 맨 위 함수 정의를 구한다.
+
+    같은 이름을 뒤 문장이 대입·`del`·다른 정의로 다시 묶으면 앞 정의는 클래스 사전에 남지 않는다.
+
+    Args:
+        node: 클래스 정의.
+
+    Returns:
+        이름 → 마지막 묶음인 함수 정의.
+    """
+    final: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for statement in node.body:
+        rebound = {name for name, _ in _class_assignments(statement)} | statement_irregular_names(statement)
+        for name in rebound:
+            final.pop(name, None)
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            final[statement.name] = statement
+    return final
 
 
 def class_body_values(node: ast.ClassDef) -> Mapping[str, ast.expr | None]:
@@ -760,6 +791,9 @@ def class_body_values(node: ast.ClassDef) -> Mapping[str, ast.expr | None]:
     결과를 붙잡아 뒤에 쓸 수 있으므로 모든 이름이 None이고 `NAMESPACE_WRITES` 키도 넣는다(어떤 이름이든 모른다). 값 식이
     본문이 묶는 이름을 읽으면(`P = "…"; regex = P`) 클래스 사전의 그 이름이 모듈 이름을 가리므로 모듈 수준에서 평가하는
     상수 평가기가 다른 값을 읽을 수 있어 None이다.
+
+    리스트·사전처럼 변경 가능한 값을 묶은 이름을 본문이 다시 읽으면(`http_method_names.remove("post")`, 첨자 대입,
+    별칭, 함수 인자) 제자리 변경으로 최종 값이 달라질 수 있어 None이다(`class_scope_reads`).
 
     결과는 클래스 정의마다 기억하므로 고치지 않는다.
 
@@ -797,10 +831,15 @@ def _body_values(node: ast.ClassDef) -> dict[str, ast.expr | None]:
     for name in scope_declarations(node):
         values[name] = None
     bound = frozenset(values)
+    reads = class_scope_reads(node)
     for name, expression in values.items():
-        if expression is not None and any(
-            isinstance(item, ast.Name) and item.id in bound for item in ast.walk(expression)
-        ):
+        if expression is None:
+            continue
+        if any(isinstance(item, ast.Name) and item.id in bound for item in ast.walk(expression)):
+            values[name] = None
+        elif name in reads and not isinstance(expression, ast.Constant):
+            # 변경 가능한 값을 본문이 다시 읽으면(`names.remove("post")`, `alias = names`) 적힌 리터럴은 최종 값이
+            # 아니다.
             values[name] = None
     return values
 
@@ -866,9 +905,14 @@ def _read_action(
     """
     keywords = {keyword.arg: keyword.value for keyword in (call.keywords if call else []) if keyword.arg}
     complete = call is not None and not call.args and all(keyword.arg for keyword in call.keywords)
+    # 그 밖의 키워드는 라우터가 `as_view(**initkwargs)`로 넘긴다. `http_method_names`가 있으면 허용 동사가 달라진다.
+    complete = complete and "http_method_names" not in keywords
     detail = literal_value(keywords.get("detail"))
     methods_value = literal_value(keywords.get("methods")) if "methods" in keywords else ["get"]
     url_path_value = literal_value(keywords.get("url_path")) if "url_path" in keywords else function.name
+    if url_path_value is None or url_path_value == "":
+        # `func.url_path = url_path if url_path else func.__name__`: 빈 문자열·None은 함수 이름이다.
+        url_path_value = function.name
     if not isinstance(detail, bool):
         complete = False
     methods: dict[str, str] = {}
@@ -892,7 +936,10 @@ def _read_action(
 def _merge_mapping(
     symbols: SymbolTable, info: ClassInfo, owner: ProjectSymbol, function: ast.FunctionDef | ast.AsyncFunctionDef
 ) -> None:
-    """`@<action>.mapping.<method>` 장식자로 추가한 동사를 해당 action에 더한다.
+    """`@<action>.mapping.<method>` 장식자로 추가한 동사를 같은 클래스 본문의 해당 action에 더한다.
+
+    mapping은 장식한 action 함수 객체에 붙는다. 자식 클래스가 같은 이름을 일반 메서드나 새 `@action`으로 덮으면 부모의
+    action과 그 mapping은 함께 가려진다.
 
     Args:
         symbols: 이름 해석기.
@@ -900,7 +947,7 @@ def _merge_mapping(
         owner: 정의한 클래스.
         function: 메서드 정의.
     """
-    del symbols, owner
+    del symbols
     for decorator in function.decorator_list:
         if (
             isinstance(decorator, ast.Attribute)
@@ -910,7 +957,8 @@ def _merge_mapping(
         ):
             action_name = decorator.value.value.id
             for action in info.actions:
-                if action.name == action_name:
+                # 장식자의 이름은 같은 본문의 action 함수다. 이름만 같은 자식 클래스의 새 action에 더하지 않는다.
+                if action.name == action_name and action.owner == owner:
                     action.methods[decorator.attr.lower()] = function.name
 
 

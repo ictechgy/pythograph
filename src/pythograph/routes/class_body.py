@@ -72,6 +72,37 @@ def statement_irregular_names(statement: ast.stmt) -> frozenset[str]:
     return frozenset(found)
 
 
+def class_scope_reads(node: ast.ClassDef) -> frozenset[str]:
+    """클래스 본문 범위에서 읽는 이름을 모은다(장식자·기본값·내포 식의 첫 반복 대상 포함, 메서드 본문 제외).
+
+    본문이 리스트·사전 같은 변경 가능한 값을 묶은 뒤 그 이름을 다시 읽으면(`http_method_names.remove("post")`,
+    `methods[0] = "PUT"`, `alias = methods`, `helper(methods)`) 처음 적은 리터럴이 클래스 사전에 남는 값이라고 증명하지
+    못한다. 어떤 읽기가 값을 바꾸는지 가리지 않고 읽기 자체를 신호로 쓴다(넓게 잡는다).
+
+    Args:
+        node: 클래스 정의.
+
+    Returns:
+        이름 집합.
+    """
+    found: set[str] = set()
+    pending: list[ast.AST] = list(node.body)
+    while pending:
+        current = pending.pop()
+        if isinstance(current, ast.Name):
+            if isinstance(current.ctx, ast.Load):
+                found.add(current.id)
+        elif isinstance(current, _DEFINITIONS):
+            pending.extend(_outer_parts(current))
+        elif isinstance(current, ast.Lambda):
+            pending.extend(_defaults(current.args))
+        elif isinstance(current, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            pending.append(current.generators[0].iter)
+        else:
+            pending.extend(ast.iter_child_nodes(current))
+    return frozenset(found)
+
+
 def scope_declarations(node: ast.ClassDef) -> frozenset[str]:
     """본문이 `global`·`nonlocal`로 선언한 이름을 모은다. 그 이름의 묶음은 선언 위치와 무관하게 클래스 사전이 아니라
     바깥 범위에 간다. 안쪽 함수·클래스·람다·내포 식의 선언은 그 범위의 것이라 보지 않는다.

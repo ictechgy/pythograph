@@ -38,6 +38,7 @@ from types import EllipsisType
 from pythograph.routes.class_body import (
     NAMESPACE_WRITES,
     calls_super_hook,
+    class_scope_reads,
     irregular_names,
     returns_class_decorator,
     returns_its_argument,
@@ -442,6 +443,10 @@ class ClassViewMethods:
         expr = own_assignment(node, "methods")
         if expr is None:
             return False, None
+        if not isinstance(expr, ast.Constant) and "methods" in class_scope_reads(node):
+            # `methods = ["GET", "POST"]` 뒤 `methods.remove("POST")`처럼 본문이 목록을 다시 읽으면 적힌 값이 최종 값이
+            # 아닐 수 있다.
+            return True, ...
         declared = literal_value(expr)
         if declared is None:
             return True, None

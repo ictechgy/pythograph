@@ -79,11 +79,12 @@ class DrfRouterBuilder(RouterBuilder):
         entries: list[Entry] = []
         for prefix, module, viewset, location in router.registrations:
             entries.extend(self._registration(router, prefix, module, viewset, location, conditional))
-        if router.kind == "default":
+        if router.kind == "default" and router.include_root_view:
             binding = DrfBinding(router.location.path, None, (("get", "get"),), API_ROOT_VIEW)
             entries.append(
                 Endpoint(Piece("route", "", True), router.location.path, None, router.location, conditional, binding)
             )
+        if router.kind == "default" and router.include_format_suffixes:
             entries = self._apply_suffix(entries, None)
         return entries
 
@@ -295,6 +296,8 @@ class DrfRouterBuilder(RouterBuilder):
     ) -> list[Entry]:
         """`apply_suffix_patterns`: 각 endpoint 뒤에 형식 접미사 변형을 더한다(include는 안쪽에 적용).
 
+        풀지 못한 등록(불투명 항목)만 든 include는 prefix를 떼고 불투명 항목을 부모 자리에 둔다.
+
         Args:
             entries: 패턴 목록.
             allowed: 허용 접미사 목록(None이면 `[a-z0-9]+`).
@@ -306,6 +309,13 @@ class DrfRouterBuilder(RouterBuilder):
         regex_suffix, converter = self._suffix_forms(allowed)
         result: list[Entry] = []
         for entry in entries:
+            if isinstance(entry, Include) and all(isinstance(child, Opaque) for child in entry.children):
+                # 풀지 못한 등록을 prefix 아래에 둔 항목이다. 형식 접미사 변형(`/notes.json`)은 그 prefix 세그먼트
+                # (`/notes/`) 밖이므로 범위를 부모 경로로 넓힌다(좁은 범위는 정상 요청을 공백 밖에 둔다).
+                result.extend(
+                    replace(child, conditional=child.conditional or entry.conditional) for child in entry.children
+                )
+                continue
             if isinstance(entry, Include):
                 result.append(
                     replace(entry, children=tuple(self._apply_suffix(list(entry.children), allowed, suffix_required)))

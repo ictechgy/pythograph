@@ -971,7 +971,9 @@ def test_drf_router_modes(make_project: Callable[[dict[str, str]], Path]) -> Non
     assert ("ANY", "/req/", False, "site_pkg/views.py#plain") not in rows
     assert facts_for(document, "/p/notes/{}/")[0]["paramConstraints"] == [{"kind": "int", "segment": 2}]
     scopes = [scope.get("templatePrefixes") for scope in document["limitationScopes"]]  # type: ignore[union-attr]
-    assert ["/b/mystery"] in scopes
+    # `DefaultRouter`의 풀지 못한 등록은 형식 접미사 경로(`/b/mystery.json`)도 내므로 범위가 등록 prefix가 아니라 부모
+    # 경로다(`/b/mystery`로 좁히면 접미사 요청이 범위 밖에 놓인다).
+    assert ["/b"] in scopes and ["/b/mystery"] not in scopes
     assert any("options that are not modeled" in text for text in document["limitations"])  # type: ignore[union-attr]
 
 
@@ -1561,7 +1563,9 @@ def test_methods_outside_the_contract_are_not_emitted(make_project: Callable[[di
         "declarations for those methods were not emitted"
     )
     templates = [scope.get("templates") for sentence, scope in scoped_limitations(document) if sentence == message]
-    assert templates == [["/api/notes/flush/"], ["/cache/"], ["/fn/"], ["/only/"], ["/things/{}/"]]
+    # DRF viewset의 `purge` 연결(`/things/{}/`, `/api/notes/flush/`)은 기본 `http_method_names`에 없어 `dispatch`가
+    # 405로 거부하므로 받는 동사가 아니다. Django `View`와 `require_http_methods`는 적은 대로 받는다.
+    assert templates == [["/cache/"], ["/fn/"], ["/only/"]]
 
 
 def test_expansion_cap_uses_the_capped_prefix(make_project: Callable[[dict[str, str]], Path]) -> None:
