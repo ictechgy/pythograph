@@ -281,7 +281,8 @@ tsograph는 기본이 `bound`지만 pythograph는 `direct`를 유지한다. [DOG
 - **정점이 아닌 root**(root-not-found): 원문을 `id`에 두고 `symbol`·`unresolvedCalls`를 생략하며 `truncated: true`,
   `truncationReasons`의 `root-not-found`, `root-not-found:` 한계를 싣는다. 나머지 root로 순회한 문서를 쓰고 64로 끝난다(표준 오류에는
   수만 쓴다). 제어 문자·빈 id, 10,000개 초과, 읽지 못하는 `--roots-from`은 문서 없는 64다.
-- `--roots-from <file|->`: JSON 문자열 배열 또는 bridge-facts 문서(사실의 `symbol.usr`), `-`는 표준 입력, 16 MiB까지.
+- `--roots-from <file|->`: JSON 문자열 배열 또는 bridge-facts 문서(사실의 `symbol.usr`), `-`는 표준 입력, 16 MiB까지(UTF-8 바이트로
+  잰다. 표준 입력도 바이트로 읽고 UTF-8로 엄격하게 푼다).
   파일은 일반 파일과 파이프(셸 프로세스 치환 `<(…)`)만 읽는다(마지막 심볼릭 링크는 따라간다). 디렉터리·장치는 내용을 읽지 않고
   64다. 쓰는 쪽이 없는 FIFO는 기다리지 않고 빈 입력(64)으로 읽는다.
 - `revision`: `--revision`, 없으면 프로젝트 루트 git의 HEAD — 작업 트리가 깨끗할 때만(추적하지 않는 파일도 더럽다). git은 프로젝트
@@ -311,6 +312,13 @@ tsograph는 기본이 `bound`지만 pythograph는 `direct`를 유지한다. [DOG
   - 드라이버 이름에 `=`·제어 문자·UTF-8이 아닌 바이트가 있으면 `-c`로 덮을 수 없어(git은 `-c`를 첫 `=`에서 나눈다) git
     명령을 더 실행하지 않고 같은 접두사의 한계를 단다(이름 원문은 싣지 않는다). `GIT_CONFIG_COUNT` 환경 변수로 넘기는 대안은
     옛 git이 조용히 무시해 드라이버가 실행되므로 쓰지 않는다.
+  - HEAD가 분석한 소스를 가리키지 않을 수 있는 경우도 revision을 싣지 않고 `revision-unverified:` 한계를 단다. git이 찾은
+    저장소 루트(`rev-parse --show-toplevel`)가 프로젝트 루트가 아닌 경우(빈·깨진 `.git` 아래에서 git이 부모 저장소로 올라간다),
+    인덱스 항목에 assume-unchanged·skip-worktree 표시가 있는 경우(status가 그 파일의 변경을 보고하지 않는다. sparse checkout도
+    여기에 든다), 분석한 파이썬 파일이 인덱스에 없는 경우(`.gitignore`가 가린 생성 파일은 status에 나오지 않는다), git 출력이
+    64 MiB를 넘은 경우다. 인덱스 목록은 통째로 나누지 않고 항목 하나씩 훑는다.
+  - 모든 git 호출에 `GIT_NO_REPLACE_OBJECTS=1`(대체 참조 `git replace`를 따르지 않는다)과 `GIT_ALLOW_PROTOCOL=""`·
+    `-c protocol.allow=never`(어떤 전송도 시작하지 않는다)를 준다.
   - git이 없거나, promisor 저장소가 아닌데 git이 실패했거나, 더러운 트리는 지금처럼 한계 없이 revision만 생략한다(isthmus가
     `analysis-revision-unknown`으로 드러낸다). 나머지 설정(`core.worktree` 등)은 git이 무엇을 보고할지를 정하고 위에서 막은
     경로 밖의 설정은 그대로 믿으므로, 신뢰하지 않는 `.git`이면 `--revision`을 준다.

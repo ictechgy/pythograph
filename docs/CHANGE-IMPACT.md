@@ -5,9 +5,10 @@ pythograph change-impact --project . --base HEAD~1 --head HEAD > change.json
 pythograph change-impact --project . --base HEAD --max-depth 8 --max-reached 500 > working-change.json
 ```
 
-`--project`는 Git 저장소 루트다. `--head`가 없으면 base와 작업 트리의 추적 파일·비무시 미추적 파일을 비교한다.
+`--project`는 Git 저장소 루트다(git이 찾은 저장소 루트가 `--project`가 아니면 — 빈·깨진 `.git` 아래에서 부모 저장소로 올라간 경우 — 입력 오류 2다). `--head`가 없으면 base와 작업 트리의 추적 파일·비무시 미추적 파일을 비교한다.
 두 시점의 파일 바이트를 별도 임시 디렉터리에 고정하고 AST와 기존 순회 엔진으로 각각 분석한다. 삭제·rename의 과거
-호출자는 before에 보존한다. 같은 바이트의 유일한 삭제/추가 파일은 rename 후보로 표시한다. 줄바꿈 차이도 변경이다.
+호출자는 before에 보존한다. 같은 바이트의 유일한 삭제/추가 파일은 rename 후보로 표시한다(같은 내용의 삭제 하나와 추가
+하나가 짝일 때만. 같은 내용이 여럿이면 표시하지 않는다). 줄바꿈 차이도 변경이다.
 두 시점의 간선을 섞은 경로를 만들지 않는다. 대상 프로젝트를 import하거나 실행하지 않는다.
 
 `pythograph-change-impact` v1에는 before/after 입력의 실제 SHA-256, source revision, seed 이유, 미매핑 파일,
@@ -33,11 +34,11 @@ serializer/permission callback은 일부 누락될 수 있다. 선언 없는 설
 읽어 `git hash-object --no-filters`와 같은 id를 구한다(합산 4 GiB, `limits.hashBytes`). 초과는 부분 분석 없이 코드 2다.
 그래서 `input.files`는 바이트를 캡처한 분석 파일 수만 세고, `input.contentDigest`는 분석 파일의 바이트와 나머지 파일의
 경로·blob id를 함께 해시한다 — 0.3.1과 같은 입력이어도 digest 값이 달라지므로 버전이 다른 실행의 digest를 비교하지 않는다.
-보고서 상한은 16 Mi 문자다.
+보고서 상한은 16 Mi 문자(isthmus와 같은 UTF-16 코드 단위)다.
 `cost`는 준비와 전체 분석 시간을 포함한다. `--generated-at <timestamp>`는 두 순회 문서의 `generatedAt`을 고정하므로 같은
 입력이면 `cost` 밖의 출력이 같다(`cost`는 실측 밀리초라 실행마다 다르다). `--max-depth`·`--max-reached`는 `reach`·`impact`와
 같은 정수 문법이다(`1_0`·공백·부호·앞자리 0은 사용법 오류 64). ignored 파일, symlink, submodule은 포함하지 않는다. 작업 트리는 두 번
-읽은 내용이 같을 때만 분석하지만 파일 시스템 원자적 snapshot은 아니다. 분석 후 새 편집은 재분석해야 한다.
+읽은 내용과 누락 목록(`input.omissions`)이 모두 같을 때만 분석하지만 파일 시스템 원자적 snapshot은 아니다. 분석 후 새 편집은 재분석해야 한다.
 작은 fixture 결과를 전체 앱의 정확도나 실제 실패 예측으로 일반화하지 않는다.
 
 이 선택은 일반 `graph --project`의 파일 순회와 다르다. 일반 순회는 Git ignore를 적용하지 않지만, 변경 분석은
@@ -47,8 +48,11 @@ Git이 고른 캡처 안에서만 사실을 계산한다. 의도적으로 선택
 보장이 아니다. 해당 소스도 검토하려면 Git 추적 입력에 포함하거나 일반 `graph` 결과를 함께 검토한다. 두 내부 순회를
 보고서의 `scope`·입력 출처·전체 한계와 분리해 런타임 완전성 증거로 소비하지 않는다.
 
-`input.omissions`는 빠진 경로·종류(`symlink`, `submodule`, `directory`, `non-regular`, 실제 삭제인 `missing`)와
-`sourceMayBeHidden`을 보존한다. 링크 대상은 조회하지 않는다. 소스를 가릴 수 있는 누락은 새 임시 디렉터리의 스캔과
+`input.omissions`는 빠진 경로·종류(`symlink`, `submodule`, `directory`, `non-regular`, 실제 삭제인 `missing`, Windows에서
+열 수 없는 이름인 `unsupported-path`)와 `sourceMayBeHidden`을 보존한다. `aux.py`·`con.py`·`a:b.md` 같은 이름은 POSIX에서
+정상 파일이라 그대로 캡처하고, Windows에서만 그 파일을 `unsupported-path` 누락으로 남긴다(실행 전체를 실패시키지 않는다).
+건너뛰기 이름(`build`·`dist`·`env`·`venv`)의 디렉터리도 일반 그래프와 같이 `__init__.py`가 있고 `pyvenv.cfg`가 없으면 실제
+패키지로 보아, 그 안의 링크·서브모듈은 소스를 가릴 수 있는 누락이다. 링크 대상은 조회하지 않는다. 소스를 가릴 수 있는 누락은 새 임시 디렉터리의 스캔과
 별도로 원래 프로그램의 불확실성으로 전달하므로, 모듈 수준 호출을 닫힌 전체 프로그램의 `bound` 사실로 승격하지 않는다.
 확인한 직접 호출과 함수 내부의 닫힌 지역 흐름은 유지하며 문서 링크만 빠진 경우 정상 `bound`를 일괄 제거하지 않는다.
 실제 파일 순회의 링크·오류 개수는 위조하지 않는다. 정상 Git 삭제는 미확인 외부 소스와 구분한다.

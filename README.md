@@ -105,7 +105,7 @@ Writes a bridge-facts v1 document to stdout: `platform: "python"`, `target: "htt
   [Decisions](#decisions)).
 - `--generated-at`: a fixed `generatedAt` for byte-identical output.
 - Exit codes: `0` success (zero facts is still success, not proof of completeness), `2` unreadable project,
-  more than 100,000 facts, output over 16 Mi characters, or an internal error (the message states the cause
+  more than 100,000 facts, output over 16 Mi characters (UTF-16 code units, as isthmus counts them), or an internal error (the message states the cause
   and a fix, never source text or absolute paths), `64` usage error. `1` is reserved. The document goes straight to
   the file under standard output, so output that cannot be written completely (a reader that closed the pipe, a
   full disk or file size limit, a non-blocking pipe) is `2` also with `python -u` or `PYTHONUNBUFFERED`.
@@ -424,7 +424,9 @@ strings as `symbol.usr` in `routes` and `schema`. The full rules are in [docs/GR
   command exits `64`. `revision` is `--revision` or git `HEAD` when the work tree is clean (omitted, with a
   `revision-unverified:` limitation in the snapshot and the traversal documents, when a clean tree cannot be checked
   without running the repository's git configuration: a work tree with submodules, or a partial clone that lacks
-  objects the check reads, see [Security](#security));
+  objects the check reads, and when `HEAD` may not be the analyzed source: index entries marked assume-unchanged or
+  skip-worktree, analyzed Python files that git does not track, or a `.git` that resolves to another repository, see
+  [Security](#security));
   `graphRevision` is a SHA-256 of the graph content.
 
 ## Validation
@@ -489,7 +491,7 @@ documents as input errors. `--dispatch specificity` remains for those older rele
 
 Source reads request at most 4 MiB plus one overflow byte and allocate only for the content that is there (the file's
 size, or 64 KiB pieces for pipes and text input), never the whole cap up front; `--wrappers` (4 MiB cap) and
-`--roots-from` (16 MiB cap) read the same way. Directory enumeration consumes at most 200,000 entries plus one overflow
+`--roots-from` (16 MiB cap, counted in UTF-8 bytes) read the same way. Directory enumeration consumes at most 200,000 entries plus one overflow
 entry, with a maximum depth of 64. An oversized directory is omitted as a whole rather than selecting an arbitrary
 filesystem-order subset; files from previously completed directories remain available. Unreadable directory
 entries are counted in limitations for routes, schema, and graph output, and prevent closed-world `bound` proofs that
@@ -673,7 +675,8 @@ sandbox against concurrent changes to the filesystem. The analyzed Python code i
 pythograph starts one external program: `git`, at the project root. `graph`, `reach`, and `impact` run it to read the
 `revision` when `--revision` is not given and the project root has `.git` (`git config`, `git ls-files`, `git status`,
 and `git rev-parse`). `change-impact` runs it to capture the compared sources: `git rev-parse` on the `--base` and
-`--head` you give (with `--end-of-options`), `git ls-tree` and one `git cat-file --batch` for a commit, and
+`--head` you give (with `--end-of-options`), `git rev-parse --show-toplevel` to check that `--project` is the
+repository root, `git ls-tree` and one `git cat-file --batch` for a commit, and
 `git ls-files --cached --others --exclude-standard` and `git rev-parse --show-object-format` for the working tree,
 each preceded by the same `git config` listing. It runs the first `git` in an absolute `PATH` entry and skips one that
 lives inside the project or directly in the current directory. A `.git` directory that arrives with an archive or a
@@ -695,6 +698,10 @@ ways it knows these git calls can reach such commands:
   (`GIT_OPTIONAL_LOCKS=0`, so the index is never rewritten). pythograph runs no `git diff` or `git log`.
 - It never starts git inside a submodule: `git status` runs with `--ignore-submodules=all`, and does not run at all
   when the index has a submodule.
+- It never lets git start a transport or follow replacement objects: every call sets `GIT_ALLOW_PROTOCOL=""`,
+  `-c protocol.allow=never`, and `GIT_NO_REPLACE_OBJECTS=1` (a `refs/replace/` entry cannot swap the content git
+  reports for a commit or a file).
+- It reads at most 64 MiB of output from one git command while reading `revision`, and stops git past that.
 - When these settings cannot be listed, or a driver name contains `=`, a control character, or bytes that are not
   UTF-8 (git's `-c` splits at the first `=`, so such a driver cannot be overridden), no other git command runs.
 
@@ -711,6 +718,12 @@ What this changes:
 - A partial clone is read only from the objects it already has. When git needs a missing object to check the work
   tree, or is older than 2.45, no `revision` is recorded and the same `revision-unverified:` limitation says why. A
   partial clone that has every object the check reads keeps its `revision` with git 2.45 or later.
+- No automatic `revision` is recorded, and a `revision-unverified:` limitation says why, when `HEAD` may not be the
+  analyzed source: git resolved a repository whose root is not the project directory (an empty or broken `.git`
+  makes git climb to a parent repository), an index entry is marked assume-unchanged or skip-worktree (`git status`
+  does not report changes to those files, so a sparse checkout gets no automatic `revision`), an analyzed Python
+  file is not tracked (for example a generated file hidden by `.gitignore`), or a git command wrote more than
+  64 MiB. `change-impact` rejects a `--project` that is not the repository root.
 - The rest of the git configuration still decides what git reports (for example `core.worktree`), and pythograph
   trusts every setting outside the paths above, so an automatic `revision` is only as trustworthy as the `.git`
   directory. For a tree whose `.git` you do not trust, pass `--revision <id>`: git then does not run at all.

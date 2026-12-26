@@ -6,6 +6,49 @@
 
 ### Fixed
 
+- 이름을 철자만으로 모듈 전역 값에 묶던 상수 평가기·호출 그래프 해석기가 렉시컬 범위를 따른다. 람다 매개변수·컴프리헨션
+  변수·함수 매개변수·지역 대입이 가린 이름은 모듈 상수·클라이언트·정의로 확정하지 않고, `global`·`nonlocal`로 다시 쓰이거나
+  `m.fn = other`·`C.meth = other`·`setattr(...)`로 바뀐 정의는 원래 대상의 `direct` 간선이 되지 않는다. 해제된 임시 식
+  노드의 `id()`가 재사용되어 다른 식의 메모 값이 섞이던 문제도 고쳤다(메모에 노드를 함께 붙잡는다).
+- client: `"{²}".format(...)`가 `int()` 오류로 끝나던 문제를 고쳤다(ASCII 숫자만 위치 인덱스이고, 자동·수동 번호를 섞은
+  템플릿은 풀지 않는다). 여러 대상으로 다시 묶인 import 이름(`get as go` 뒤 `post as go`)은 동사를 고르지 않고, 모듈 수준
+  클라이언트는 문자열 상수와 같은 유일성 증명을 지나야 한다. 클래스 본문의 조건부 대입·`+=`·튜플 대입·`setattr`·데이터
+  클래스 필드는 상수의 유일성을 깬다. 생성 뒤 바꾸거나 다른 함수로 넘긴 `urllib.request.Request`는 URL·동사를 모르는 값으로
+  둔다. aiohttp 버전 하한은 의존성 선언에서만 읽는다(주석·`description`의 `aiohttp>=3.12`는 근거가 아니다).
+  `http-wrappers`는 불리언 `version`·null `index`를 거부하고 v2 파일과 go·rust 항목을 받으며, 선언한 모양(클래스의
+  메서드·모듈 함수)이 아닌 대상과 바꿔 끼운 래퍼 이름에는 적용하지 않는다.
+- routes(DRF): 라우터 등록과 수동 `ViewSet.as_view({...})`가 연결한 동사와 `http_method_names`의 교집합만 낸다(DRF는 목록
+  밖 동사를 405로 거부한다). `@action`은 클래스 사전에 남는 정의만 보아 자식의 메서드·대입이 부모 action을 가리고,
+  `url_path=""`는 함수 이름이다. HEAD는 같은 연결에 GET이 있을 때만 줄이고 직접 정의한 `options`는 선언으로 남긴다.
+  `DefaultRouter`의 풀지 못한 등록은 형식 접미사 요청까지 덮는 스코프를 단다.
+- routes(Django URLconf): 이름 대입으로 같은 목록을 가리키는 별칭의 변경을 반영하고, 모델링하지 않은 변경(슬라이스 대입·
+  `del`·`match`·`try*`·반복문 재대입·모르는 함수로의 전달·전역을 쓰는 헬퍼)은 조용히 넘기지 않고 불투명 항목과
+  `route-coverage:`로 남긴다. `i18n_patterns(*목록)`을 읽고, `SimpleRouter(**kwargs)`·제3 모듈이 등록한 공유 라우터는 모르는
+  라우터다. 같은 하위 목록을 반복해 펴는 다이아몬드 include에 펼침 예산을 두어, 깊이 22(400만 경로)에서 90초 넘게 돌던
+  입력이 한계와 함께 1초 안에 끝난다.
+- routes(Flask): `strict_slashes`·`merge_slashes`·사용자 변환기를 규칙을 URL 맵에 넣는 시점(앱 규칙은 규칙을 단 문장,
+  블루프린트 규칙은 `register_blueprint` 문장)의 값으로 읽는다. 뒤에 바꾼 설정이 앞서 단 규칙에 닿지 않는다. 함수 안에서 같은
+  이름에 다시 만든 `Flask`·`Blueprint`를 생성 호출마다 따로 두어 앞 객체의 접두사를 덮지 않는다. `**options`로 넘긴
+  `methods`·`strict_slashes`·`url_prefix`·정적 경로를 기본값으로 두지 않고, 풀지 못한 `register_blueprint` 인자를
+  `route-coverage:`로 남긴다. 주석 대입(`app: Flask = Flask(__name__)`)의 앱을 읽고, `Cls.as_view(...)`의 클래스 식을 등록
+  문장의 범위에서 풀며, 장식자가 감싼 변환기 `__init__`·`__new__`는 `regex`를 바꿀 수 있다고 본다.
+- persistence: 함수의 지역 이름 수집이 중첩 함수·클래스 안으로 내려가지 않아 안쪽 함수의 `SQL = …`이 바깥 실행문의 SQL로
+  귀속되지 않는다. 람다 매개변수와 클로저 이름이 철자가 같은 모듈 SQL 상수·모델을 가린다. 물려받은 SQLAlchemy
+  `__table_args__`의 스키마 식은 그것을 선언한 믹스인·추상 부모의 모듈에서 읽고, `Column(PK_NAME, Integer)`의 상수 이름을
+  컬럼 이름으로 읽는다. 조건 블록·`+=`·`del`이 건드리는 `__tablename__`·`__table__`·`__table_args__`·Django `Meta` 옵션과
+  조건부로 정의하거나 다시 묶은 `class Meta`는 모르는 값이다(본문에 `class Meta`가 둘이면 마지막 것). 믹스인·`Meta` 조회를
+  (클래스, 깊이)마다 기억해 다이아몬드 상속에서 경로 수만큼 되풀이하지 않는다.
+- change-impact: 건너뛰기 이름(`build`·`dist`·`env`·`venv`)의 디렉터리도 `__init__.py`가 있고 `pyvenv.cfg`가 없는 실제
+  패키지면 그 안의 링크·서브모듈을 소스를 가릴 수 있는 누락으로 분류한다(일반 그래프와 같은 판정). 작업 트리 재확인에서
+  내용 해시와 함께 누락 목록도 비교한다. rename 후보는 같은 내용의 삭제 하나와 추가 하나가 짝일 때만 표시하고 행 수에
+  선형으로 찾는다. `aux.py`·`con.py`·`a:b.md` 같은 POSIX 파일 이름을 그대로 캡처한다(Windows에서는 그 파일만
+  `unsupported-path` 누락). git이 찾은 저장소 루트가 `--project`가 아니면(빈·깨진 `.git`) 거부한다.
+- revision: git이 찾은 저장소 루트가 프로젝트 루트가 아니거나, 인덱스 항목에 assume-unchanged·skip-worktree 표시가 있거나,
+  분석한 파이썬 파일이 인덱스에 없으면(무시된 생성 파일) `revision`을 싣지 않고 `revision-unverified:`로 알린다. git
+  출력은 64 MiB 상한 안에서 읽고, 모든 git 호출에 `GIT_NO_REPLACE_OBJECTS=1`·`GIT_ALLOW_PROTOCOL=""`·
+  `-c protocol.allow=never`를 준다.
+- 상한: `--roots-from` 입력 상한(16 MiB)을 UTF-8 바이트로, 출력 문서 상한(16 Mi)을 isthmus와 같은 UTF-16 코드 단위로
+  잰다. BMP 밖 문자가 많은 문서가 문자 수로는 상한 안인데 isthmus에서 거부되던 차이를 없앴다.
 - 같은 점 경로를 다시 정의한 함수·메서드·클래스(property setter, `@overload` 스텁 뒤 구현, `singledispatch`의
   `@f.register def _`, 모듈·클래스·함수 안 조건부 정의)는 첫 정의 본문만 훑어 뒤 정의의 호출 간선이 한계 없이 사라졌다.
   이제 모든 정의의 본문·장식자·이름 묶음을 한 정점에 모은다. `typing`·`typing_extensions`의 `@overload` 스텁만(모듈 import로

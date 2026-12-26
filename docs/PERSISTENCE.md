@@ -48,6 +48,15 @@ pythograph schema --project <root> [--include-tests] [--settings <module>] [--ge
 다시 묶은 이름이 가리키는 `MetaData`·declarative 기반·`SQLAlchemy()` 객체의 스키마 인자(`MetaData(schema=…)`)는 아직
 이 판정을 거치지 않는다.
 
+범위: 이름은 그 이름을 쓰는 범위에서 푼다. 함수의 지역 이름은 그 함수 본문에서만 모으고 중첩 함수·클래스·람다 안의
+대입(`def inner(): SQL = …`)은 바깥 실행문의 값이 아니다. 람다 매개변수와 바깥 함수의 매개변수·지역 이름(클로저)은 철자가
+같은 모듈 SQL 상수·모듈 모델을 가리고, 가려진 이름은 값을 모르는 묶음이다(SQL 인자는 읽지 못한 인자, 모델은 풀지 못한
+엔터티).
+
+클래스 본문: 조건 블록 안 대입·`+=`·`del`이 건드리는 `__tablename__`·`__table__`·`__table_args__`와 Django `Meta` 옵션은
+모르는 값이다(dynamic 사실). 조건부로 정의하거나 다시 묶은 `class Meta`는 옵션 전체를 모르고, 본문에 `class Meta`가 둘이면
+파이썬처럼 마지막 것을 쓴다.
+
 ## Django
 
 ### 이름 규칙
@@ -117,8 +126,8 @@ dynamic이고 `django-app-label-unresolved:`로 센다. 명시 `db_table`은 라
 |---|---|
 | Declarative 기반: `DeclarativeBase`·`DeclarativeBaseNoMeta` 하위 클래스, `declarative_base()`, `registry().generate_base()`, Flask-SQLAlchemy `db.Model` | SQLAlchemy `orm/decl_api.py`, Flask-SQLAlchemy `extension.py` `_make_declarative_base` |
 | 테이블 이름: 자기 `__table__`(Core 테이블), 자기 `__tablename__`, 매핑되지 않은 믹스인·추상(`__abstract__`) 클래스의 `__tablename__`. 매핑된 부모의 이름은 물려받지 않고, 이름이 없거나 `__tablename__ = None`이면 단일 테이블 상속으로 부모 테이블을 쓴다(`None`이면 자동 이름도 없다). `@declared_attr` 이름은 dynamic | SQLAlchemy 2.0.54 `orm/decl_base.py` `_ClassScanMapperConfig._scan_attributes`·`_setup_table` |
-| 컬럼: `Column`·`mapped_column`의 첫 위치 문자열 또는 `name=`, 없으면 속성 이름. 값 없는 `x: Mapped[T]`도 컬럼(T가 매핑 클래스·컬렉션이면 관계, 파싱할 수 없거나 너무 깊은 문자열 주석이면 컬럼이 아님). 믹스인 컬럼은 매핑 클래스마다 복사, 단일 테이블 상속 자식 컬럼은 부모 테이블, 조인 상속 부모 컬럼은 부모 테이블에 남는다 | `orm/decl_base.py`, `orm/_orm_constructors.py` `mapped_column` |
-| 스키마: `__table_args__`(사전 또는 끝이 사전인 튜플)의 `schema`, 없으면 기반 `MetaData(schema=)`. Core `Table`은 `schema=`, 없으면 MetaData 스키마(Flask-SQLAlchemy `db.Table`은 `SQLAlchemy(metadata=)`) | `sql/schema.py` `Table`·`MetaData`(스크래치에서 실측) |
+| 컬럼: `Column`·`mapped_column`의 첫 위치 문자열(증명한 상수 이름 `Column(PK_NAME, Integer)` 포함, 타입·타입 별칭이면 이름이 아니다) 또는 `name=`, 없으면 속성 이름. 값 없는 `x: Mapped[T]`도 컬럼(T가 매핑 클래스·컬렉션이면 관계, 파싱할 수 없거나 너무 깊은 문자열 주석이면 컬럼이 아님). 믹스인 컬럼은 매핑 클래스마다 복사, 단일 테이블 상속 자식 컬럼은 부모 테이블, 조인 상속 부모 컬럼은 부모 테이블에 남는다 | `orm/decl_base.py`, `orm/_orm_constructors.py` `mapped_column` |
+| 스키마: `__table_args__`(사전 또는 끝이 사전인 튜플)의 `schema`(물려받은 `__table_args__`의 식은 그것을 선언한 믹스인·추상 부모의 모듈에서 읽는다), 없으면 기반 `MetaData(schema=)`. Core `Table`은 `schema=`, 없으면 MetaData 스키마(Flask-SQLAlchemy `db.Table`은 `SQLAlchemy(metadata=)`) | `sql/schema.py` `Table`·`MetaData`(스크래치에서 실측) |
 | Flask-SQLAlchemy 자동 이름: `camel_to_snake_case(클래스 이름)` = `re.sub(r"((?<=[a-z0-9])[A-Z]\|(?!^)[A-Z](?=[a-z]))", r"_\1", name).lower().lstrip("_")`. 이름이 어디에도 없을 때, 또는 매핑된 부모에만 있을 때 붙인다. 매핑된 부모가 있으면 자기 기본 키 컬럼이 있을 때만 조인 테이블이고 없으면 단일 테이블 상속(부모 테이블) | Flask-SQLAlchemy 3.1.1 `model.py` `camel_to_snake_case`·`should_set_tablename`·`NameMixin.__table_cls__`(3.0.5 동일) |
 | `disable_autonaming=True`거나 `model_class`가 이미 만든 declarative 클래스면 자동 이름이 없다 | `extension.py` `_make_declarative_base` |
 | Flask-SQLAlchemy 2.x는 `([A-Z]+)(?=[a-z0-9])` 규칙이다(`User2FA` → 3.x `user2_fa`, 2.x `user2FA`). 버전을 한 메이저로 선언하지 않으면 두 규칙이 같은 이름만 정적이고 나머지는 dynamic과 `flask-sqlalchemy-naming-unverified:`. 이 정규식은 소문자·숫자가 뒤따르지 않는 대문자 연속에서 이름 길이의 제곱 시간이 들어(`"A"`×32,000이 5초) 1,000자를 넘는 클래스 이름에는 적용하지 않는다(정규식은 그대로 둔다). 2.x가 후보면(2로 선언했거나 한 메이저로 선언하지 않았으면) 그런 클래스의 자동 이름은 dynamic과 `flask-sqlalchemy-naming-unverified:`이고, 3.x만 후보면 선형인 3.x 규칙으로 길이와 관계없이 짓는다 | Flask-SQLAlchemy 2.5.1 `model.py` `camelcase_re`·`camel_to_snake_case` |
