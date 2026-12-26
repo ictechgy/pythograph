@@ -286,24 +286,25 @@ def test_sqlalchemy_mixin_lattice_is_looked_up_once_per_class(
     )
     root = make_project({"requirements.txt": "SQLAlchemy==2.0.30\n", "db.py": source})
     calls = {"value": 0, "columns": 0}
-    find_value = SqlAlchemyCatalog._find_mixin_value
+    linearize = SqlAlchemyCatalog._linearize_mixin
     body = SqlAlchemyCatalog._body
 
-    def counting_value(self: SqlAlchemyCatalog, mixin: object, attribute: str, depth: int) -> object:
+    def counting_value(self: SqlAlchemyCatalog, mixin: object, depth: int) -> object:
         calls["value"] += 1
-        return find_value(self, mixin, attribute, depth)  # type: ignore[arg-type]
+        return linearize(self, mixin, depth)  # type: ignore[arg-type]
 
     def counting_body(self: SqlAlchemyCatalog, symbol: object) -> object:
         calls["columns"] += 1
         return body(self, symbol)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(SqlAlchemyCatalog, "_find_mixin_value", counting_value)
+    monkeypatch.setattr(SqlAlchemyCatalog, "_linearize_mixin", counting_value)
     monkeypatch.setattr(SqlAlchemyCatalog, "_body", counting_body)
     assert ("records", None, "db.py#Record") in static_rows(root)
     classes = [node for node in ast.parse(lattice).body if isinstance(node, ast.ClassDef)]
     edges = len(classes) + sum(len(node.bases) for node in classes)
-    # 조회 속성 둘(`tablename`·`table_args`)과 컬럼 수집이 각각 클래스·기반 간선 수 안에서 끝난다.
-    assert 0 < calls["value"] <= 2 * edges
+    # 선형화는 클래스마다 한 번 계산하고(기억한 결과를 포함해 기반 간선마다 한 번 묻는다), 조회 셋(`tablename`·
+    # `table_args`·컬럼)이 같은 결과를 쓴다.
+    assert 0 < calls["value"] <= 4 * edges
     assert calls["columns"] <= 6 * edges
 
 
@@ -330,3 +331,158 @@ def test_django_meta_lattice_is_looked_up_once_per_class(
     assert ("shop_entry", None, "shop/models.py#Entry") in static_rows(root)
     classes = [node for node in ast.parse(lattice).body if isinstance(node, ast.ClassDef)]
     assert 0 < calls <= 2 * (len(classes) + sum(len(node.bases) for node in classes))
+
+
+def test_nonlocal_write_reaches_the_enclosing_function(make_project: MakeProject) -> None:
+    """중첩 함수의 `nonlocal SQL` 쓰기는 바깥 함수의 `SQL`을 바꾼다. 바깥 실행문은 처음 대입을 확정하지 않는다.
+
+    소문자 SQL을 쓴다(대문자 리터럴은 실행문과 무관하게 리터럴 스캔이 따로 읽는다).
+    """
+    root = make_project(
+        {
+            "requirements.txt": "SQLAlchemy==2.0.30\n",
+            "db.py": """
+                import sqlite3
+
+                def outer(cur):
+                    SQL = "select * from old"
+                    def reset():
+                        nonlocal SQL
+                        SQL = "select * from new"
+                    reset()
+                    cur.execute(SQL)
+
+                def plain(cur):
+                    SQL = "select * from kept"
+                    def other():
+                        SQL = "select * from inner_only"
+                        return SQL
+                    cur.execute(SQL)
+            """,
+        }
+    )
+    rows = static_rows(root)
+    assert not {row for row in rows if row[2] == "db.py#outer" and row[0] == "old"}
+    # `nonlocal` 없는 중첩 대입은 여전히 바깥 이름을 건드리지 않는다.
+    assert ("kept", None, "db.py#plain") in rows
+
+
+def test_comprehension_target_shadows_module_sql_constant(make_project: MakeProject) -> None:
+    """컴프리헨션의 반복 대상은 모듈·클래스 수준에서도 철자가 같은 모듈 SQL 상수를 가린다."""
+    root = make_project(
+        {
+            "requirements.txt": "SQLAlchemy==2.0.30\n",
+            "db.py": """
+                import sqlite3
+
+                SQL = "select * from live"
+                cur = sqlite3.connect(":memory:").cursor()
+                commands = []
+                [cur.execute(SQL) for SQL in commands]
+
+                class Holder:
+                    rows = [cur.execute(SQL) for SQL in commands]
+
+                def control():
+                    return [cur.execute(SQL) for _ in commands]
+            """,
+        }
+    )
+    live = {usr for channel, _, usr in static_rows(root) if channel == "live"}
+    # 가려지지 않은 읽기(다른 대상의 컴프리헨션)만 모듈 상수다.
+    assert live == {"db.py#control"}
+    # 첫 반복 대상 식은 바깥 범위에서 평가되므로 뒤 반복의 대상이 가리지 않는다.
+    root = make_project(
+        {
+            "db.py": """
+                import sqlite3
+
+                SQL = "select * from live"
+                cur = sqlite3.connect(":memory:").cursor()
+                found = [row for row in cur.execute(SQL) for SQL in row]
+            """,
+        }
+    )
+    assert ("live", None, None) in static_rows(root)
+
+
+def test_inherited_column_name_is_read_in_its_defining_module(make_project: MakeProject) -> None:
+    """여러 단계를 물려받은 믹스인 컬럼의 이름 상수는 컬럼을 선언한 모듈에서 읽는다."""
+    root = make_project(
+        {
+            "requirements.txt": "SQLAlchemy==2.0.30\n",
+            "x.py": """
+                from sqlalchemy import Column, Integer
+
+                PK = "db_id"
+
+                class Common:
+                    id = Column(PK, Integer, primary_key=True)
+            """,
+            "y.py": """
+                from x import Common
+
+                PK = "wrong_id"
+
+                class Tenant(Common):
+                    pass
+            """,
+            "app.py": """
+                from sqlalchemy import select
+                from sqlalchemy.orm import DeclarativeBase
+
+                from y import Tenant
+
+                PK = "also_wrong"
+
+                class Base(DeclarativeBase):
+                    pass
+
+                class User(Tenant, Base):
+                    __tablename__ = "users"
+
+                def query():
+                    return select(User.id)
+            """,
+        }
+    )
+    rows = static_rows(root)
+    assert ("users", "db_id", "app.py#User") in rows
+    assert ("users", "db_id", "app.py#query") in rows
+    assert not {row for row in rows if row[1] in ("wrong_id", "also_wrong")}
+
+
+def test_inherited_table_args_follow_the_mro(make_project: MakeProject) -> None:
+    """다이아몬드 상속의 `__table_args__`·컬럼은 C3 MRO에서 처음 정의한 클래스의 것이다."""
+    root = make_project(
+        {
+            "requirements.txt": "SQLAlchemy==2.0.30\n",
+            "app.py": """
+                from sqlalchemy import Column, Integer
+                from sqlalchemy.orm import DeclarativeBase
+
+                class Base(DeclarativeBase):
+                    pass
+
+                class Common:
+                    __table_args__ = {"schema": "x"}
+                    code = Column("common_code", Integer)
+
+                class Left(Common):
+                    pass
+
+                class Right(Common):
+                    __table_args__ = {"schema": "y"}
+                    code = Column("right_code", Integer)
+
+                class User(Left, Right, Base):
+                    __tablename__ = "users"
+                    id = Column(Integer, primary_key=True)
+            """,
+        }
+    )
+    rows = static_rows(root)
+    # MRO는 User, Left, Right, Common이라 Right가 Common을 가린다.
+    assert ("y.users", None, "app.py#User") in rows
+    assert ("y.users", "right_code", "app.py#User") in rows
+    assert not {row for row in rows if row[0] == "x.users" or row[1] == "common_code"}

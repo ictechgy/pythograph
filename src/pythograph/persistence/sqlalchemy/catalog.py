@@ -200,11 +200,9 @@ class SqlAlchemyCatalog:
         self.unknown_tablenames = 0
         self.unsupported: set[str] = set()
         self._bodies: dict[str, _ClassBody] = {}
-        # 믹스인 사슬 조회 결과다((클래스, 속성, 깊이) → (값, 선언 모듈) 또는 없음, (클래스, 깊이) → 컬럼 선언).
-        # 다이아몬드 상속에서 같은 조상을 경로마다 다시 펴지 않게 "없음"도 기억한다. 깊이를 키에 넣어 깊이 상한에서
-        # 잘린 결과가 메모 없는 결과와 같게 둔다.
-        self._mixin_values: dict[tuple[str, str, int], tuple[object, str] | None] = {}
-        self._mixin_column_lists: dict[tuple[str, int], tuple[tuple[str, ast.Call | None, ast.AST], ...]] = {}
+        # 믹스인 클래스의 선형화다((클래스, 깊이) → 자기와 프로젝트 조상의 MRO 순서). 다이아몬드 상속에서 같은
+        # 조상을 경로마다 다시 펴지 않게 기억한다. 깊이를 키에 넣어 깊이 상한에서 잘린 결과가 메모 없는 결과와 같다.
+        self._mixin_orders: dict[tuple[str, int], tuple[ProjectSymbol, ...]] = {}
         self._bases: dict[str, BaseInfo | None] = {}
         self._classes: dict[str, ProjectSymbol] = {}
         # `_resolve`의 "매핑이 아니다" 결과를 기억한다. 깊이 절단이 끼지 않은 결과는 어느 깊이에서나 같아 키만으로
@@ -918,10 +916,10 @@ class SqlAlchemyCatalog:
                 body = self._bodies.get(parent.key)
                 if body is not None and body.tablename is not None:
                     return body.tablename
-        for mixin in mixins:
-            found = self._mixin_value(mixin, "tablename", 0)
-            if found is not None:
-                return found[0]
+        for mixin in self._mixin_order(mixins):
+            tablename = self._body(mixin).tablename
+            if tablename is not None:
+                return tablename
         return None
 
     def _schema(self, model: SaModel, body: _ClassBody, parents: list[SaModel], mixins: list[ProjectSymbol]) -> object:
@@ -946,10 +944,10 @@ class SqlAlchemyCatalog:
                 if parent.abstract and parent_body is not None and parent_body.table_args is not None:
                     args, args_path = parent_body.table_args, parent.path
         if args is None:
-            for mixin in mixins:
-                found = self._mixin_value(mixin, "table_args", 0)
-                if found is not None and isinstance(found[0], ast.expr):
-                    args, args_path = found[0], found[1]
+            for mixin in self._mixin_order(mixins):
+                inherited = self._body(mixin).table_args
+                if inherited is not None:
+                    args, args_path = inherited, mixin.path
                     break
         if args is None:
             return model.base.schema
@@ -964,51 +962,50 @@ class SqlAlchemyCatalog:
                 return schema if schema is not None else ...
         return model.base.schema
 
-    def _mixin_value(self, mixin: ProjectSymbol, attribute: str, depth: int) -> tuple[object, str] | None:
-        """믹스인 사슬에서 본문 재료 값과 그것을 선언한 모듈을 찾는다((클래스, 속성, 깊이)마다 기억한다).
+    def _mixin_order(self, mixins: list[ProjectSymbol]) -> tuple[ProjectSymbol, ...]:
+        """믹스인 목록과 그 프로젝트 조상을 파이썬 MRO 순서로 편다.
+
+        클래스 속성(`__tablename__`·`__table_args__`·컬럼)은 MRO에서 처음 정의한 클래스의 것이 보인다.
+        `User(Left, Right)`에서 `Left`와 `Right`가 같은 `Common`을 물려받으면 순서는 `Left, Right, Common`이라
+        `Right`가 정의한 값이 `Common`의 값을 가린다(깊이 우선으로 훑으면 `Common`을 먼저 본다).
+
+        Args:
+            mixins: 클래스 본문에 적은 순서의 믹스인.
+
+        Returns:
+            MRO 순서의 클래스(중복 없음).
+        """
+        if len(mixins) == 1:
+            return self._linearize_mixin(mixins[0], 0)
+        return _c3_order([list(self._linearize_mixin(mixin, 0)) for mixin in mixins], list(mixins))
+
+    def _linearize_mixin(self, mixin: ProjectSymbol, depth: int) -> tuple[ProjectSymbol, ...]:
+        """믹스인 하나의 선형화(자기와 프로젝트 조상)를 구한다((클래스, 깊이)마다 기억한다).
+
+        프로젝트 밖 기반과 풀지 못한 기반은 본문을 읽을 수 없어 순서에 넣지 않는다.
 
         Args:
             mixin: 믹스인 클래스.
-            attribute: 본문 재료 속성 이름(`tablename`·`table_args`).
             depth: 깊이.
 
         Returns:
-            (값, 선언 모듈 경로) 또는 None.
+            MRO 순서의 클래스.
         """
-        memo = (mixin.id, attribute, depth)
-        if memo in self._mixin_values:
-            return self._mixin_values[memo]
-        # 상속 순환에서 같은 열쇠로 다시 들어오면 없음으로 끊는다(계산이 끝나면 실제 결과로 바꾼다).
-        self._mixin_values[memo] = None
-        result = self._find_mixin_value(mixin, attribute, depth)
-        self._mixin_values[memo] = result
-        return result
-
-    def _find_mixin_value(self, mixin: ProjectSymbol, attribute: str, depth: int) -> tuple[object, str] | None:
-        """`_mixin_value`의 계산이다(메모 없이 클래스 하나와 그 기반을 본다).
-
-        Args:
-            mixin: 믹스인 클래스.
-            attribute: 본문 재료 속성 이름.
-            depth: 깊이.
-
-        Returns:
-            (값, 선언 모듈 경로) 또는 None.
-        """
-        own = getattr(self._body(mixin), attribute)
-        if own is not None:
-            return own, mixin.path
-        if depth > MAX_CLASS_DEPTH:
-            return None
+        memo = (mixin.id, depth)
+        if memo in self._mixin_orders:
+            return self._mixin_orders[memo]
+        # 상속 순환에서 같은 열쇠로 다시 들어오면 자기만 돌려준다(계산이 끝나면 실제 결과로 바꾼다).
+        self._mixin_orders[memo] = (mixin,)
         node = mixin.node
         assert isinstance(node, ast.ClassDef)
-        for base in node.bases:
+        bases: list[ProjectSymbol] = []
+        for base in node.bases if depth <= MAX_CLASS_DEPTH else ():
             resolved = self.symbols.resolve_expr(mixin.path, base)
             if isinstance(resolved, ProjectSymbol) and isinstance(resolved.node, ast.ClassDef):
-                found = self._mixin_value(resolved, attribute, depth + 1)
-                if found is not None:
-                    return found
-        return None
+                bases.append(resolved)
+        rest = _c3_order([list(self._linearize_mixin(base, depth + 1)) for base in bases], bases)
+        self._mixin_orders[memo] = (mixin, *(item for item in rest if item.id != mixin.id))
+        return self._mixin_orders[memo]
 
     def _own_primary_key(self, model: SaModel, body: _ClassBody) -> bool:
         """자기 본문에 기본 키 컬럼이 있는지 본다(Flask-SQLAlchemy 단일 테이블 상속 판정).
@@ -1068,8 +1065,9 @@ class SqlAlchemyCatalog:
                 model.columns.setdefault(key, column if not parent.abstract else _owned(column, owner))
             for key, relationship in parent.relationships.items():
                 model.relationships.setdefault(key, relationship)
-        for mixin in mixins:
-            for key, call, node in self._mixin_columns(mixin, 0):
+        for mixin in self._mixin_order(mixins):
+            # 컬럼 식은 그것을 선언한 클래스의 모듈에서 읽는다(여러 단계를 물려받아도 같다).
+            for key, call, node in self._body(mixin).columns:
                 model.columns.setdefault(key, self._column(mixin.path, key, call, node, owner))
         for key, call, node in body.columns:
             model.columns[key] = self._column(model.path, key, call, node, owner)
@@ -1078,34 +1076,6 @@ class SqlAlchemyCatalog:
             model.columns.setdefault(name, SaColumn(name, name, owner, False, None, model.path))
         for key, call in body.relationships:
             model.relationships[key] = SaRelationship(key, None, self._secondary(model.path, call))
-
-    def _mixin_columns(self, mixin: ProjectSymbol, depth: int) -> tuple[tuple[str, ast.Call | None, ast.AST], ...]:
-        """믹스인 사슬의 컬럼 선언을 모은다(가까운 선언이 이긴다. (클래스, 깊이)마다 기억한다).
-
-        Args:
-            mixin: 믹스인.
-            depth: 깊이.
-
-        Returns:
-            (속성, 호출, 위치) 목록.
-        """
-        memo = (mixin.id, depth)
-        if memo in self._mixin_column_lists:
-            return self._mixin_column_lists[memo]
-        found = [
-            (key, call if isinstance(call, ast.Call) else None, node) for key, call, node in self._body(mixin).columns
-        ]
-        # 상속 순환에서 같은 열쇠로 다시 들어오면 자기 선언만 돌려준다(계산이 끝나면 실제 결과로 바꾼다).
-        self._mixin_column_lists[memo] = tuple(found)
-        node = mixin.node
-        assert isinstance(node, ast.ClassDef)
-        for base in node.bases if depth <= MAX_CLASS_DEPTH else ():
-            resolved = self.symbols.resolve_expr(mixin.path, base)
-            if isinstance(resolved, ProjectSymbol) and isinstance(resolved.node, ast.ClassDef):
-                known = {key for key, _, _ in found}
-                found.extend(item for item in self._mixin_columns(resolved, depth + 1) if item[0] not in known)
-        self._mixin_column_lists[memo] = tuple(found)
-        return self._mixin_column_lists[memo]
 
     def _column(self, path: str, key: str, call: ast.expr | None, node: ast.AST, owner: str) -> SaColumn:
         """컬럼 선언 하나를 속성으로 바꾼다.
@@ -1244,3 +1214,49 @@ def _target_node(statement: ast.stmt) -> ast.AST:
     if isinstance(statement, ast.AnnAssign):
         return statement.target
     return statement
+
+
+def _c3_order(sequences: list[list[ProjectSymbol]], bases: list[ProjectSymbol]) -> tuple[ProjectSymbol, ...]:
+    """기반들의 선형화를 C3로 합친다(파이썬 MRO에서 클래스 자신을 뺀 나머지).
+
+    C3로 합칠 수 없는 계층(파이썬은 클래스를 만들다 TypeError로 실패한다)은 적은 순서대로 처음 나온 클래스를
+    남긴다. 그런 프로그램은 실행되지 않으므로 어느 순서든 거짓 사실이 아니다.
+
+    Args:
+        sequences: 기반마다의 선형화.
+        bases: 클래스 본문에 적은 순서의 기반.
+
+    Returns:
+        합친 순서(중복 없음).
+    """
+    pending = [list(sequence) for sequence in [*sequences, list(bases)] if sequence]
+    merged: list[ProjectSymbol] = []
+    while pending:
+        head = _c3_head(pending)
+        if head is None:
+            seen = {item.id for item in merged}
+            for sequence in pending:
+                for item in sequence:
+                    if item.id not in seen:
+                        seen.add(item.id)
+                        merged.append(item)
+            break
+        merged.append(head)
+        pending = [rest for rest in ([item for item in sequence if item.id != head.id] for sequence in pending) if rest]
+    return tuple(merged)
+
+
+def _c3_head(pending: list[list[ProjectSymbol]]) -> ProjectSymbol | None:
+    """다른 선형화의 꼬리에 없는 첫 머리를 고른다.
+
+    Args:
+        pending: 남은 선형화(빈 것 없음).
+
+    Returns:
+        다음 클래스, 고를 수 없으면 None(모순 계층).
+    """
+    tails = {item.id for sequence in pending for item in sequence[1:]}
+    for sequence in pending:
+        if sequence[0].id not in tails:
+            return sequence[0]
+    return None
