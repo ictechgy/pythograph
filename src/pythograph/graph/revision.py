@@ -197,6 +197,15 @@ class _ForeignRootError(Exception):
     """git이 찾은 저장소 루트가 프로젝트 루트가 아니다(그 저장소의 HEAD는 이 프로젝트의 revision이 아니다)."""
 
 
+#: 그래프가 `.py` 밖에서 읽는 프로젝트 설정 파일 이름이다. 라이브러리 판정(`graph.exposure`: `setup.cfg`,
+#: `pyproject.toml`의 `[project]`·`[tool.poetry]`)과 `requires-python` 진단이 읽으므로, 이 파일이 추적되지 않으면
+#: (`.gitignore`가 가린 설정) 그래프가 달라져도 HEAD는 같다.
+ANALYZED_METADATA = ("pyproject.toml", "setup.cfg")
+
+#: 인덱스 경로(바이트)와 비교하는 `ANALYZED_METADATA`다.
+_METADATA_NAMES = frozenset(name.encode("ascii") for name in ANALYZED_METADATA)
+
+
 @dataclass(frozen=True)
 class _IndexSummary:
     """`git ls-files --stage -v -z` 목록에서 revision 판정에 쓰는 것만 추린 요약.
@@ -204,12 +213,12 @@ class _IndexSummary:
     Attributes:
         gitlinks: 서브모듈(gitlink, mode 160000) 경로 수.
         flagged: assume-unchanged·skip-worktree 표시가 있는 항목 수.
-        python: 추적하는 `.py` 경로(프로젝트 상대, `/` 구분).
+        tracked: 추적하는 분석 대상 경로(`.py`와 `ANALYZED_METADATA` 이름의 파일. 프로젝트 상대, `/` 구분).
     """
 
     gitlinks: int
     flagged: int
-    python: frozenset[str]
+    tracked: frozenset[str]
 
 
 def git_revision(project: Path) -> str | None:
@@ -229,8 +238,8 @@ def read_git_revision(project: Path, analyzed: Iterable[str] = ()) -> GitRevisio
 
     Args:
         project: 프로젝트 realpath.
-        analyzed: 분석한 파이썬 파일의 프로젝트 상대 경로. 인덱스에 없는 파일이 있으면(무시된 생성 파일) HEAD는
-            분석한 소스가 아니다.
+        analyzed: 분석한 파일(파이썬 소스와 `ANALYZED_METADATA` 설정 파일)의 프로젝트 상대 경로. 인덱스에 없는
+            파일이 있으면(무시된 생성 파일·설정) HEAD는 분석한 입력이 아니다.
 
     Returns:
         판독 결과. 저장소가 아니거나 믿을 수 있는 git이 없거나 더럽거나 읽지 못하면 revision이 None이다.
@@ -288,7 +297,7 @@ def _clean_head(executable: str, project: Path, analyzed: Iterable[str] = ()) ->
     head = _head_if_clean(executable, project)
     if head is None:
         return GitRevision(None)
-    untracked = sum(1 for path in analyzed if path not in summary.python)
+    untracked = sum(1 for path in analyzed if path not in summary.tracked)
     if untracked:
         return GitRevision(None, _untracked_limitation(untracked))
     return GitRevision(head)
@@ -379,7 +388,7 @@ def _scan_index(index: bytes) -> _IndexSummary:
             gitlinks.add(path)
         if tag == b"S" or tag.islower():
             flagged += 1
-        if path.endswith(b".py"):
+        if path.endswith(b".py") or path.rpartition(b"/")[2] in _METADATA_NAMES:
             python.add(path.decode("utf-8", "surrogateescape"))
         entries += 1
         if not entries % 4096:
@@ -413,9 +422,9 @@ def _untracked_limitation(count: int) -> str:
         한계 문구.
     """
     return (
-        f"revision-unverified: {count} analyzed Python files are not tracked by git (for example files hidden by "
-        ".gitignore), so HEAD does not contain all of the analyzed source; pass --revision to record the analyzed "
-        "revision"
+        f"revision-unverified: {count} analyzed files (Python sources or project configuration) are not tracked by "
+        "git (for example files hidden by .gitignore), so HEAD does not contain all of the analyzed input; pass "
+        "--revision to record the analyzed revision"
     )
 
 

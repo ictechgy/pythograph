@@ -21,7 +21,15 @@ from pythograph.exchange.document import DocumentLimitError, encode_document, ut
 from pythograph.graph import change as change_module
 from pythograph.graph import revision as revision_module
 from pythograph.graph import roots as roots_module
-from pythograph.graph.change import Capture, _omission, _same_input, analyze_change, capture, changed_files
+from pythograph.graph.change import (
+    Capture,
+    _folded,
+    _omission,
+    _same_input,
+    analyze_change,
+    capture,
+    changed_files,
+)
 from pythograph.graph.roots import RootsError, collect_roots
 from pythograph.graph.traversal import TraversalRequest
 from pythograph.source.project import SourceOmission
@@ -124,17 +132,47 @@ def bound_candidates(root: Path) -> dict[str, str]:
         (set(), set(), False),
         ({"build/__init__.py", "build/pyvenv.cfg"}, set(), False),
         (set(), {"build/__init__.py"}, True),
+        ({"build/__INIT__.py"}, set(), True),
+        (set(), {"build/__Init__.py"}, True),
+        ({"build/__init__.py", "build/PYVENV.CFG"}, set(), True),
     ],
-    ids=["package", "not-a-package", "virtual-environment", "marker-unread"],
+    ids=[
+        "package",
+        "not-a-package",
+        "virtual-environment",
+        "marker-unread",
+        "marker-other-case",
+        "unread-marker-other-case",
+        "environment-other-case",
+    ],
 )
 def test_omission_inside_a_skipped_name_follows_the_package_rule(
     listed: set[str], unread: set[str], expected: bool
 ) -> None:
     """건너뛰기 이름(`build`)의 디렉터리도 실제 패키지면 그래프가 들어가므로 그 안의 링크는 소스를 가릴 수 있다."""
-    found = _omission(("build/hidden.py", "symlink", None), frozenset(listed), frozenset(unread))
+    found = _omission(("build/hidden.py", "symlink", None), _folded(frozenset(listed)), _folded(frozenset(unread)))
     assert found == SourceOmission("build/hidden.py", "symlink", expected)
-    never = _omission(("node_modules/hidden.py", "symlink", None), frozenset({"node_modules/__init__.py"}))
+    listed_modules = _folded(frozenset({"node_modules/__init__.py"}))
+    never = _omission(("node_modules/hidden.py", "symlink", None), listed_modules)
     assert never.may_hide_source is False
+
+
+@SYMLINKS
+def test_package_marker_in_another_case_keeps_program_evidence_open(repository: Path) -> None:
+    """`build/__INIT__.py`는 대소문자를 가리지 않는 파일 시스템에서 패키지 표식으로 열린다.
+
+    일반 그래프가 그 디렉터리에 들어가 `scanIncomplete`를 세는 환경에서 change-impact만 누락 가능성을 지우면 모듈
+    함수 `store`가 `bound`로 올라간다. 표식 철자가 모호하면 어느 파일 시스템에서나 누락 가능성을 남긴다.
+    """
+    write(repository, "build/__INIT__.py", "")
+    (repository / "build" / "hidden.py").symlink_to("absent-fixture.py")
+    commit(repository)
+    for captured in (capture(repository), capture(repository, "HEAD")):
+        assert [(item.path, item.may_hide_source) for item in captured.omissions] == [("build/hidden.py", True)]
+    write(repository, "repos.py", "class Repo:\n    def save(self):\n        return 2\n")
+    found = bound_candidates(repository)
+    assert "app.py#store" not in found
+    assert found["app.py#main.inner"] == "bound"
 
 
 @SYMLINKS
@@ -276,6 +314,37 @@ def test_posix_file_names_that_windows_reserves_are_captured(repository: Path) -
     assert [row["path"] for row in result["changes"]] == ["utils/aux.py"]  # type: ignore[union-attr]
 
 
+@POSIX_NAMES
+def test_root_level_colon_names_behave_like_nested_ones(repository: Path) -> None:
+    """루트의 `a:b.md`·`a:b.py`도 `notes/a:b.md`처럼 캡처·읽기·임시 디렉터리 쓰기를 같은 판정으로 지난다.
+
+    드라이브 철자는 Windows에서만 다른 위치를 가리킨다. POSIX에서 루트의 `a:b.md`가 누락·삭제로, `a:b.py`가 종료 2로
+    끝나면 중첩 경로의 같은 이름과 결과가 달라진다.
+    """
+    write(repository, "a:b.md", "x\n")
+    write(repository, "a:b.py", "def colon():\n    return 1\n")
+    write(repository, "notes/a:b.md", "x\n")
+    commit(repository)
+    for captured in (capture(repository), capture(repository, "HEAD")):
+        assert captured.omissions == ()
+        assert "a:b.py" in captured.files
+        assert {"a:b.md", "notes/a:b.md"} <= set(captured.others)
+    result = analyze_change(repository, "HEAD", None, TraversalRequest((), "dependents", 8, 1000, "direct"))
+    assert result["changes"] == []
+    write(repository, "a:b.py", "def colon():\n    return 2\n")
+    result = analyze_change(repository, "HEAD", None, TraversalRequest((), "dependents", 8, 1000, "direct"))
+    assert [row["path"] for row in result["changes"]] == ["a:b.py"]  # type: ignore[union-attr]
+
+
+def test_unreadable_spellings_are_one_omission_on_every_platform() -> None:
+    """`Project`가 읽지 않는 철자(역슬래시)는 캡처 전체를 실패시키지 않고 그 파일만 `unsupported-path` 누락이다."""
+    state = change_module._CaptureState()
+    metadata = ["100644", "blob", "1" * 40, "3"]
+    change_module._capture_row(Path("."), "f" * 40, metadata, "notes/a\\b.py", state)
+    assert state.files == {} and state.pending == {}
+    assert state.omissions == [("notes/a\\b.py", "unsupported-path", None)]
+
+
 def test_windows_aliases_become_per_file_omissions_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     """Windows에서는 풀어 쓸 수 없는 철자의 파일만 누락으로 남긴다(소스 이름이면 소스를 가릴 수 있다)."""
     monkeypatch.setattr(change_module, "_REJECT_WINDOWS_ALIASES", True)
@@ -350,12 +419,37 @@ def test_ignored_analyzed_file_withholds_the_revision(repository: Path) -> None:
     assert revision_module.read_git_revision(repository, ["app.py", "repos.py"]).revision == head
     reading = revision_module.read_git_revision(repository, ["app.py", "gen.py", "repos.py"])
     assert reading.revision is None
-    assert reading.limitation is not None and "1 analyzed Python files are not tracked" in reading.limitation
+    assert reading.limitation is not None and "1 analyzed files" in reading.limitation
     code, out, err = run_cli(["graph", "--project", str(repository), "--generated-at", GENERATED_AT])
     assert code == 0, err
     document = json.loads(out)
     assert "revision" not in document or document["revision"] is None
-    assert any("analyzed Python files are not tracked" in text for text in document["limitations"])
+    assert any("are not tracked by git" in text for text in document["limitations"])
+
+
+def test_ignored_project_configuration_withholds_the_revision(repository: Path) -> None:
+    """`.gitignore`가 가린 `pyproject.toml`도 그래프를 바꾼다(라이브러리 판정). 그런 트리는 HEAD가 분석한 입력이 아니다."""
+    write(repository, ".gitignore", "pyproject.toml\nsetup.cfg\n")
+    head = commit(repository)
+    code, out, err = run_cli(["graph", "--project", str(repository), "--generated-at", GENERATED_AT])
+    assert code == 0, err
+    assert json.loads(out)["revision"] == head
+    write(repository, "pyproject.toml", '[project]\nname = "fixture"\nversion = "1"\n')
+    assert git(repository, "status", "--porcelain") == ""
+    code, out, err = run_cli(["graph", "--project", str(repository), "--generated-at", GENERATED_AT])
+    assert code == 0, err
+    document = json.loads(out)
+    assert document.get("revision") is None
+    assert any(
+        text.startswith("revision-unverified: 1 analyzed files") and "are not tracked by git" in text
+        for text in document["limitations"]
+    )
+    # 추적하는 설정 파일은 깨끗하면 그대로 HEAD를 싣는다(하위 디렉터리의 같은 이름은 루트 설정이 아니다).
+    write(repository, ".gitignore", "")
+    tracked = commit(repository)
+    code, out, err = run_cli(["graph", "--project", str(repository), "--generated-at", GENERATED_AT])
+    assert code == 0, err
+    assert json.loads(out)["revision"] == tracked
 
 
 def test_replace_references_are_not_followed(repository: Path) -> None:
@@ -417,7 +511,7 @@ def test_index_listing_is_summarized_entry_by_entry() -> None:
     summary = revision_module._scan_index(listing)
     assert summary.gitlinks == 2
     assert summary.flagged == 3
-    assert summary.python == frozenset({"app.py", "assumed.py", "both.py", "old format.py"})
+    assert summary.tracked == frozenset({"app.py", "assumed.py", "both.py", "old format.py"})
     assert revision_module._scan_index(b"") == revision_module._IndexSummary(0, 0, frozenset())
 
 

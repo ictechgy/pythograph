@@ -37,6 +37,7 @@ from pythograph.source.project import (
     _is_skipped_directory,
     _link_may_hide_sources,
     is_test_path,
+    readable_relative_path,
 )
 
 MAX_CAPTURE_FILES = 20_000
@@ -164,6 +165,22 @@ def _windows_alias(path: str) -> bool:
     )
 
 
+def _unsupported_path(path: str) -> bool:
+    """캡처·읽기·임시 디렉터리 쓰기가 모두 같은 판정으로 다루지 못하는 경로인지 본다.
+
+    `Project`가 읽지 않는 철자(`readable_relative_path`: 역슬래시, Windows의 드라이브 철자)와 Windows가 다른 파일로
+    푸는 철자를 한 곳에서 가린다. 세 단계가 같은 판정을 써야 루트의 `a:b.md`와 `notes/a:b.md`가 POSIX에서 똑같이
+    캡처되고, 읽지 못하는 철자는 어느 단계에서든 `unsupported-path` 누락 하나로 남는다.
+
+    Args:
+        path: 저장소 상대 경로.
+
+    Returns:
+        다루지 못하면 True.
+    """
+    return not readable_relative_path(path) or (_REJECT_WINDOWS_ALIASES and _windows_alias(path))
+
+
 def _regular_file(root: Path, path: str) -> bool:
     """원래 Project와 같은 경로·링크·재분석 지점 검사로 정규 파일만 고른다."""
     try:
@@ -183,10 +200,15 @@ def _entered(parts: tuple[str, ...], listed: frozenset[str], unread: frozenset[s
     (`pyvenv.cfg`)이 없으면 프로젝트 패키지라 들어간다(`Project._is_named_package`). 표식 파일 자체를 읽지 못했으면
     (링크 등) 판단할 수 없으므로 들어가는 것으로 봐서 소스 누락 가능성을 지우지 않는다.
 
+    패키지 표식은 대소문자를 접어 찾는다. 대소문자를 가리지 않는 파일 시스템(macOS·Windows 기본)에서는
+    `build/__INIT__.py`가 `build/__init__.py`로 열려 일반 그래프가 그 디렉터리에 들어가므로, 철자만 다른 표식도
+    패키지일 수 있다고 본다. 가상 환경 표식(`pyvenv.cfg`)은 들어가지 않는 쪽의 근거라 정확한 철자만 인정한다.
+    어느 쪽이든 누락 가능성을 줄이지 않는 방향이다.
+
     Args:
         parts: 디렉터리 경로 조각.
-        listed: 캡처 목록의 정규 파일 경로.
-        unread: 캡처하지 않은 경로.
+        listed: 캡처 목록의 정규 파일 경로(`_folded`로 접은 철자 포함).
+        unread: 캡처하지 않은 경로(`_folded`로 접은 철자 포함).
 
     Returns:
         들어가면 True.
@@ -196,10 +218,38 @@ def _entered(parts: tuple[str, ...], listed: frozenset[str], unread: frozenset[s
         return True
     if name not in PACKAGE_NAMED_SKIPS:
         return False
-    marker, environment = "/".join((*parts, "__init__.py")), "/".join((*parts, "pyvenv.cfg"))
+    marker, environment = _fold("/".join((*parts, "__init__.py"))), "/".join((*parts, "pyvenv.cfg"))
     if marker in unread or environment in unread:
         return True
     return marker in listed and environment not in listed
+
+
+#: 대소문자를 접은 철자에 붙이는 표시다. 경로에는 NUL이 없으므로(`_safe_path`) 실제 경로와 겹치지 않는다.
+_FOLD_MARK = "\0"
+
+
+def _fold(path: str) -> str:
+    """경로를 대소문자 구분 없는 비교용 열쇠로 바꾼다.
+
+    Args:
+        path: 저장소 상대 경로.
+
+    Returns:
+        접은 열쇠.
+    """
+    return _FOLD_MARK + path.casefold()
+
+
+def _folded(paths: frozenset[str]) -> frozenset[str]:
+    """경로 집합에 대소문자를 접은 열쇠를 더한다(원래 철자는 그대로 둔다).
+
+    Args:
+        paths: 저장소 상대 경로.
+
+    Returns:
+        원래 경로와 접은 열쇠의 합집합.
+    """
+    return paths | frozenset(_fold(path) for path in paths)
 
 
 def _omission(
@@ -282,8 +332,8 @@ def capture(root: Path, revision: str | None = None) -> Capture:
     for path, size in state.sizes.items():
         if len(state.files[path]) != size:
             raise InputError("source changed during capture; retry on stable input")
-    listed = frozenset(state.files) | frozenset(state.others)
-    unread = frozenset(path for path, _, _ in state.omissions)
+    listed = _folded(frozenset(state.files) | frozenset(state.others))
+    unread = _folded(frozenset(path for path, _, _ in state.omissions))
     omissions = tuple(_omission(raw, listed, unread) for raw in state.omissions)
     return Capture(state.files, content_digest(state.files, state.others), commit, omissions, state.others)
 
@@ -318,8 +368,9 @@ def _capture_row(root: Path, commit: str | None, metadata: list[str], path: str,
             "capture contains a path that cannot be materialized safely (an empty, '.', '..' or '.git' component, "
             f"or a control character): {path!r}"
         )
-    if _REJECT_WINDOWS_ALIASES and _windows_alias(path):
-        # 이 플랫폼이 다른 파일로 푸는 철자다. 캡처 전체를 실패시키지 않고 이 파일만 읽지 않은 것으로 남긴다.
+    if _unsupported_path(path):
+        # 이 플랫폼이 다른 파일로 풀거나 Project가 읽지 않는 철자다. 캡처 전체를 실패시키지 않고 이 파일만 읽지
+        # 않은 것으로 남긴다.
         state.omissions.append((path, "unsupported-path", None))
         return
     if (commit and metadata[0] not in ("100644", "100755")) or (commit is None and not _regular_file(root, path)):
@@ -682,7 +733,7 @@ def _materialize_capture(value: Capture, destination: Path) -> None:
         identities = {(root.st_dev, root.st_ino): "."}
         for relative, data in sorted(value.files.items()):
             raise_if_cancelled()  # 파일 하나를 쓸 때마다 멈출 수 있는 자리(5차 리뷰 F4).
-            if not _safe_path(relative) or (_REJECT_WINDOWS_ALIASES and _windows_alias(relative)):
+            if not _safe_path(relative) or _unsupported_path(relative):
                 raise InputError(f"capture contains a path that cannot be materialized safely: {relative!r}")
             parts = relative.split("/")
             parent = _materialize_parents(project, parts[:-1], directories, identities)

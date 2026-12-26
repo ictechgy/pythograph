@@ -26,7 +26,7 @@ from pythograph.graph.document import (
     encode_snapshot,
 )
 from pythograph.graph.model import DISPATCH_MODES, CallGraph
-from pythograph.graph.revision import GitRevision, read_git_revision
+from pythograph.graph.revision import ANALYZED_METADATA, GitRevision, read_git_revision
 from pythograph.graph.roots import RootsError, collect_roots
 from pythograph.graph.traversal import (
     MAX_REACHED,
@@ -368,8 +368,10 @@ def _common(line: CommandLine, usage: str) -> tuple[Project, GraphHeader]:
     generated_at = parse_timestamp(line.values.get("--generated-at"))
     root = resolve_project(project_argument)
     project = Project.open(root)
-    # 분석한 파일 목록을 함께 넘긴다. 인덱스에 없는 분석 파일(무시된 생성 파일)이 있으면 HEAD는 분석한 소스가 아니다.
-    reading = GitRevision(revision) if revision is not None else read_git_revision(root, project.python_files())
+    # 분석한 파일 목록을 함께 넘긴다. 인덱스에 없는 분석 파일(무시된 생성 파일·설정)이 있으면 HEAD는 분석한 입력이
+    # 아니다. 그래프는 루트의 설정 파일도 읽으므로(라이브러리 판정) 파이썬 소스와 함께 확인한다.
+    analyzed = [*project.python_files(), *(name for name in ANALYZED_METADATA if project.is_file(name))]
+    reading = GitRevision(revision) if revision is not None else read_git_revision(root, analyzed)
     header = GraphHeader(
         tool_version=__version__,
         generated_at=generated_at or datetime.now(timezone.utc),

@@ -519,7 +519,7 @@ class Project:
 
     def _checked_stat(self, relative: str) -> os.stat_result:
         """루트부터 모든 경로 성분을 lstat해 링크·상위 경로·비디렉터리 부모를 거부한다."""
-        if not _inside(relative):
+        if not readable_relative_path(relative):
             raise OSError("not a project-relative path")
         path = self.root
         parts = PurePosixPath(relative).parts
@@ -903,21 +903,26 @@ def _first_component_keys(name: str) -> frozenset[str]:
     return frozenset({_entry_key(first), _entry_key(f"{first}.py")})
 
 
-def _inside(relative: str) -> bool:
-    """플랫폼마다 다르게 해석될 경로와 `..`를 거부한다. 링크 검사는 별도로 한다.
+def readable_relative_path(relative: str) -> bool:
+    """프로젝트 안의 파일로 읽을 수 있는 상대 경로 철자인지 본다. 링크 검사는 별도로 한다.
+
+    `..`·절대 경로·NUL·역슬래시는 어느 플랫폼에서나 거부한다. 드라이브 철자(`a:b.md`)는 Windows에서만 다른 위치를
+    가리키므로 Windows에서만 거부한다. POSIX에서는 `:`이 보통 글자라 루트의 `a:b.md`도 `notes/a:b.md`처럼 그대로
+    읽는다. change-impact 캡처(`graph.change`)가 같은 함수를 써서 캡처·읽기·임시 디렉터리 쓰기의 판정이 어긋나지
+    않게 한다.
 
     Args:
         relative: 상대 경로.
 
     Returns:
-        안이면 True.
+        읽을 수 있는 철자면 True.
     """
     return (
         "\x00" not in relative
         and "\\" not in relative
         and ".." not in PurePosixPath(relative).parts
         and not PurePosixPath(relative).is_absolute()
-        and not PureWindowsPath(relative).drive
+        and not (os.name == "nt" and PureWindowsPath(relative).drive)
     )
 
 
