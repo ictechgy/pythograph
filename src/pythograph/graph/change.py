@@ -20,10 +20,17 @@ from pythograph import __version__
 from pythograph.cli.common import InputError
 from pythograph.graph.build import build_graph
 from pythograph.graph.document import GraphHeader, TraversalInput, build_traversal_document
-from pythograph.graph.revision import _git, _git_executable, _LazyFetchRefusedError, _UnneutralizableDriverError
+from pythograph.graph.revision import (
+    _git,
+    _git_executable,
+    _LazyFetchRefusedError,
+    _UnneutralizableDriverError,
+    is_project_root,
+)
 from pythograph.graph.traversal import TraversalRequest, traverse
 from pythograph.source.cancel import raise_if_cancelled
 from pythograph.source.project import (
+    PACKAGE_NAMED_SKIPS,
     Project,
     SourceOmission,
     _is_link,
@@ -42,6 +49,14 @@ MAX_HASH_BYTES = 4 * 1024 * 1024 * 1024
 #: 그래프가 읽는 파이썬 소스 밖의 파일 이름이다(패키지 판정·`requires-python`, 그리고 건너뛰기 이름 디렉터리가 가상
 #: 환경인지 보는 `pyvenv.cfg`). 이 파일과 `.py`만 바이트를 캡처한다. 펼친 체크아웃에 없으면 graph와 다르게 판정한다.
 _ANALYZED_MANIFESTS = frozenset({"pyproject.toml", "setup.cfg", "pyvenv.cfg"})
+
+#: Windows가 다르게 푸는 철자(장치 이름, 역슬래시, `:`, 끝의 `.`·공백)를 거부할지다. POSIX에서는 `aux.py`·`con.py`·
+#: `a:b.md`가 보통 파일 이름이라 그대로 캡처한다. Windows에서는 그런 경로를 풀어 쓸 수 없으므로 그 파일만 누락으로
+#: 남긴다.
+_REJECT_WINDOWS_ALIASES = os.name == "nt"
+
+#: Windows 장치 이름으로 시작하는 경로 조각이다(`aux`, `con.py`, `COM1.txt`).
+_WINDOWS_DEVICE = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE)
 
 #: `git cat-file --batch` 출력의 객체 머리 형식이다.
 _BATCH_HEADER = re.compile(rb"([0-9a-f]{40}|[0-9a-f]{64}) blob ([0-9]+)\n")
@@ -125,17 +140,27 @@ def _read_git(root: Path, *args: str, input_data: bytes | None = None, output_li
 
 
 def _safe_path(path: str) -> bool:
-    """경로 탈출, Windows 별칭과 제어 문자를 거부한다."""
+    """경로 탈출(빈 조각, `.`·`..`, `.git`)과 제어 문자를 거부한다. 어느 플랫폼에서나 캡처 전체를 실패시키는 철자다."""
     return (
         bool(path)
-        and not re.search(r"[\\:\x00-\x1f\x7f]", path)
-        and all(
-            part not in ("", ".", "..")
-            and part.lower() != ".git"
-            and not part.endswith((".", " "))
-            and not re.match(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", part, re.IGNORECASE)
-            for part in path.split("/")
-        )
+        and not re.search(r"[\x00-\x1f\x7f]", path)
+        and all(part not in ("", ".", "..") and part.lower() != ".git" for part in path.split("/"))
+    )
+
+
+def _windows_alias(path: str) -> bool:
+    """Windows가 다른 파일로 푸는 철자인지 본다(`\\`, `:`, 끝의 `.`·공백, 장치 이름).
+
+    POSIX에서는 정상 이름이므로 `_REJECT_WINDOWS_ALIASES`일 때만 그 파일을 누락으로 돌린다.
+
+    Args:
+        path: 저장소 상대 경로.
+
+    Returns:
+        그런 철자면 True.
+    """
+    return bool(re.search(r"[\\:]", path)) or any(
+        part.endswith((".", " ")) or _WINDOWS_DEVICE.match(part) is not None for part in path.split("/")
     )
 
 
@@ -147,19 +172,67 @@ def _regular_file(root: Path, path: str) -> bool:
         return False
 
 
-def _omission(path: str, reason: str, boundary: str | None = None) -> SourceOmission:
-    """대상에 접근하지 않고 소스 누락 가능성을 원래 순회 이름 규칙으로 분류한다."""
+#: 캡처하지 않은 경로의 원재료다: (경로, 이유, 따르지 않은 경계 경로 또는 None).
+_RawOmission = tuple[str, str, "str | None"]
+
+
+def _entered(parts: tuple[str, ...], listed: frozenset[str], unread: frozenset[str]) -> bool:
+    """그래프의 순회(`Project._visit`)가 이 디렉터리에 들어가는지 캡처한 목록으로 판정한다.
+
+    건너뛰는 이름이 아니면 들어간다. `build`·`dist`·`env`·`venv`는 `__init__.py`를 직접 담고 가상 환경 표식
+    (`pyvenv.cfg`)이 없으면 프로젝트 패키지라 들어간다(`Project._is_named_package`). 표식 파일 자체를 읽지 못했으면
+    (링크 등) 판단할 수 없으므로 들어가는 것으로 봐서 소스 누락 가능성을 지우지 않는다.
+
+    Args:
+        parts: 디렉터리 경로 조각.
+        listed: 캡처 목록의 정규 파일 경로.
+        unread: 캡처하지 않은 경로.
+
+    Returns:
+        들어가면 True.
+    """
+    name = parts[-1]
+    if not _is_skipped_directory(name):
+        return True
+    if name not in PACKAGE_NAMED_SKIPS:
+        return False
+    marker, environment = "/".join((*parts, "__init__.py")), "/".join((*parts, "pyvenv.cfg"))
+    if marker in unread or environment in unread:
+        return True
+    return marker in listed and environment not in listed
+
+
+def _omission(
+    raw: _RawOmission, listed: frozenset[str] = frozenset(), unread: frozenset[str] = frozenset()
+) -> SourceOmission:
+    """대상에 접근하지 않고 소스 누락 가능성을 그래프 순회와 같은 규칙으로 분류한다.
+
+    건너뛰는 이름의 디렉터리 아래라도 그 디렉터리가 실제 패키지면 그래프가 들어가 읽으므로, 그 안의 링크·서브모듈은
+    소스를 가릴 수 있다. 이름만 보고 지우면 같은 저장소의 일반 그래프(`scanIncomplete`)와 달리 닫힌 세계 `bound`
+    증명이 열린다.
+
+    Args:
+        raw: (경로, 이유, 경계).
+        listed: 캡처 목록의 정규 파일 경로.
+        unread: 캡처하지 않은 경로.
+
+    Returns:
+        누락.
+    """
+    path, reason, boundary = raw
     parts = PurePosixPath(boundary or path).parts
-    visible = not any(_is_skipped_directory(part) for part in parts[:-1])
-    source = visible and (
-        not _is_skipped_directory(parts[-1])
-        if reason in ("submodule", "directory")
-        else reason != "missing" and _link_may_hide_sources(parts[-1])
-    )
+    visible = all(_entered(parts[: index + 1], listed, unread) for index in range(len(parts) - 1))
+    if reason in ("submodule", "directory"):
+        # 내용을 모르는 디렉터리다. 패키지 이름으로도 쓰는 건너뛰기 이름은 패키지일 수 있다.
+        source = visible and (not _is_skipped_directory(parts[-1]) or parts[-1] in PACKAGE_NAMED_SKIPS)
+    elif reason == "unsupported-path":
+        source = visible and parts[-1].endswith(".py")
+    else:
+        source = visible and reason != "missing" and _link_may_hide_sources(parts[-1])
     return SourceOmission(path, reason, source)
 
 
-def _working_omission(root: Path, path: str) -> SourceOmission:
+def _working_omission(root: Path, path: str) -> _RawOmission:
     """따르지 않은 경계의 종류만 lstat으로 읽고, 실제 삭제는 소스 미확인과 구분한다."""
     cursor = root
     parts = path.split("/")
@@ -168,10 +241,10 @@ def _working_omission(root: Path, path: str) -> SourceOmission:
         try:
             info = cursor.lstat()
         except FileNotFoundError:
-            return _omission(path, "missing")
+            return path, "missing", None
         if _is_link(info):
-            return _omission(path, "symlink", "/".join(parts[: index + 1]))
-    return _omission(path, "directory" if stat.S_ISDIR(info.st_mode) else "non-regular")
+            return path, "symlink", "/".join(parts[: index + 1])
+    return path, "directory" if stat.S_ISDIR(info.st_mode) else "non-regular", None
 
 
 def capture(root: Path, revision: str | None = None) -> Capture:
@@ -182,6 +255,9 @@ def capture(root: Path, revision: str | None = None) -> Capture:
     `cat-file --batch`로 분석 파일을 읽어 파일 수만큼 git을 띄우지 않는다.
     """
     if not (root / ".git").exists():
+        raise InputError("--project must be a Git repository root")
+    # `.git`이 비었거나 깨졌으면 git은 부모 저장소를 찾아 올라간다. 그 저장소는 이 프로젝트의 캡처 대상이 아니다.
+    if not is_project_root(_read_git(root, "rev-parse", "--show-toplevel").rstrip(b"\r\n"), root):
         raise InputError("--project must be a Git repository root")
     commit = None
     if revision is not None:
@@ -206,7 +282,10 @@ def capture(root: Path, revision: str | None = None) -> Capture:
     for path, size in state.sizes.items():
         if len(state.files[path]) != size:
             raise InputError("source changed during capture; retry on stable input")
-    return Capture(state.files, content_digest(state.files, state.others), commit, tuple(state.omissions), state.others)
+    listed = frozenset(state.files) | frozenset(state.others)
+    unread = frozenset(path for path, _, _ in state.omissions)
+    omissions = tuple(_omission(raw, listed, unread) for raw in state.omissions)
+    return Capture(state.files, content_digest(state.files, state.others), commit, omissions, state.others)
 
 
 @dataclass
@@ -215,7 +294,7 @@ class _CaptureState:
 
     files: dict[str, bytes] = field(default_factory=dict)
     others: dict[str, str] = field(default_factory=dict)
-    omissions: list[SourceOmission] = field(default_factory=list)
+    omissions: list[_RawOmission] = field(default_factory=list)
     spellings: set[str] = field(default_factory=set)
     sizes: dict[str, int] = field(default_factory=dict)
     pending: dict[str, tuple[str, int]] = field(default_factory=dict)
@@ -235,10 +314,17 @@ def _capture_row(root: Path, commit: str | None, metadata: list[str], path: str,
         state: 캡처 상태.
     """
     if not _safe_path(path):
-        raise InputError("capture contains unsupported path spelling")
+        raise InputError(
+            "capture contains a path that cannot be materialized safely (an empty, '.', '..' or '.git' component, "
+            f"or a control character): {path!r}"
+        )
+    if _REJECT_WINDOWS_ALIASES and _windows_alias(path):
+        # 이 플랫폼이 다른 파일로 푸는 철자다. 캡처 전체를 실패시키지 않고 이 파일만 읽지 않은 것으로 남긴다.
+        state.omissions.append((path, "unsupported-path", None))
+        return
     if (commit and metadata[0] not in ("100644", "100755")) or (commit is None and not _regular_file(root, path)):
         state.omissions.append(
-            _omission(path, "submodule" if metadata[0] == "160000" else "symlink")
+            (path, "submodule" if metadata[0] == "160000" else "symlink", None)
             if commit
             else _working_omission(root, path)
         )
@@ -384,16 +470,58 @@ def changed_files(before: Capture, after: Capture) -> list[dict[str, str]]:
         if old == current:
             continue
         rows.append({"path": path, "status": "added" if old is None else "deleted" if current is None else "modified"})
-    for row in rows:
-        if row["status"] == "added":
-            matches = [
-                old["path"]
-                for old in rows
-                if old["status"] == "deleted" and _identity(before, old["path"]) == _identity(after, row["path"])
-            ]
-            if len(matches) == 1:
-                row["renameCandidateFrom"] = matches[0]
+    _mark_rename_candidates(rows, before, after)
     return rows
+
+
+def _mark_rename_candidates(rows: list[dict[str, str]], before: Capture, after: Capture) -> None:
+    """내용이 같은 삭제 하나와 추가 하나가 짝일 때만 추가 행에 rename 후보를 표시한다.
+
+    삭제와 추가를 내용 신원으로 묶어 한 번씩만 본다(행 수에 선형). 같은 내용의 삭제가 여럿이거나 추가가 여럿이면
+    어느 것이 어느 것으로 옮겨 갔는지 정할 수 없으므로 표시하지 않는다. 삭제 하나를 여러 추가에 배정하지 않는다.
+
+    Args:
+        rows: 바뀐 파일 행(추가 행을 수정한다).
+        before: 이전 캡처.
+        after: 이후 캡처.
+    """
+    deleted: dict[tuple[str, bytes | str], list[str]] = {}
+    added: dict[tuple[str, bytes | str], list[dict[str, str]]] = {}
+    for row in rows:
+        raise_if_cancelled()
+        if row["status"] == "deleted":
+            identity = _identity(before, row["path"])
+            if identity is not None:
+                deleted.setdefault(identity, []).append(row["path"])
+        elif row["status"] == "added":
+            identity = _identity(after, row["path"])
+            if identity is not None:
+                added.setdefault(identity, []).append(row)
+    for identity, targets in added.items():
+        sources = deleted.get(identity, ())
+        if len(targets) == 1 and len(sources) == 1:
+            targets[0]["renameCandidateFrom"] = sources[0]
+
+
+def _same_input(first: Capture, second: Capture) -> bool:
+    """두 작업 트리 캡처가 같은 분석 입력인지 본다: 내용 해시와 누락 목록이 모두 같아야 한다.
+
+    누락(링크·서브모듈)은 바이트가 없어 `contentDigest`에 들지 않지만, 소스를 가릴 수 있는 누락은 닫힌 세계 `bound`
+    증명을 바꾼다. 두 번 읽는 사이에 링크만 생기거나 사라져도 흔들린 입력이다.
+
+    Args:
+        first: 한 캡처.
+        second: 다른 캡처.
+
+    Returns:
+        같으면 True.
+    """
+
+    def omitted(value: Capture) -> list[tuple[str, str, bool]]:
+        """누락을 순서와 무관하게 견줄 수 있는 목록으로 만든다."""
+        return sorted((item.path, item.reason, item.may_hide_source) for item in value.omissions)
+
+    return first.digest == second.digest and omitted(first) == omitted(second)
 
 
 def _identity(value: Capture, path: str) -> tuple[str, bytes | str] | None:
@@ -554,8 +682,8 @@ def _materialize_capture(value: Capture, destination: Path) -> None:
         identities = {(root.st_dev, root.st_ino): "."}
         for relative, data in sorted(value.files.items()):
             raise_if_cancelled()  # 파일 하나를 쓸 때마다 멈출 수 있는 자리(5차 리뷰 F4).
-            if not _safe_path(relative):
-                raise InputError("capture contains unsupported path spelling")
+            if not _safe_path(relative) or (_REJECT_WINDOWS_ALIASES and _windows_alias(relative)):
+                raise InputError(f"capture contains a path that cannot be materialized safely: {relative!r}")
             parts = relative.split("/")
             parent = _materialize_parents(project, parts[:-1], directories, identities)
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
@@ -598,7 +726,7 @@ def analyze_change(
     started = time.perf_counter()
     project_identity = root.resolve().as_posix()
     before, after = capture(root, base), capture(root, head)
-    if head is None and capture(root).digest != after.digest:
+    if head is None and not _same_input(capture(root), after):
         raise InputError("working tree changed during capture; retry on stable input")
     changes = changed_files(before, after)
     preparation = (time.perf_counter() - started) * 1000

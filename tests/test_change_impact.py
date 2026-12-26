@@ -208,7 +208,8 @@ def test_commit_capture_reads_blobs_in_one_batch(repository: Path, monkeypatch: 
     monkeypatch.setattr(change_module, "_git", counting)
     captured = capture(repository, "HEAD")
     assert len(captured.files) == 33
-    assert [call[0] for call in calls] == ["rev-parse", "ls-tree", "cat-file"]
+    # 저장소 루트 확인, 커밋 확인, 목록, 일괄 읽기다.
+    assert [call[0] for call in calls] == ["rev-parse", "rev-parse", "ls-tree", "cat-file"]
 
 
 def test_hash_budget_and_batch_output_are_checked(repository: Path, monkeypatch: pytest.MonkeyPatch) -> None:
