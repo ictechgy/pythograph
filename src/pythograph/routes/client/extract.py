@@ -18,6 +18,7 @@ from pythograph.graph.index import Definition, DefinitionIndex, body_statements
 from pythograph.graph.scope import Resolver
 from pythograph.graph.values import (
     ClassValue,
+    ExternalResult,
     ExternalValue,
     FunctionValue,
     InstanceValue,
@@ -127,8 +128,8 @@ _REQUEST_METHOD_ATTRIBUTES = frozenset({"method", "data", "get_method"})
 #: 대입해도 URL·동사와 무관한 `Request` 속성이다.
 _REQUEST_NEUTRAL_ATTRIBUTES = frozenset({"headers", "unredirected_hdrs", "timeout", "unverifiable", "origin_req_host"})
 
-#: `Request` 객체를 보내는 호출의 마지막 이름이다(`urlopen(req)`, `opener.open(req)`).
-_REQUEST_SENDERS = frozenset({"urlopen", "open"})
+#: `Request` 객체를 받아 그대로 보내는 urllib 호출의 점 경로다. 호출 식의 철자가 아니라 풀린 대상으로 비교한다.
+_REQUEST_SENDERS = frozenset({"urllib.request.urlopen", "urllib.request.OpenerDirector.open"})
 
 
 @dataclass(frozen=True)
@@ -494,7 +495,7 @@ class _Scanner:
         if isinstance(expr, ast.Call):
             return expr, scope
         if isinstance(expr, ast.Name) and self.resolver.inline_binding(scope, expr) is None:
-            binding = self.builder.local_binding(scope, expr.id)
+            binding = self.builder.local_binding(self.resolver.reading_scope(scope, expr), expr.id)
             if binding is not None and binding.kind == "assign" and isinstance(binding.value, ast.Call):
                 return binding.value, binding.scope
         return None
@@ -536,6 +537,97 @@ class _Scanner:
         method = None if data_unknown else self._urllib_method(request, data)
         self._emit(scope, call, method, url, built)
 
+    def _request_uses(self, owner: Definition, name: str) -> tuple[bool, bool]:
+        """`Request` 객체에 묶인 지역 이름이 생성 뒤에 어떻게 쓰이는지 보고 (URL을 아는지, 동사를 아는지)를 돌려준다.
+
+        이름을 대입한 정의의 본문 전체(중첩 정의 포함 — 클로저가 바꿀 수 있다)에서 그 이름의 읽기를 모두 본다:
+
+        - urllib가 보내는 호출의 첫 인자(`urlopen(req)`, `opener.open(req)`), 속성 읽기, URL·동사를 바꾸지 않는 메서드
+          호출(`add_header` 등)은 그대로 둔다. 보내는 호출인지는 호출 식의 철자가 아니라 풀린 대상으로 정한다
+          (`_sends_request`). 사용자 함수 `def open(r): r.method = "POST"`는 이름이 같아도 보내는 호출이 아니고,
+          `from urllib.request import urlopen as send`의 `send(req)`는 이름이 달라도 보내는 호출이다.
+        - `req.method`·`req.data`·`req.get_method` 대입은 동사를, 그 밖의 속성 대입(`req.full_url = …`)과 다른 메서드
+          호출(`set_proxy`)은 URL과 동사를 모르게 한다.
+        - 그 밖의 읽기(다른 함수 인자, 별칭 대입, 반환, `setattr`)는 객체가 어디서 바뀌는지 따라가지 않으므로 둘 다
+          모른다.
+
+        Args:
+            owner: 이름을 대입한 정의.
+            name: 이름.
+
+        Returns:
+            (URL을 아는지, 동사를 아는지).
+        """
+        url_known = method_known = True
+        accounted: set[int] = set()
+        called: set[int] = set()
+        scoped = self._scoped_nodes(owner)
+        for node, scope in scoped:
+            if not isinstance(node, ast.Call):
+                continue
+            called.add(id(node.func))
+            if self._sends_request(scope, node):
+                sent = [*node.args[:1], *(item.value for item in node.keywords if item.arg in ("url", "fullurl"))]
+                accounted.update(id(item) for item in sent if isinstance(item, ast.Name) and item.id == name)
+        for node, _ in scoped:
+            if not (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == name):
+                continue
+            accounted.add(id(node.value))
+            if isinstance(node.ctx, ast.Load):
+                if id(node) in called and node.attr not in _REQUEST_READ_METHODS:
+                    url_known = method_known = False
+            elif node.attr in _REQUEST_METHOD_ATTRIBUTES:
+                method_known = False
+            elif node.attr not in _REQUEST_NEUTRAL_ATTRIBUTES:
+                url_known = method_known = False
+        for node, _ in scoped:
+            escaped = isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)
+            if escaped and id(node) not in accounted:
+                return False, False
+        return url_known, method_known
+
+    def _scoped_nodes(self, owner: Definition) -> list[tuple[ast.AST, Definition]]:
+        """정의 본문의 모든 노드를 그 노드가 속한 정의와 함께 돌려준다(중첩 정의는 자기 정의에 속한다).
+
+        Args:
+            owner: 정의.
+
+        Returns:
+            (노드, 범위) 목록.
+        """
+        found: list[tuple[ast.AST, Definition]] = []
+        pending: list[tuple[ast.AST, Definition]] = [(statement, owner) for statement in body_statements(owner)]
+        while pending:
+            node, scope = pending.pop()
+            found.append((node, scope))
+            inner = scope
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                inner = self.resolver.index.by_node.get(node, scope)
+            pending.extend((child, inner) for child in ast.iter_child_nodes(node))
+        return found
+
+    def _sends_request(self, scope: Definition, call: ast.Call) -> bool:
+        """호출이 `Request` 객체를 바꾸지 않고 보내는 urllib 호출인지 풀린 대상으로 판정한다.
+
+        `urllib.request.urlopen`(어떤 이름으로 가져왔든)과 `OpenerDirector.open`만 인정한다. `opener.open(req)`는
+        수신자가 외부 호출의 결과(`build_opener()`)일 때만 인정하고, 프로젝트 함수·메서드나 무엇인지 모르는 수신자의
+        `open`은 객체를 바꿀 수 있는 전달로 본다.
+
+        Args:
+            scope: 호출이 속한 정의.
+            call: 호출식.
+
+        Returns:
+            보내는 호출이면 True.
+        """
+        callee = self.resolver.value(scope, call.func)
+        if isinstance(callee, ExternalValue):
+            return callee.dotted in _REQUEST_SENDERS
+        func = call.func
+        if isinstance(func, ast.Attribute) and func.attr == "open":
+            return isinstance(self.resolver.value(scope, func.value), ExternalResult)
+        return False
+
     def _request_object(self, scope: Definition, target: ast.expr | None) -> _BuiltRequest | None:
         """`urlopen` 인자가 `urllib.request.Request(...)`(또는 그 호출에 한 번 묶인 이름)면 생성 호출을 돌려준다.
 
@@ -554,7 +646,7 @@ class _Scanner:
         if not (isinstance(callee, ExternalValue) and callee.dotted == "urllib.request.Request"):
             return None
         if isinstance(target, ast.Name):
-            url_known, method_known = _request_uses(owner, target.id)
+            url_known, method_known = self._request_uses(owner, target.id)
             return _BuiltRequest(call, owner, url_known, method_known)
         return _BuiltRequest(call, owner)
 
@@ -960,55 +1052,6 @@ def _argument_state(call: ast.Call, position: int, keyword: str) -> tuple[ast.ex
     if position < len(call.args):
         return call.args[position], False
     return None, any(item.arg is None for item in call.keywords)
-
-
-def _request_uses(owner: Definition, name: str) -> tuple[bool, bool]:
-    """`Request` 객체에 묶인 지역 이름이 생성 뒤에 어떻게 쓰이는지 보고 (URL을 아는지, 동사를 아는지)를 돌려준다.
-
-    이름을 대입한 정의의 본문 전체(중첩 정의 포함 — 클로저가 바꿀 수 있다)에서 그 이름의 읽기를 모두 본다:
-
-    - 보내는 호출의 첫 인자(`urlopen(req)`, `opener.open(req)`), 속성 읽기, URL·동사를 바꾸지 않는 메서드 호출
-      (`add_header` 등)은 그대로 둔다.
-    - `req.method`·`req.data`·`req.get_method` 대입은 동사를, 그 밖의 속성 대입(`req.full_url = …`)과 다른 메서드
-      호출(`set_proxy`)은 URL과 동사를 모르게 한다.
-    - 그 밖의 읽기(다른 함수 인자, 별칭 대입, 반환, `setattr`)는 객체가 어디서 바뀌는지 따라가지 않으므로 둘 다 모른다.
-
-    Args:
-        owner: 이름을 대입한 정의.
-        name: 이름.
-
-    Returns:
-        (URL을 아는지, 동사를 아는지).
-    """
-    url_known = method_known = True
-    accounted: set[int] = set()
-    called: set[int] = set()
-    nodes = [node for statement in body_statements(owner) for node in ast.walk(statement)]
-    for node in nodes:
-        if not isinstance(node, ast.Call):
-            continue
-        called.add(id(node.func))
-        func = node.func
-        sender = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
-        if sender in _REQUEST_SENDERS:
-            sent = [*node.args[:1], *(item.value for item in node.keywords if item.arg in ("url", "fullurl"))]
-            accounted.update(id(item) for item in sent if isinstance(item, ast.Name) and item.id == name)
-    for node in nodes:
-        if not (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == name):
-            continue
-        accounted.add(id(node.value))
-        if isinstance(node.ctx, ast.Load):
-            if id(node) in called and node.attr not in _REQUEST_READ_METHODS:
-                url_known = method_known = False
-        elif node.attr in _REQUEST_METHOD_ATTRIBUTES:
-            method_known = False
-        elif node.attr not in _REQUEST_NEUTRAL_ATTRIBUTES:
-            url_known = method_known = False
-    for node in nodes:
-        escaped = isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)
-        if escaped and id(node) not in accounted:
-            return False, False
-    return url_known, method_known
 
 
 def _call_arguments(call: ast.Call) -> list[CallArgument]:

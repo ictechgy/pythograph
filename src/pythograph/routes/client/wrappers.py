@@ -31,8 +31,8 @@ from pythograph.exchange.methods import HTTP_METHODS
 from pythograph.source.inputs import open_input_file, read_bounded, regular_file_size
 from pythograph.source.text import FORBIDDEN_CHARACTERS
 
-#: 선언 파일 최대 크기(바이트)다.
-MAX_WRAPPERS_BYTES = 4 * 1024 * 1024
+#: 선언 파일 최대 크기(바이트)다. isthmus `docs/HTTP-WRAPPERS.md`의 계약 값(1 MiB)이며 파싱하기 전에 판정한다.
+MAX_WRAPPERS_BYTES = 1024 * 1024
 
 #: 선언 파일의 최대 항목 수다.
 MAX_WRAPPERS = 10_000
@@ -63,6 +63,9 @@ _VERSIONS = (1, 2)
 
 #: 선언 하나의 최대 `pathSuffix` 항목 수다(계약).
 MAX_PATH_SUFFIX = 32
+
+#: `pathSuffix` 인자 항목의 `shape` 값이다(계약).
+_SUFFIX_SHAPES = frozenset({"scalar", "array"})
 
 #: 파이썬 모듈 경로 owner 모양이다.
 _MODULE_OWNER = re.compile(r"[^#\s]+\.py")
@@ -174,7 +177,7 @@ def load_wrappers(path: Path) -> list[WrapperDecl]:
     with open_input_file(path) as handle:
         data = read_bounded(handle, MAX_WRAPPERS_BYTES, regular_file_size(handle))
     if len(data) > MAX_WRAPPERS_BYTES:
-        raise WrapperDeclarationError("the wrappers file is larger than 4 MiB; split or trim it.")
+        raise WrapperDeclarationError("the wrappers file is larger than 1 MiB; split or trim it.")
     try:
         document = json.loads(data.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
@@ -234,6 +237,34 @@ def _check_path_suffix(entry: dict[str, object], language: str, version: int, wh
     suffix = entry["pathSuffix"]
     if not isinstance(suffix, list) or len(suffix) > MAX_PATH_SUFFIX or not all(isinstance(i, dict) for i in suffix):
         raise WrapperDeclarationError(f"{where}.pathSuffix must be an array of at most {MAX_PATH_SUFFIX} objects.")
+    for position, item in enumerate(suffix):
+        _check_suffix_item(item, f"{where}.pathSuffix[{position}]")
+
+
+def _check_suffix_item(item: dict[str, object], where: str) -> None:
+    """`pathSuffix` 항목 하나의 모양을 계약대로 검사한다.
+
+    항목은 `literal` 하나, 또는 `argument`(기존 index/label 자리)와 `shape`(`scalar`·`array`) 두 필드로만 이뤄진다
+    (isthmus `docs/HTTP-WRAPPERS.md`). 다른 언어 항목이라 적용하지는 않아도, 모양이 틀린 선언을 통과시키면 같은
+    파일을 읽는 생산자마다 판정이 갈린다.
+
+    Args:
+        item: 항목.
+        where: 위치 문구.
+
+    Raises:
+        WrapperDeclarationError: 모양 위반.
+    """
+    if set(item) == {"literal"}:
+        literal = item["literal"]
+        if not isinstance(literal, str) or FORBIDDEN_CHARACTERS.search(literal):
+            raise WrapperDeclarationError(f"{where}.literal must be a string without control characters.")
+        return
+    if set(item) != {"argument", "shape"}:
+        raise WrapperDeclarationError(f'{where} must have only "literal", or "argument" and "shape".')
+    _argument(item["argument"], f"{where}.argument")
+    if item["shape"] not in _SUFFIX_SHAPES:
+        raise WrapperDeclarationError(f"{where}.shape must be one of {', '.join(sorted(_SUFFIX_SHAPES))}.")
 
 
 def _parse_entry(position: int, entry: object, version: int = 1) -> WrapperDecl:

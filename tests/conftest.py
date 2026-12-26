@@ -165,7 +165,7 @@ def tree_depth(source: str) -> int:
     return deepest
 
 
-#: 작은 입력 하나를 읽을 때 허용하는 할당 최고점이다. 상한 크기로 버퍼를 미리 잡던 읽기(소스·`--wrappers` 4 MiB,
+#: 작은 입력 하나를 읽을 때 허용하는 할당 최고점이다. 상한 크기로 버퍼를 미리 잡던 읽기(소스 4 MiB·`--wrappers` 1 MiB,
 #: `--roots-from` 16 MiB)와 조각 읽기(수십 KiB)를 가른다.
 SMALL_READ_PEAK_BYTES = 1024 * 1024
 

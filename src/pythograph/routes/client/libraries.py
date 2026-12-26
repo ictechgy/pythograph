@@ -215,7 +215,7 @@ class ClientTracker:
             # 람다 매개변수·컴프리헨션 변수(`[c.get(…) for c in clients]`)는 철자가 같은 바깥 클라이언트가 아니다.
             if self.resolver.inline_binding(scope, expr) is not None:
                 return None
-            return self._name(scope, expr.id, depth)
+            return self._name(self.resolver.reading_scope(scope, expr), expr.id, depth)
         if isinstance(expr, ast.Attribute):
             return self._attribute(scope, expr, depth)
         if isinstance(expr, ast.Await):

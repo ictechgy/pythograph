@@ -997,13 +997,13 @@ def test_wrapper_file_must_be_a_regular_file(make_project: MakeProject, tmp_path
 
 
 def test_oversized_wrapper_file_reads_only_the_byte_budget(make_project: MakeProject, tmp_path: Path) -> None:
-    """4 MiB를 넘는 선언 파일은 상한+1바이트만 읽고 선언 오류(64)다. 전에는 파일 전체를 메모리에 올린 뒤 잘랐다."""
+    """1 MiB를 넘는 선언 파일은 상한+1바이트만 읽고 선언 오류(64)다. 전에는 파일 전체를 메모리에 올린 뒤 잘랐다."""
     path = tmp_path / "wrappers.json"
     with path.open("wb") as handle:
         handle.truncate(16 * MAX_WRAPPERS_BYTES)  # 내용은 0바이트로 채운 희소 파일이다.
     tracemalloc.start()
     try:
-        with pytest.raises(WrapperDeclarationError, match="larger than 4 MiB"):
+        with pytest.raises(WrapperDeclarationError, match="larger than 1 MiB"):
             load_wrappers(path)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
@@ -1012,13 +1012,13 @@ def test_oversized_wrapper_file_reads_only_the_byte_budget(make_project: MakePro
     root = make_project({"a.py": "X = 1\n"})
     code, out, err = run_cli(["routes", "--role", "client", "--project", str(root), "--wrappers", str(path)])
     assert (code, out) == (64, "")
-    assert "larger than 4 MiB" in err
+    assert "larger than 1 MiB" in err
 
 
 def test_small_wrapper_file_reserves_no_cap_sized_buffer(tmp_path: Path) -> None:
-    """작은 선언 파일을 읽을 때 4 MiB 상한만큼 버퍼를 미리 잡지 않는다.
+    """작은 선언 파일을 읽을 때 상한(당시 4 MiB, 지금 1 MiB)만큼 버퍼를 미리 잡지 않는다.
 
-    `read(4 MiB + 1)`은 몇십 바이트 파일에도 상한 크기 버퍼를 먼저 할당해 할당 최고점이 약 4.2 MB였다(빠듯한
+    `read(상한 + 1)`은 몇십 바이트 파일에도 상한 크기 버퍼를 먼저 할당해 할당 최고점이 약 4.2 MB였다(빠듯한
     `RLIMIT_AS`에서 MemoryError, 내부 오류 2).
     """
     path = _wrappers(tmp_path, [])
@@ -1029,7 +1029,7 @@ def test_small_wrapper_file_reserves_no_cap_sized_buffer(tmp_path: Path) -> None
 
 @pytest.mark.skipif(not Path("/dev/fd").is_dir(), reason="/dev/fd가 없는 플랫폼")
 def test_oversized_wrapper_pipe_holds_one_cap_sized_buffer() -> None:
-    """크기를 모르는 파이프로 온 4 MiB 넘는 선언도 상한 크기 버퍼 하나만 잡고 선언 오류(64로 이어진다)다.
+    """크기를 모르는 파이프로 온 상한(1 MiB) 넘는 선언도 상한 크기 버퍼 하나만 잡고 선언 오류(64로 이어진다)다.
 
     조각 목록을 모았다가 이어 붙이던 판은 목록과 결과를 함께 쥐어 최고점이 상한의 약 2배(8.4 MB)라, 빠듯한
     `ulimit -v`에서 종료 64 대신 내부 오류 2였다(3차 리뷰 1). 일반 파일은 크기 힌트가 있어 이 경로를 타지 않는다.
@@ -1058,7 +1058,7 @@ def test_oversized_wrapper_pipe_holds_one_cap_sized_buffer() -> None:
     finally:
         os.close(read_end)
         writer_thread.join(5)
-    assert len(failures) == 1 and "larger than 4 MiB" in failures[0]
+    assert len(failures) == 1 and "larger than 1 MiB" in failures[0]
     assert peak < MAX_WRAPPERS_BYTES * 3 // 2
 
 

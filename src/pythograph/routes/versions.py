@@ -254,8 +254,44 @@ def _toml_code(line: str) -> tuple[str, str]:
     return "".join(kept), "".join(shape)
 
 
+#: 의존성을 선언하는 도구의 `[tool.<이름>]` 표다. 이 표와 그 하위 표에서만 `…dependencies` 키·표를 선언으로 읽는다.
+_DEPENDENCY_TOOLS = frozenset({"poetry", "uv", "pdm", "hatch", "rye"})
+
+#: 표 전체가 의존성 선언인 최상위 표다(`[dependency-groups]`, Pipfile의 `[packages]`·`[dev-packages]`).
+_DEPENDENCY_ROOT_TABLES = frozenset({"dependency-groups", "packages", "dev-packages"})
+
+
+def _table_parts(table: str) -> tuple[str, ...]:
+    """점으로 이은 TOML 표 이름을 조각으로 나눈다(따옴표·공백 제거).
+
+    Args:
+        table: 표 이름.
+
+    Returns:
+        조각 튜플.
+    """
+    return tuple(item.strip().strip("\"'") for item in table.split("."))
+
+
+def _declaring_table(parts: tuple[str, ...]) -> bool:
+    """표가 의존성을 선언할 수 있는 자리(`[project…]`, 아는 도구의 `[tool.<이름>…]`)인지 본다.
+
+    `[tool.mytool.packages]`처럼 이름만 비슷한 임의 도구의 표는 선언이 아니다. 그런 표의
+    `description = "TODO aiohttp>=3.12"`를 선언으로 읽으면 하한 없는 실제 선언보다 높은 버전을 증명한 것이 된다.
+
+    Args:
+        parts: 표 이름 조각.
+
+    Returns:
+        그렇다면 True.
+    """
+    if parts[:1] == ("project",):
+        return True
+    return parts[:1] == ("tool",) and len(parts) >= 2 and parts[1] in _DEPENDENCY_TOOLS
+
+
 def _dependency_table(table: str) -> bool:
-    """TOML 표 이름이 의존성 선언 표인지 본다.
+    """TOML 표 이름이 의존성 선언 표인지 본다(표의 모든 줄이 선언이다).
 
     `[project.optional-dependencies]`, `[dependency-groups]`, `[tool.poetry.dependencies]`,
     `[tool.poetry.group.dev.dependencies]`, `[tool.pdm.dev-dependencies]`, Pipfile의 `[packages]`·`[dev-packages]`다.
@@ -266,18 +302,19 @@ def _dependency_table(table: str) -> bool:
     Returns:
         그렇다면 True.
     """
-    return any(
-        part.endswith("dependencies") or part in ("dependency-groups", "packages", "dev-packages")
-        for part in (item.strip().strip("\"'") for item in table.split("."))
-    )
+    parts = _table_parts(table)
+    if len(parts) == 1:
+        return parts[0] in _DEPENDENCY_ROOT_TABLES
+    return _declaring_table(parts) and parts[-1].endswith("dependencies")
 
 
 def _toml_declarations(text: str) -> str:
     """`pyproject.toml`·`Pipfile`에서 의존성 선언 값만 남긴다.
 
-    남기는 것: 의존성 표(`_dependency_table`)의 모든 줄과, 그 밖의 표에서 이름이 `dependencies`로 끝나는 키
-    (`[project]`의 `dependencies`·`optional-dependencies`, `[tool.uv]`의 `dev-dependencies`)의 값(여러 줄 배열 포함).
-    여러 줄 문자열(`description = \"\"\"…\"\"\"`) 안의 줄은 선언이 아니다.
+    남기는 것: 의존성 표(`_dependency_table`)의 모든 줄과, 선언할 수 있는 표(`_declaring_table`: `[project]`, 아는
+    도구의 `[tool.<이름>…]`)에서 이름이 `dependencies`로 끝나는 키(`[project]`의 `dependencies`·
+    `optional-dependencies`, `[tool.uv]`의 `dev-dependencies`)의 값(여러 줄 배열 포함). 그 밖의 표와 표 머리 앞의
+    키는 이름이 비슷해도 선언이 아니다. 여러 줄 문자열(`description = \"\"\"…\"\"\"`) 안의 줄도 선언이 아니다.
 
     Args:
         text: 내용.
@@ -287,6 +324,7 @@ def _toml_declarations(text: str) -> str:
     """
     lines: list[str] = []
     table_kept = False
+    keys_kept = False
     depth = 0
     multiline = False
     for raw, ending in _split_lines(text):
@@ -298,10 +336,12 @@ def _toml_declarations(text: str) -> str:
         header = re.match(r"\s*\[\[?([^\[\]]+)\]\]?\s*$", line) if depth == 0 else None
         if header is not None:
             table_kept = _dependency_table(header.group(1))
+            keys_kept = _declaring_table(_table_parts(header.group(1)))
             lines.append(ending)
             continue
         key = re.match(r"\s*[\"']?([A-Za-z0-9_.-]+)[\"']?\s*=", line) if depth == 0 else None
-        kept = depth > 0 or table_kept or (key is not None and key.group(1).endswith("dependencies"))
+        named = keys_kept and key is not None and key.group(1).endswith("dependencies")
+        kept = depth > 0 or table_kept or named
         if kept:
             depth = max(depth + shape.count("[") - shape.count("]"), 0)
         lines.append((line if kept else "") + ending)
@@ -380,9 +420,39 @@ def declared_minimum(project: Project, package: str) -> tuple[int, int] | None:
         minimums.extend(
             spec_minimum(spec) for name, spec in _manifest_specs(path, text) if normalize_name(name) == package
         )
+        if _unconstrained(path, text, package):
+            # 지정자 없는 선언(`dependencies = ["aiohttp"]`, `aiohttp = "*"`, URL 참조)은 어떤 버전이든 받는다.
+            minimums.append(None)
     if not minimums or any(item is None for item in minimums):
         return None
     return min(item for item in minimums if item is not None)
+
+
+def _unconstrained(path: str, text: str, package: str) -> bool:
+    """선언 파일에 패키지를 버전 지정자 없이 적은 자리가 있는지 본다.
+
+    지정자 정규식은 지정자가 붙은 선언만 찾으므로, 지정자 없는 선언(`"aiohttp"`, `aiohttp[speedups]`,
+    `aiohttp = "*"`, `aiohttp @ git+…`)은 목록에 나오지 않는다. 그런 선언을 빼고 남은 하한만 보면 증명하지 못한 버전을
+    증명한 것이 된다. 선언 줄(`_declaration_text`)에서 패키지 이름이 요구 이름 자리에 나왔는데 그 자리에서 시작하는
+    지정자 일치가 없으면 지정자 없는 선언으로 센다. 잠금 파일은 항목마다 정확한 버전이 있어 보지 않는다.
+
+    Args:
+        path: 파일 경로.
+        text: 내용.
+        package: 정규화한 패키지 이름.
+
+    Returns:
+        있으면 True.
+    """
+    name = PurePosixPath(path).name
+    if name.endswith(".lock"):
+        return False
+    declarations = _declaration_text(name, text)
+    patterns = [_REQUIREMENT, _POETRY] if name in ("pyproject.toml", "Pipfile") else [_REQUIREMENT]
+    constrained = {match.start("name") for pattern in patterns for match in pattern.finditer(declarations)}
+    spelled = "[-_.]+".join(re.escape(part) for part in package.split("-"))
+    mention = re.compile(rf"(?im)(?:^|(?<=[\"'\s,\[]))(?P<name>{spelled})(?![A-Za-z0-9._-])")
+    return any(match.start("name") not in constrained for match in mention.finditer(declarations))
 
 
 def _compact(spec: str) -> str:

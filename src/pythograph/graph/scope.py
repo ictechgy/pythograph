@@ -212,7 +212,7 @@ class Resolver:
             inline = self.inline_binding(scope, expr)
             if inline is not None:
                 return UnknownValue(inline)
-            return self.name_value(scope, expr.id, depth + 1)
+            return self.name_value(self.reading_scope(scope, expr), expr.id, depth + 1)
         if isinstance(expr, ast.Attribute):
             return self.member_value(scope, self.value(scope, expr.value, depth + 1), expr.attr, depth + 1)
         if isinstance(expr, ast.Call):
@@ -242,6 +242,32 @@ class Resolver:
             return None
         return _INLINE_REASONS.get(owner.kind)
 
+    def reading_scope(self, scope: Definition, node: ast.Name) -> Definition:
+        """이름 읽기를 풀기 시작할 정의를 돌려준다.
+
+        람다 본문과 컴프리헨션은 감싼 정의의 범위 안에서 방문하지만, 클래스 본문 안에 있으면 클래스 이름공간을 보지
+        못한다(파이썬에서 클래스 본문의 이름은 본문 바로 아래 식에서만 보인다). `class C: load = …;
+        rows = [load() for _ in [1]]`의 `load`와 `class C: URL = …; send = lambda: get(URL)`의 `URL`은 모듈 이름이다.
+        그런 읽기는 클래스를 건너뛴 바깥 정의에서 풀기 시작한다. 컴프리헨션의 첫 반복 대상 식처럼 클래스 본문에서
+        바로 평가되는 읽기는 그대로다.
+
+        Args:
+            scope: 이름을 담은 정의.
+            node: 이름 노드(읽기).
+
+        Returns:
+            이름을 찾기 시작할 정의.
+        """
+        if scope.kind != "class":
+            return scope
+        use = scope.module.lexical().use_scope(node)
+        if use is None or use.kind not in (LAMBDA, COMPREHENSION):
+            return scope
+        current = scope
+        while current.kind == "class" and current.parent is not None:
+            current = current.parent
+        return current
+
     def name_value(self, scope: Definition, name: str, depth: int) -> Value:
         """이름을 어휘 범위 규칙대로 푼다.
 
@@ -268,23 +294,27 @@ class Resolver:
             current = current.parent
         return UnknownValue("unresolved-name")
 
-    def binding_candidates(self, scope: Definition, node: ast.Name) -> list[Value] | None:
+    def binding_candidates(self, scope: Definition, node: ast.Name, depth: int = 0) -> list[Value] | None:
         """이름이 그 범위에서 둘 이상의 서로 다른 묶음을 가지면 묶음마다의 값을 돌려준다.
 
         값 해석은 여러 번 묶인 이름을 모르는 값으로 두거나(지역, 프로젝트 대상이 섞인 전역) 외부 값끼리면 이름
         해석기가 고른 하나를 쓴다(`_rebound_module_name`). 어느 외부 함수인지가 사실을 바꾸는 소비자(HTTP 클라이언트의
         `get`·`post`)는 이 후보들로 다시 판정한다.
 
+        한 번만 묶인 이름이 다른 이름의 별칭이면(`send = go`) 그 이름의 후보를 그대로 물려받는다. 별칭을 하나 거쳤다고
+        `go`의 여러 묶음 가운데 이름 해석기가 고른 하나가 확정되지는 않는다.
+
         Args:
             scope: 이름을 쓰는 범위.
             node: 이름 노드.
+            depth: 별칭을 따라간 깊이.
 
         Returns:
             묶음별 값 목록, 한 번만 묶였거나 람다·컴프리헨션 이름이면 None.
         """
         if self.inline_binding(scope, node) is not None:
             return None
-        current: Definition | None = scope
+        current: Definition | None = self.reading_scope(scope, node)
         first = True
         while current is not None and current.kind != "module":
             if first or current.kind != "class":
@@ -292,13 +322,33 @@ class Resolver:
                 if node.id in bindings.globals:
                     break
                 if node.id in bindings.names and node.id not in bindings.nonlocals:
-                    return self._candidate_values(current, bindings.names[node.id])
+                    return self._alias_candidates(current, bindings.names[node.id], depth)
             first = False
             current = current.parent
         module = self.index.definitions.get(symbol_id(scope.path, MODULE_NAME))
         if module is None:
             return None
-        return self._candidate_values(module, self.bindings(module).names.get(node.id, []))
+        return self._alias_candidates(module, self.bindings(module).names.get(node.id, []), depth)
+
+    def _alias_candidates(self, scope: Definition, bindings: list[Binding], depth: int) -> list[Value] | None:
+        """묶음 목록의 후보 값을 구한다. 유일한 묶음이 이름 별칭이면 그 이름의 후보를 따라간다.
+
+        Args:
+            scope: 묶음이 있는 범위.
+            bindings: 묶음 목록.
+            depth: 별칭을 따라간 깊이.
+
+        Returns:
+            값 목록, 후보가 하나뿐이면 None.
+        """
+        found = self._candidate_values(scope, bindings)
+        if found is not None:
+            return found
+        distinct = distinct_bindings(bindings)
+        if len(distinct) != 1 or distinct[0].kind != "assign" or depth >= MAX_VALUE_DEPTH:
+            return None
+        value = distinct[0].value
+        return self.binding_candidates(scope, value, depth + 1) if isinstance(value, ast.Name) else None
 
     def _candidate_values(self, scope: Definition, bindings: list[Binding]) -> list[Value] | None:
         """묶음 목록이 둘 이상이면 묶음마다 값을 푼다.
@@ -503,6 +553,11 @@ class Resolver:
             rebound = self._rebound_module_name(path, name, depth + 1)
             if rebound is not None:
                 return rebound
+            # 경유지의 이름을 다른 곳에서 다시 쓰면(`helper.target = other`, 그 모듈 함수의 `global target` 대입)
+            # 그 이름을 거친 읽기는 원래 정의에 닿지 않을 수 있다. 정의를 가진 모듈의 쓰기만 보면 재수출을 한 번
+            # 거친 것만으로 원래 대상이 되살아난다.
+            if self._module_name_rewritten(path, name):
+                return UnknownValue("rebound-global")
         return None
 
     def symbol_value(self, symbol: Symbol | None, depth: int, origin: str | None = None) -> Value:
@@ -679,14 +734,28 @@ class Resolver:
         name = _node_name(definition.node)
         if parent is None or parent.kind != "module" or not name:
             return False
-        key = (parent.id, name)
+        return self._module_name_rewritten(parent.path, name)
+
+    def _module_name_rewritten(self, path: str, name: str) -> bool:
+        """모듈 수준 이름을 모듈 본문 밖에서 다시 쓰는지 본다(`global` 대입, 그 모듈로 풀리는 수신자의 속성 쓰기).
+
+        정의한 모듈의 이름(`definition_rebound`)과 그 정의에 닿기까지 거친 import 묶음(`_rebound_route`)이 같은
+        판정을 쓴다.
+
+        Args:
+            path: 모듈 경로.
+            name: 이름.
+
+        Returns:
+            다시 쓰면 True.
+        """
+        key = (symbol_id(path, MODULE_NAME), name)
         cached = self._rewritten.get(key)
         if cached is None:
             # 판정 중 다시 들어오면(수신자 식이 이 이름을 거친다) 추측하지 않고 다시 묶인 것으로 둔다.
             self._rewritten[key] = True
-            cached = name in self._global_writer_names().get(parent.path, set()) or any(
-                isinstance(receiver, ModuleValue) and receiver.path == parent.path
-                for receiver in self._write_receivers(name)
+            cached = name in self._global_writer_names().get(path, set()) or any(
+                isinstance(receiver, ModuleValue) and receiver.path == path for receiver in self._write_receivers(name)
             )
             self._rewritten[key] = cached
         return cached

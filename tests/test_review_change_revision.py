@@ -428,7 +428,7 @@ def test_ignored_analyzed_file_withholds_the_revision(repository: Path) -> None:
 
 
 def test_ignored_project_configuration_withholds_the_revision(repository: Path) -> None:
-    """`.gitignore`가 가린 `pyproject.toml`도 그래프를 바꾼다(라이브러리 판정). 그런 트리는 HEAD가 분석한 입력이 아니다."""
+    """`.gitignore`가 가린 `pyproject.toml`도 그래프를 바꾼다. 그런 트리의 HEAD는 분석한 입력이 아니다."""
     write(repository, ".gitignore", "pyproject.toml\nsetup.cfg\n")
     head = commit(repository)
     code, out, err = run_cli(["graph", "--project", str(repository), "--generated-at", GENERATED_AT])

@@ -242,7 +242,7 @@ class PartBuilder:
             # 람다 매개변수·컴프리헨션 변수는 철자가 같은 바깥 지역 변수·모듈 상수가 아니다.
             if self.resolver.inline_binding(scope, expr) is not None:
                 return (Value(),)
-            return self._name(scope, expr.id, depth)
+            return self._name(self.resolver.reading_scope(scope, expr), expr.id, depth)
         if isinstance(expr, ast.Attribute):
             text = self.attribute_string(scope, expr, depth)
             return (Literal(text),) if text is not None else (Value(),)
@@ -388,11 +388,17 @@ class PartBuilder:
         receiver = self.resolver.value(scope, expr.value)
         if isinstance(receiver, (ClassValue, InstanceValue)):
             return self.class_attribute(receiver.definition, expr.attr, receiver.exact, depth)
-        if not isinstance(receiver, ModuleValue) and self._locally_bound(scope, expr):
+        local = self._locally_bound(scope, expr)
+        if not isinstance(receiver, ModuleValue) and local:
             # 수신자 이름을 매개변수·지역 변수·람다·컴프리헨션이 가리면(`def run(cfg): cfg.BASE`) 같은 철자의 모듈이
             # 아니다.
             return None
-        symbol = self.resolver.symbols.resolve_expr(scope.path, expr)
+        if isinstance(receiver, ModuleValue) and local:
+            # 지역에서 묶은 모듈(`import cfg2 as cfg`)이다. 속성은 수신자가 가리키는 모듈에서 찾는다. 식의 철자로
+            # 찾으면 모듈 수준의 같은 이름(`import cfg`)이 가리키는 다른 모듈의 상수를 읽는다.
+            symbol = self.resolver.symbols.resolve_name(receiver.path, expr.attr)
+        else:
+            symbol = self.resolver.symbols.resolve_expr(scope.path, expr)
         if isinstance(symbol, ValueSymbol) and self.constants.proven(symbol.path, symbol.name):
             return _joined_literal(self._symbol_parts(symbol, depth))
         return None
@@ -414,7 +420,7 @@ class PartBuilder:
             return False
         if self.resolver.inline_binding(scope, root) is not None:
             return True
-        return self.local_binding(scope, root.id) is not None
+        return self.local_binding(self.resolver.reading_scope(scope, root), root.id) is not None
 
     def module_constant(self, path: str, name: str, depth: int) -> tuple[Part, ...]:
         """모듈 전역 이름을 증명한 상수면 그 값 조각으로 바꾼다.
@@ -552,7 +558,7 @@ class PartBuilder:
             값 조각 하나.
         """
         if isinstance(argument, ast.Name) and self.resolver.inline_binding(scope, argument) is None:
-            binding = self.local_binding(scope, argument.id)
+            binding = self.local_binding(self.resolver.reading_scope(scope, argument), argument.id)
             if binding is not None and binding.kind == "param":
                 return (Value(parameter=argument.id),)
         return (Value(),)

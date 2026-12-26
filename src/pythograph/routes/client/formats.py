@@ -79,9 +79,14 @@ def _stray(template: str) -> bool:
 def format_pieces(template: str) -> list[Piece] | None:
     """`str.format` 템플릿을 조각으로 나눈다.
 
-    위치 번호는 CPython처럼 ASCII 10진 숫자만 받는다. `str.isdigit`은 위첨자(`²`)·다른 문자 체계의 숫자(`٠`)에도
-    참이지만 `str.format`은 그런 이름을 키워드 이름으로 읽으므로(`KeyError`) 위치로 바꾸지 않는다. 자동 번호(`{}`)와
-    수동 번호(`{0}`)를 섞은 템플릿은 실행하면 `ValueError`이므로 확정하지 않는다.
+    위치 번호는 ASCII 10진 숫자만 받는다. 보수적인 정책이다: `str.isdigit`은 위첨자(`²`)에도 참이지만 그 이름은
+    `int()`로 바꿀 수 없고, CPython은 다른 문자 체계의 10진 숫자(`"{٠}".format("abc")`는 `"abc"`)를 위치로 받지만
+    여기서는 그런 이름을 위치로 바꾸지 않고 키워드 이름으로 둔다. 그 이름의 키워드 인자는 없으므로 그 자리는 값을
+    모르는 조각이 되고, 틀린 인자를 끼워 넣는 일은 없다.
+
+    자동 번호(`{}`)와 수동 번호(`{0}`)를 섞은 템플릿은 실행하면 `ValueError`이므로 확정하지 않는다. 번호 상태는 형식
+    지정자 안의 중첩 필드와 함께 센다: `"{0:{}}"`는 섞은 것이고(`ValueError`), `"{:{}}/{}"`의 마지막 `{}`는 세 번째
+    인자다.
 
     Args:
         template: 템플릿 문자열.
@@ -111,7 +116,33 @@ def format_pieces(template: str) -> list[Piece] | None:
             manual = True
         else:
             key = name
+        nested = _nested_numbering(spec or "")
+        if nested is None:
+            return None
+        automatic += nested[0]
+        manual = manual or nested[1]
         if manual and automatic:
             return None
         pieces.append(Field(key, not spec and conversion in (None, "s")))
     return pieces
+
+
+def _nested_numbering(spec: str) -> tuple[int, bool] | None:
+    """형식 지정자 안의 중첩 필드(`{0:{width}}`의 `{width}`)가 쓰는 번호를 센다.
+
+    CPython은 필드 이름 다음에 그 지정자의 중첩 필드를 같은 번호 상태로 처리한다.
+
+    Args:
+        spec: 형식 지정자.
+
+    Returns:
+        (자동 번호 필드 수, 수동 번호 필드가 있는지), 지정자를 읽지 못하면 None.
+    """
+    if "{" not in spec:
+        return 0, False
+    try:
+        parsed = list(string.Formatter().parse(spec))
+    except ValueError:
+        return None
+    names = [name for _, name, _, _ in parsed if name is not None]
+    return sum(1 for name in names if name == ""), any(name.isascii() and name.isdigit() for name in names)

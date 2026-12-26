@@ -302,8 +302,9 @@ class LexicalIndex:
         """안쪽 함수의 `nonlocal` 쓰기를 그 이름을 가진 바깥 함수 범위의 묶음으로 더한다."""
         for scope in self._scopes:
             for name in sorted(scope.declared_nonlocal & set(scope.bound)):
+                # `nonlocal`은 함수 범위의 이름만 가리킨다. 사이의 클래스 본문이 같은 철자를 묶어도 건너뛴다.
                 holder = scope.parent
-                while holder is not None and not _owns(holder, name):
+                while holder is not None and (holder.kind == CLASS or not _owns(holder, name)):
                     holder = holder.parent
                 if holder is not None:
                     holder.bind(name, None, None, True)
