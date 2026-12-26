@@ -178,9 +178,12 @@ class _ScopeVisitor(ast.NodeVisitor):
             for child in ast.walk(generator.target)
             if isinstance(child, ast.Name)
         }
+        # 맨 바깥 `for`의 반복 대상 식만 컴프리헨션 밖(감싼 범위)에서 평가된다.
+        self.visit(node.generators[0].iter)
         self.shadowed.append(names)
-        for generator in node.generators:
-            self.visit(generator.iter)
+        for position, generator in enumerate(node.generators):
+            if position:
+                self.visit(generator.iter)
             for condition in generator.ifs:
                 self.visit(condition)
         for element in _comprehension_elements(node):

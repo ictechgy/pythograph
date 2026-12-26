@@ -196,10 +196,34 @@ class Evaluator:
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             return _concatenate(self._sized(path, node.left, depth + 1), self._sized(path, node.right, depth + 1))
         if isinstance(node, ast.Name):
-            return self._name(path, node.id, depth)
+            return self._name_node(path, node, depth)
         if isinstance(node, ast.Attribute):
             return self._attribute(path, node, depth)
         return UNKNOWN, 0
+
+    def _name_node(self, path: str, node: ast.Name, depth: int) -> Sized:
+        """이름 읽기를 그 자리의 어휘 범위대로 평가한다.
+
+        함수·클래스 본문·람다·컴프리헨션 안의 이름이 그 범위의 묶음(매개변수·지역 대입·반복 변수 등)을 읽으면 같은
+        철자의 모듈 상수를 쓰지 않는다. 단순 대입 한 번으로 증명된 지역 값만 따라가고(`LexicalIndex.single_value`),
+        나머지는 모른다.
+
+        Args:
+            path: 식이 있는 모듈 경로.
+            node: 이름 노드.
+            depth: 깊이.
+
+        Returns:
+            (값 또는 `UNKNOWN`, 크기).
+        """
+        index = self.symbols.index(path)
+        if index is not None:
+            lexical = index.lexical()
+            owner = lexical.owner(node)
+            if owner is not None:
+                local = lexical.single_value(node, owner)
+                return self._sized(path, local, depth + 1) if local is not None else (UNKNOWN, 0)
+        return self._name(path, node.id, depth)
 
     def _items(self, path: str, elements: list[ast.expr], depth: int) -> Sized:
         """목록·튜플·집합 리터럴의 원소를 평가한다.
@@ -282,6 +306,10 @@ class Evaluator:
         Returns:
             (값 또는 `UNKNOWN`, 크기).
         """
+        index = self.symbols.index(path)
+        if index is not None and index.shadowed(node):
+            # 수신자 이름이 지역 묶음(매개변수 `cfg`, 지역 import 등)이면 같은 철자의 모듈 수준 이름이 아니다.
+            return UNKNOWN, 0
         base = self.symbols.resolve_expr(path, node.value)
         if base is not None and getattr(base, "dotted", None) == "django.conf.settings":
             return self._setting(node.attr)
