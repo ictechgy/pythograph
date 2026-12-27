@@ -96,6 +96,30 @@
     다른 철자(`PYPROJECT.TOML`·`SETUP.CFG`)도 캡처해 실제 이름으로 펼친다. 일반 graph만 라이브러리로 보고 스냅숏은 모듈
     함수를 `bound`로 올리던 불일치를 없앴다. 무시된 `build/pyvenv.cfg`가 커밋된 `build` 패키지를 분석에서 빼면
     `revision`을 싣지 않는다(추적하는 파이썬 파일이 없는 보통의 가상 환경은 그대로 HEAD다).
+- PR #38 재검토(3차) 후속. 2차 수정의 새 코드가 좁은 변형에서 낸 틀린 정적 사실을 고쳤다.
+  - client: 경유 모듈 속성을 HTTP 함수가 아닌 값으로 덮어쓴 호출(`helper.go = local` 뒤 `helper.go(...)`)을 동사 모르는
+    요청으로도 내지 않는다. 가져온 이름을 같은 모듈에서 다시 묶으면 양쪽 후보를 합친다(겹치는 한 동사로 줄이지 않는다).
+    `@staticmethod`의 첫 매개변수와 클래스로 부른 메서드의 첫 인자(`Setup.change(helper)`)는 `self`가 아니라 넘긴 객체라
+    그 쓰기(`cfg.BASE = …`)가 모듈 상수를 바꾼다. `urlopen(req, data=…)`·`opener.open(req, data=…)`는 `req.data`를 바꾸므로
+    같은 요청 객체의 다른 전송을 GET으로 확정하지 않는다. ASCII가 아닌 십진 숫자 서식 번호(`{٠}`, `{:{٠.real}}`)는
+    CPython이 인자 번호로 읽으므로 풀지 않는다.
+  - client 선언: 인라인 표(`project = {description = "TODO aiohttp>=3.12", dependencies = ["requests"]}`)는 값을 TOML로
+    읽어(3.11 이상 `tomllib`, 3.10은 같은 답을 내는 내장 읽개) 의존성 키의 값만 선언으로 본다. 읽지 못한 인라인 표는 버전
+    증거로 쓰지 않는다.
+  - routes(Django·DRF): 클래스 본문 끝의 `del post`로 지운 메서드·속성은 그 클래스의 사전에 없다(기반의 값이 보인다).
+    함수 매개변수가 수신자인 `http_method_names` 변경(`def narrow(Other): …`, `narrow(Custom)`)은 이름이 같은 모듈
+    클래스가 아니라 넘긴 클래스에 닿고, 인자를 풀지 못하면 모든 뷰에 닿는다. `urlpatterns *= 0`은 목록을 제자리에서
+    비우고, 횟수를 모르거나 조건 아래이거나 다른 누적 연산자면 그 목록을 확정하지 않는다. 연쇄 비교의 셋째 피연산자부터
+    (`0 > 1 > len(r.urls)`)·클래스 본문·주석 안의 `r.urls`는 캐시를 증명하지 못하고, 함수 기본값·장식자의 읽기는 증명한다.
+    `reset(r.urls)`는 캐시된 목록 객체를 넘긴다.
+  - routes(Flask): `setattr`·`delattr`는 내장 함수임을 증명했을 때만 설정 쓰기로 읽는다. 모듈이 같은 이름을 정의·import·
+    대입했으면(`def setattr(*args): pass`) 값을 모르는 쓰기이고 `builtins.setattr(…)`는 그대로 읽는다.
+  - persistence: 클래스 본문의 조건 블록 대입(`if False: SQL = …`)·반복 대상·`del`이 건드린 이름으로 SQL을 확정하지 않는다
+    (맨 위 `del` 뒤에서만 읽으면 바깥 값이다). SQLAlchemy는 한 클래스 안에서 마지막 대입을 속성으로 읽고(`id`를 두 번
+    대입한 추상 부모는 `last_id`) 클래스 사이에서만 MRO의 첫 선언을 쓴다. `del`·컬럼이 아닌 값으로 다시 묶은 속성은 컬럼이
+    아니고, 조건 블록이 다시 묶을 수 있는 컬럼은 이름을 확정하지 않는다.
+  - revision: 가상 환경 표식을 디렉터리 목록의 실제 철자로 인덱스와 대조한다. 대소문자를 가리지 않는 파일 시스템에서
+    추적하는 `build/PYVENV.CFG`를 추적하지 않는 `build/pyvenv.cfg`로 세어 깨끗한 작업 트리의 `revision`을 빼지 않는다.
 - 같은 점 경로를 다시 정의한 함수·메서드·클래스(property setter, `@overload` 스텁 뒤 구현, `singledispatch`의
   `@f.register def _`, 모듈·클래스·함수 안 조건부 정의)는 첫 정의 본문만 훑어 뒤 정의의 호출 간선이 한계 없이 사라졌다.
   이제 모든 정의의 본문·장식자·이름 묶음을 한 정점에 모은다. `typing`·`typing_extensions`의 `@overload` 스텁만(모듈 import로

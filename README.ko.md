@@ -588,7 +588,8 @@ pythograph는 이 git 호출이 그런 명령에 닿는 것으로 아는 경로�
   저장소 루트가 프로젝트 디렉터리가 아닌 경우(빈·깨진 `.git`이면 git이 부모 저장소로 올라간다), 인덱스 항목에
   assume-unchanged·skip-worktree 표시가 있는 경우(`git status`가 그 파일의 변경을 보고하지 않는다. sparse checkout은
   `revision`을 자동으로 싣지 않는다), 분석한 파이썬 파일이나 프로젝트 설정 파일(`pyproject.toml`·`setup.cfg`·`setup.py`, 대소문자 무관)을 git이 추적하지 않는 경우(`.gitignore`가 가린 파일 등),
-  추적하지 않는 `pyvenv.cfg`가 추적하는 파이썬 파일을 분석에서 뺀 경우(커밋된 `build/__init__.py` 옆의 무시된 `build/pyvenv.cfg`),
+  추적하지 않는 `pyvenv.cfg`가 추적하는 파이썬 파일을 분석에서 뺀 경우(커밋된 `build/__init__.py` 옆의 무시된 `build/pyvenv.cfg`.
+  표식은 디스크의 실제 철자로 대조하므로 대소문자를 가리지 않는 파일 시스템에서 추적하는 `build/PYVENV.CFG`는 그대로 HEAD다),
   git 명령이 64 MiB 넘게 쓴 경우다. `change-impact`는 저장소 루트가 아닌 `--project`를 거부한다.
 - 나머지 git 설정은 여전히 git이 무엇을 보고할지를 정하고(예: `core.worktree`), 위에서 막은 경로 밖의 설정은 그대로 믿는다.
   그래서 자동 `revision`은 `.git` 디렉터리만큼만 믿을 수 있다. `.git`을 신뢰하지 않는 트리라면 `--revision <id>`를 준다.

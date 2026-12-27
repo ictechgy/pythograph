@@ -324,7 +324,9 @@ tsograph는 기본이 `bound`지만 pythograph는 `direct`를 유지한다. [DOG
     대조하므로 추적하는 `PYPROJECT.TOML`은 그대로 HEAD다)이 인덱스에 없는 경우(`.gitignore`가
     가린 파일은 status에 나오지 않는다. 가려진 `pyproject.toml`의 `[project]`도 그래프를 바꾼다), 추적하지 않는 가상 환경
     표식이 추적하는 파이썬 파일을 분석에서 뺀 경우(`build/__init__.py`는 커밋에 있고 `build/pyvenv.cfg`만 무시되면 작업
-    트리의 그래프는 `build`를 건너뛰지만 HEAD의 그래프는 읽는다. 추적하는 파이썬 파일이 없는 보통의 `venv/`는 해당하지 않는다), git 출력이
+    트리의 그래프는 `build`를 건너뛰지만 HEAD의 그래프는 읽는다. 추적하는 파이썬 파일이 없는 보통의 `venv/`는 해당하지 않는다.
+    표식도 디렉터리 목록의 실제 철자로 대조한다: 대소문자를 가리지 않는 파일 시스템에서 추적하는 `build/PYVENV.CFG`는
+    표식이면서 추적 파일이라 그대로 HEAD다), git 출력이
     64 MiB를 넘은 경우다. 인덱스 목록은 통째로 나누지 않고 항목 하나씩 훑는다.
   - 모든 git 호출에 `GIT_NO_REPLACE_OBJECTS=1`(대체 참조 `git replace`를 따르지 않는다)과 `GIT_ALLOW_PROTOCOL=""`·
     `-c protocol.allow=never`(어떤 전송도 시작하지 않는다)를 준다.

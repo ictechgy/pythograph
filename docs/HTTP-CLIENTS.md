@@ -44,7 +44,10 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
   서버에 `put`으로 가서 동사가 아니다(methodDynamic). 그 밖은 `methodDynamic: true`.
 - urllib 동사: `Request(method=리터럴)`이면 그 값, 없으면 보낼 데이터(`urlopen`의 `data`가 None이 아니면 그것, 아니면
   `Request`의 `data`)가 없거나 None 리터럴이면 GET, None이 아닌 리터럴이면 POST, 모르면 methodDynamic. `urlopen` 인자가
-  매개변수처럼 무엇인지 모르는 값이면 Request일 수 있어 methodDynamic이다. `Request` 객체를 만든 뒤 `method`·`data`·
+  매개변수처럼 무엇인지 모르는 값이면 Request일 수 있어 methodDynamic이다. 전송에 `data`를 넘기면
+  (`urlopen(req, data=b"X")`, `opener.open(req, data=…)`, 무엇을 넘기는지 모르는 `**options`) 그 호출이 `req.data`를 바꾸므로
+  같은 요청 객체의 다른 전송은 GET으로 확정하지 않는다(methodDynamic. `data=None`과 `Request(method=리터럴)`은 그대로
+  확정한다). `Request` 객체를 만든 뒤 `method`·`data`·
   `full_url`·`get_method`를 바꾸거나 다른 함수로 넘기거나 `*args`·`**kwargs`로 만들면 URL·동사를 모른다(dynamic·
   methodDynamic). 넘겨도 되는 호출은 **풀린 대상**이 urllib의 전송(`urllib.request.urlopen`, `build_opener()`가 돌려준
   객체의 `.open`)일 때뿐이다. 철자로 정하지 않는다: 사용자 함수 `open(req)`·모르는 수신자의 `session.open(req)`는 객체를
@@ -90,7 +93,11 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
   (`constants.API_ROOT = …`, 리터럴 `setattr`)이나 수신자 타입을 모르는 같은 이름의 속성 대입(`sys.modules[__name__].API_ROOT = …`,
   타입 모르는 매개변수의 `target.API_ROOT = …`)이 있으면 상수가 아니다. 재수출을 거친 이름은 거쳐 간 모든 모듈 이름의
   쓰기를 본다(`cfg`가 `cfg2.BASE`를 다시 내보내면 `cfg.BASE = …` 하나로도 `cfg2.BASE`를 접지 않는다). 동사 별칭도 같다:
-  다른 모듈에서 두 번 묶인 별칭(`if False:` 가지 포함)은 `from helper import go`·`helper.go(...)`로 써도 한 동사가 아니다. 어느 범위든 `globals()`를, 모듈 수준에서 `vars()`·
+  다른 모듈에서 두 번 묶인 별칭(`if False:` 가지 포함)은 `from helper import go`·`helper.go(...)`로 써도 한 동사가 아니다.
+  가져온 이름을 쓰는 모듈에서 다시 묶으면 양쪽 후보를 합치고(겹치는 한 동사로 줄이지 않는다), 경유 모듈의 속성을 다른
+  값으로 덮어썼으면(`helper.go = local`) 그 호출은 HTTP 요청으로 내지 않고 `route-call-coverage:`로 센다. 메서드의 첫
+  매개변수에 쓴 속성은 `self`·`cls`의 것이지만, `@staticmethod`의 첫 매개변수와 클래스로 부른 메서드의 첫 인자
+  (`Setup.change(helper)`)는 넘긴 객체라 그 쓰기(`cfg.BASE = …`)는 모듈 속성 쓰기다. 어느 범위든 `globals()`를, 모듈 수준에서 `vars()`·
   `locals()`를 부르는 모듈의 이름도 상수가 아니다(`globals()["API_ROOT"] = …`처럼 이름공간 사전으로 다시 쓸 수 있다 — 그래프의
   모듈 전역 판정과 같은 규칙이다). 쓰는 모듈에서도 그 이름이 한 번만 묶여야 한다(import 뒤 다시 대입하거나 쓰는 모듈이
   `globals()`를 부르면 아니다). 대문자 이름 관례는 증명으로 쓰지 않는다. 상수의 값은 문자열 리터럴이거나 증명한 상수들의
@@ -101,10 +108,11 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
   필드(`method: str = "GET"`은 생성자 인자로 바뀐다)·`@overload` 스텁 뒤 구현 본문의 대입도 같다.
 - **지역 이름**: 한 범위에서 한 번만 대입된 이름(바깥 함수 포함, 클래스 범위는 건너뜀)은 초기식을 따라간다. 매개변수는 값이다.
   람다 매개변수·컴프리헨션 변수는 철자가 같은 모듈 상수를 가리는 값이다(컴프리헨션의 첫 반복 대상만 바깥 범위에서 평가한다).
-  `str.format` 템플릿은 ASCII 숫자만 위치 인덱스로 읽고, 자동 번호(`{}`)와 수동 번호(`{0}`)를 섞으면 풀지 않는다. 형식
+  `str.format` 템플릿은 ASCII 숫자 번호만 위치 인덱스로 풀고, 자동 번호(`{}`)와 수동 번호(`{0}`)를 섞으면 풀지 않는다. 형식
   지정자 안의 중첩 필드도 같은 번호 상태를 쓴다(`"{0:{}}"`는 `ValueError`라 풀지 않는다). 중첩 필드의 번호는 속성·첨자를
-  뗀 첫 부분으로 센다(`"{:{0.width}}"`도 자동·수동 혼용이라 풀지 않는다). ASCII 제한은 보수적 정책이다:
-  CPython은 `"{٠}".format("abc")`도 받지만 pythograph는 그런 템플릿을 dynamic으로 둔다.
+  뗀 첫 부분으로 센다(`"{:{0.width}}"`도 자동·수동 혼용이라 풀지 않는다). CPython은 ASCII가 아닌 십진 숫자도 인자 번호로
+  읽는다(`"{٠}".format("abc")`는 `abc`, `"{:{٠.real}}".format("abc")`는 번호 혼용 `ValueError`). pythograph는 그런 번호를
+  키워드 이름이나 자동 번호로 읽지 않고, 필드 이름이든 중첩 필드든 템플릿 전체를 dynamic으로 둔다.
   클래스 본문 안의 람다 본문·컴프리헨션 본문은 파이썬처럼 클래스 이름공간을 건너뛰어 모듈(또는 바깥 함수)의 이름을
   읽고, 함수 안 `import cfg2 as cfg`의 `cfg.BASE`는 지역에 묶인 모듈 `cfg2`의 상수다(모듈 수준 `import cfg`가 아니다).
   끝 지역 변수의 초기식이 query 꼬리임을 증명하면(`"?" + urlencode(q)`, `f"?page={n}" if n else ""`) query 꼬리로 뗀다.
@@ -139,7 +147,7 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
   - 3.12.0부터 base 세션의 절대 URL 요청이 base를 건너뛴다(3.11은 assert로 실패).
   - pythograph는 선언 파일(`uv.lock`·`poetry.lock`·`pdm.lock`·`Pipfile.lock`·`requirements*.txt`·`pyproject.toml`·`setup.cfg`·
     `Pipfile`)의 aiohttp 선언이 **모두** 하한을 가질 때 그중 가장 낮은 하한을 증명한 버전으로 쓴다(`==3.14.3`, `>=3.11,<4`,
-    `~=3.12.1`, poetry `^3.11`). 주석과 `description` 같은 다른 필드에 적힌 `aiohttp>=3.12`는 선언이 아니다. `pyproject.toml`에서는 `[project]`(`dependencies`·`optional-dependencies`), `[dependency-groups]`, 알려진 도구(`tool.poetry`·`tool.uv`·`tool.pdm`·`tool.hatch`·`tool.rye`)의 의존성 표·키만 선언이고, `[tool.<다른 도구>.packages]` 같은 표는 이름이 비슷해도 읽지 않는다. 점 키와 표 머리는 같은 경로로 정규화한다: 루트에 적은 `project.dependencies = […]`는 뒤의 `[project.optional-dependencies]` 표에 가려지지 않는 `[project]`의 선언이다. 지정자 없는 선언(`"aiohttp"`, `aiohttp[speedups]`, URL 참조)도 선언이므로 하나라도 있으면 다른 줄의 하한만으로 버전을 증명하지 않는다. 3.11 이상을 증명하지 못하면 경로 있는 base와 `/` 없는 상대 경로를, 3.12 이상을 증명하지 못하면
+    `~=3.12.1`, poetry `^3.11`). 주석과 `description` 같은 다른 필드에 적힌 `aiohttp>=3.12`는 선언이 아니다. `pyproject.toml`에서는 `[project]`(`dependencies`·`optional-dependencies`), `[dependency-groups]`, 알려진 도구(`tool.poetry`·`tool.uv`·`tool.pdm`·`tool.hatch`·`tool.rye`)의 의존성 표·키만 선언이고, `[tool.<다른 도구>.packages]` 같은 표는 이름이 비슷해도 읽지 않는다. 인라인 표(`project = {description = "TODO aiohttp>=3.12", dependencies = ["requests"]}`)는 값을 TOML로 읽어(3.11 이상은 표준 라이브러리 `tomllib`, 3.10은 같은 답을 내는 내장 읽개) 의존성 키의 값만 선언으로 보고, 읽지 못한 인라인 표는 지정자를 모두 지워 버전 증거로 쓰지 않는다. 점 키와 표 머리는 같은 경로로 정규화한다: 루트에 적은 `project.dependencies = […]`는 뒤의 `[project.optional-dependencies]` 표에 가려지지 않는 `[project]`의 선언이다. 지정자 없는 선언(`"aiohttp"`, `aiohttp[speedups]`, URL 참조)도 선언이므로 하나라도 있으면 다른 줄의 하한만으로 버전을 증명하지 않는다. 3.11 이상을 증명하지 못하면 경로 있는 base와 `/` 없는 상대 경로를, 3.12 이상을 증명하지 못하면
     base 세션의 절대 URL 요청을 주장하지 않는다(dynamic, 앞의 둘은 `ambiguous-base-join:`). 경로 있는 base가 `/`로 끝나지 않으면
     세션 생성이 실패하므로 그 세션의 모든 요청이 dynamic이다. `//`로 시작하는 경로는 yarl이 절대 URL로 읽어 주장하지 않는다.
 - **`urllib.parse.urljoin`**: 벡터가 없는 결합이라 결과를 주장하지 않는다(계약 "그 밖"). 두 번째 인자가 절대 URL이면 그대로

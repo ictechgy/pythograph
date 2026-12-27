@@ -107,8 +107,9 @@ pythograph가 Django(+Django REST framework)·Flask 프로젝트에서 isthmus h
     않았는데 사슬에 해석하지 못한 기반이 있으면 전처럼 Django 기본값으로 아는 method를 내고 method를 확정하지 못한 뷰로
     센다(아래 한계 표).
   - 한 본문에서는 그 이름을 묶는 마지막 맨 위 문장이 값을 정한다(맨 위 문장은 차례로 모두 실행된다, `class_body_values`).
-    그 문장이 이름 대입(값 있는 주석 대입 포함)이면 그 값, 함수·클래스 정의면 리터럴이 아닌 값이다. 그 문장이 블록 안
-    대입·누적 대입·`del`·풀어 쓰는 대입·바다코끼리(람다 기본값·매개변수 주석·값 없는 주석 안 포함)·`for` 대상·import이거나,
+    그 문장이 이름 대입(값 있는 주석 대입 포함)이면 그 값, 함수·클래스 정의면 리터럴이 아닌 값이다. 그 문장이 조건 없는
+    맨 위 `del`이면 그 이름은 이 클래스의 사전에 없어 사슬의 다음 클래스 값을 읽는다(`def post` 뒤 `del post`는 이 클래스의
+    핸들러가 아니다). 그 문장이 블록 안 대입·누적 대입·블록 안 `del`·풀어 쓰는 대입·바다코끼리(람다 기본값·매개변수 주석·값 없는 주석 안 포함)·`for` 대상·import이거나,
     이름을 `global`·`nonlocal`로 선언했거나(위치와 무관), 본문이 인자 없는 `vars()`·`locals()`, `exec(…)`·`eval(…)`,
     `sys._getframe()`·`inspect.currentframe()`을 부르면(그 클래스와 사슬에서 그 뒤의 모든 이름) 값을 모른다. 값 식이
     본문이 묶는 이름을 읽어도(`PATTERN = …; regex = PATTERN`, 클래스 사전의 이름이 모듈 상수를 가린다) 모른다. 앞 블록의
@@ -134,7 +135,10 @@ pythograph가 Django(+Django REST framework)·Flask 프로젝트에서 isthmus h
   Flask 3.1.3 `test_client`로 확인). 본문 밖의 쓰기는 프로젝트 전체에서 찾는다(`routes/class_writes.py`, 테스트 경로 제외):
   `V.http_method_names = …`·`V.http_method_names.remove("post")`·별칭을 거친 변경·`setattr`, 메서드 안
   `self.http_method_names = …`가 있으면 그 클래스의 동사를 확정하지 않고 `ANY`와 한계로 낸다. 읽기만 하는
-  쓰임(`len(V.http_method_names)`)은 사실을 그대로 둔다. 남은 모양: 프로젝트 클래스 장식자·기반 `__init_subclass__`·
+  쓰임(`len(V.http_method_names)`)은 사실을 그대로 둔다. 수신자가 함수 매개변수면
+  (`def narrow(Other): Other.http_method_names.remove("post")`) 이름이 같은 모듈 클래스가 아니라 그 함수에 넘긴 클래스다:
+  모듈 수준 함수의 모든 쓰임이 직접 호출이고 인자가 프로젝트 클래스로 풀리면(`narrow(Custom)`) 그 클래스들에, 하나라도
+  풀지 못하면(반복 변수 인자, 함수 별칭, 함수 안에서 다시 묶은 이름) 모든 뷰에 닿는다. 남은 모양: 프로젝트 클래스 장식자·기반 `__init_subclass__`·
   메타클래스가 `http_method_names`·lookup 속성에 쓰는 값은 보지 않는다(변환기 `regex`만 위처럼 본다). 프로젝트 밖 기반 클래스의 값(Werkzeug
   `BaseConverter.regex` 등)은 읽지 않아 `regex`를 정의하지 않은 변환기는 dynamic이다. Flask 클래스 뷰 `methods`는 이 규칙이
   아니라 아래 Flask 절의 판정(사슬 순서는 같은 C3)을 쓴다.
@@ -156,7 +160,10 @@ DRF 사실은 Django 규칙 위에서 같은 방식으로 만든다. `router.url
 (`BaseRouter.urls`가 `_urls`에 기억한다), `register`만 그 기억을 지운다. 그래서 `first = r.urls` 뒤의
 `r.trailing_slash = ""`는 다음 `r.urls`에 보이지 않고(`/x/` 그대로), 그 뒤에 `r.register(...)`가 있으면 새 속성으로 다시
 만든다. 대입이 아닌 읽기(`n = len(r.urls)`, `assert r.urls`)도 그때 목록을 만들고, 돌려받는 것은 기억한 목록 객체 자체다:
-`first = r.urls; first.clear()`는 다음 `r.urls`도 비우고 `include(r.urls)`도 같은 목록을 문다. 조건문 안에서 처음 읽었으면 기억했는지 모르므로 뒤의 속성 대입부터 불투명이다. 모르는 기반 클래스를 가진 viewset, 리터럴이 아닌
+`first = r.urls; first.clear()`는 다음 `r.urls`도 비우고 `include(r.urls)`도 같은 목록을 문다. 함수에 넘긴 `reset(r.urls)`도
+기억한 목록 객체를 넘기므로, 그 함수가 항목을 뺄 수 있으면 그 목록의 경로를 확정하지 않는다. 함수 기본값·장식자
+(`def f(a=r.urls)`)는 정의 시점에 평가되는 읽기다. 평가되지 않을 수 있는 자리(조건문, 연쇄 비교의 셋째 피연산자부터 —
+`0 > 1 > len(r.urls)`는 `r.urls`를 읽지 않는다 —, 클래스 본문, 매개변수 주석)에서 처음 읽었으면 기억했는지 모르므로 뒤의 속성 대입부터 불투명이다. 모르는 기반 클래스를 가진 viewset, 리터럴이 아닌
 `trailing_slash`·lookup 속성, 사용자 라우터 하위 클래스는 등록 prefix 아래 `route-coverage:` 스코프로 남긴다.
 DefaultRouter의 상세 경로 형식 접미사 변형(`/orders/{}.{}`)은 한 세그먼트에 파라미터가 둘이라 계약대로 dynamic이다.
 
@@ -177,7 +184,9 @@ DRF가 실제로 받는 동사와 URLconf의 최종 모양은 증명한 만큼�
 - `@action`은 클래스 사전에 남는 정의만 본다. 자식의 일반 메서드·새 `@action`·대입은 부모 action과 그 `.mapping`을
   가린다. `url_path=""`는 DRF처럼 함수 이름이다.
 - `DefaultRouter`의 풀지 못한 등록은 스코프를 부모 경로로 넓혀 형식 접미사(`.json`) 요청도 덮는다.
-- `urlpatterns` 변경: 이름 대입은 같은 목록을 가리킨다(`extra = urlpatterns; extra.append(...)`). 리터럴 자리의 원소
+- `urlpatterns` 변경: 이름 대입은 같은 목록을 가리킨다(`extra = urlpatterns; extra.append(...)`). `*=`는 횟수를 정수로
+  읽으면 0 이하일 때 목록을 제자리에서 비우고(`urlpatterns *= 0`, 같은 목록을 문 include도 빈다) 1 이상이면 항목을 그대로
+  둔다. 횟수를 읽지 못하거나 조건 아래이거나 `+=`·`*=`가 아닌 누적 연산자면 그 목록을 확정하지 않는다. 리터럴 자리의 원소
   교체·삭제, 전체 조각 대입(`urlpatterns[:] = [...]`은 내용을 통째로 바꾼다), `pop()`·`pop(<정수>)`·`clear()`는 반영하고,
   그 밖의 슬라이스 대입·`del`·`match`·`try*`·반복문 재대입·모르는 함수로의 전달·전역을 쓰는 헬퍼 호출은 닿은
   목록에 불투명 항목(`route-coverage:`)을 남긴다. 그 문장이 항목을 뺄 수 있으면(모르는 자리의 삭제·대입, `remove`, 조건부
@@ -343,7 +352,10 @@ DRF가 실제로 받는 동사와 URLconf의 최종 모양은 증명한 만큼�
   `@app.get("/a//b", merge_slashes=False)`·`add_url_rule(..., merge_slashes=False)`는 `/a//b` 그대로이고(Werkzeug `Rule`은
   옵션이 None일 때만 맵 값을 쓴다), `**options`로 넘긴 옵션은 모르는 값이다. 설정 쓰기는 모양을 가리지 않는다: 값 있는 주석
   대입(`app.url_map.merge_slashes: bool = False`, `child.url_prefix: str = "/new"`)은 보통 대입과 같고, 누적 대입·묶음
-  대상·`setattr`·`app.url_map = Map(…)`은 값을 모르는 쓰기라 기본값으로 확정하지 않는다. 블루프린트 자신의 `url_prefix`는 **앱에
+  대상·이름이나 값을 모르는 `setattr`·`delattr`·`app.url_map = Map(…)`은 값을 모르는 쓰기라 기본값으로 확정하지 않는다.
+  이름이 리터럴인 `setattr(app.url_map, "merge_slashes", False)`는 내장 함수임을 증명했을 때만 보통 대입처럼 읽는다: 모듈이
+  어느 범위에서든 `setattr`·`delattr`를 다시 묶었으면(`def setattr(*args): pass`, import·star import, 대입, 매개변수) 그
+  호출이 무엇을 하는지 모르므로 값을 모르는 쓰기이고, `builtins.setattr(…)`는 가려지지 않는다. 블루프린트 자신의 `url_prefix`는 **앱에
   올리는 등록 시점**의 값이다: `parent.register_blueprint(child)` 뒤 `child.url_prefix = "/new"`를 쓰고
   `app.register_blueprint(parent)`를 부르면 `/p/new/x`다(등록 옵션 `url_prefix`가 있으면 그 값). 그 등록과 다른 자리에서 쓴
   접두사는 `pathAnchor: "base"`와 `unresolved-route-prefix:`다.

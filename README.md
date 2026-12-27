@@ -724,8 +724,9 @@ What this changes:
   does not report changes to those files, so a sparse checkout gets no automatic `revision`), an analyzed Python
   file or project configuration file (`pyproject.toml`, `setup.cfg`, `setup.py`, in any letter case) is not tracked
   (for example a file hidden by `.gitignore`), an untracked `pyvenv.cfg` keeps tracked Python files out of the
-  analysis (an ignored `build/pyvenv.cfg` next to a committed `build/__init__.py`), or a git command wrote more than
-  64 MiB. `change-impact` rejects a `--project` that is not the repository root.
+  analysis (an ignored `build/pyvenv.cfg` next to a committed `build/__init__.py`; the marker is compared in its
+  on-disk spelling, so a tracked `build/PYVENV.CFG` on a case-insensitive file system keeps HEAD), or a git command
+  wrote more than 64 MiB. `change-impact` rejects a `--project` that is not the repository root.
 - The rest of the git configuration still decides what git reports (for example `core.worktree`), and pythograph
   trusts every setting outside the paths above, so an automatic `revision` is only as trustworthy as the `.git`
   directory. For a tree whose `.git` you do not trust, pass `--revision <id>`: git then does not run at all.
