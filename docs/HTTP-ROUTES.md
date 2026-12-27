@@ -173,7 +173,11 @@ DRF 사실은 Django 규칙 위에서 같은 방식으로 만든다. `router.url
 (`lazy = lambda: inspect_urls(r.urls)`, 기본값은 정의할 때 평가된다)과 앞 피연산자가 정적으로 판정되는 단락 평가·조건식의
 건너뛰는 쪽(`DEBUG = False` 뒤의 `DEBUG and inspect_urls(r.urls)`)이 그렇다. 그 뒤의 `r.trailing_slash = ""`는 그대로
 반영된다(`/x`). 그 람다를 부르거나(`lazy()`) 그 람다·이 모듈의 함수 이름을 다른 함수에 넘기면(`atexit.register(peek)`)
-본문이 읽는 라우터·목록은 불투명이다. 모르는 기반 클래스를 가진 viewset, 리터럴이 아닌
+본문이 읽는 라우터·목록은 불투명이다. 함수를 다른 이름·컨테이너·속성에 옮겨 불러도 같다(`probe = lazy; probe()`,
+`fns = [lazy]; fns[0]()`, `holder.cb = lazy; holder.cb()`, `for f in fns: f()`, 다른 함수가 부르는 `def a(): b()`,
+인자 안에 담아 넘긴 `run_all([lazy])`). 값 식에 이름이 나오면 받는 이름이 그 함수를 물려받는다고 보는 넓은 판정이고
+문장 순서는 따지지 않는다. 옮기기만 하고 부르지 않으면 읽지 않은 것이다. `urlpatterns.clear()`처럼 항목을 뺄 수 있는
+함수를 다른 코드에 넘겼으면(`atexit.register(reset)`) 그 뒤에 더한 항목도 확정하지 않는다. 모르는 기반 클래스를 가진 viewset, 리터럴이 아닌
 `trailing_slash`·lookup 속성, 사용자 라우터 하위 클래스는 등록 prefix 아래 `route-coverage:` 스코프로 남긴다.
 DefaultRouter의 상세 경로 형식 접미사 변형(`/orders/{}.{}`)은 한 세그먼트에 파라미터가 둘이라 계약대로 dynamic이다.
 
@@ -197,7 +201,9 @@ DRF가 실제로 받는 동사와 URLconf의 최종 모양은 증명한 만큼�
 - `urlpatterns` 변경: 이름 대입은 같은 목록을 가리킨다(`extra = urlpatterns; extra.append(...)`). `*=`는 횟수를 정수로
   읽으면 0 이하일 때 목록을 제자리에서 비우고(`urlpatterns *= 0`, 같은 목록을 문 include도 빈다) 2 이상이면 같은 목록에
   항목을 그 횟수만큼 되풀이해 둔다(`[path("old/", v)] * 2` 뒤의 `pop()`·`del urlpatterns[0]`은 하나만 빼므로 `/old/`는
-  남는다. 같은 패턴 객체가 되풀이된 만큼 사실을 거듭 내지는 않는다). 횟수를 읽지 못하거나 되풀이한 항목이 256개를 넘거나
+  남는다. 같은 패턴이 되풀이된 만큼 사실을 거듭 내지는 않는다). 조건 블록이 되풀이한 목록을 잘라 다시 묶으면(`if DEBUG: urlpatterns =
+  urlpatterns[:1]`) 빠진 자리의 항목이 조건부라, 그 뒤의 `pop()`·`del urlpatterns[i]`가 뺀 경로를 확정하지 않는다. 남은
+  항목의 순서나 횟수까지 달라지면(`urlpatterns[::-1]`) 어느 자리에 무엇이 있는지 모르므로 기존 항목을 모두 조건부로 둔다. 횟수를 읽지 못하거나 되풀이한 항목이 256개를 넘거나
   조건 아래이거나 `+=`·`*=`가 아닌 누적 연산자면 그 목록을 확정하지 않고, 그 뒤의 `pop()`·`del`·조각 대입도 한계를 지우지
   않는다. 리터럴 자리의 원소
   교체·삭제, 전체 조각 대입(`urlpatterns[:] = [...]`은 내용을 통째로 바꾼다), `pop()`·`pop(<정수>)`·`clear()`는 반영하고,
@@ -370,7 +376,10 @@ DRF가 실제로 받는 동사와 URLconf의 최종 모양은 증명한 만큼�
   어느 범위에서든 `setattr`·`delattr`를 다시 묶었으면(`def setattr(*args): pass`, import·star import, 대입, 매개변수) 그
   호출이 무엇을 하는지 모르므로 값을 모르는 쓰기다. `builtins.setattr(…)`·`import builtins as b`의 `b.setattr(…)`·
   `from builtins import setattr as put`의 `put(…)`은 호출 자리의 범위에서 `builtins` 모듈의 함수로 풀리고 맨 앞 이름을
-  모듈이 import 한 번으로만 묶을 때 내장이다. `def create_app(builtins): builtins.setattr(…)`처럼 매개변수·지역 이름·모듈
+  모듈이 import 한 번으로만 묶을 때 내장이다. 묶는 자리는 `Name` 대입뿐 아니라 이름을 문자열로 담는 구문도 센다:
+  `match` 패턴 캡처(`case {"handler": put}`, `case [*put]`, `case {**put}`), `except … as put`, 함수·클래스 정의,
+  `global`·`nonlocal`, 타입 매개변수. `globals()`를 쓰는 모듈과 `global`로 선언한 이름도 증명하지 못한다(맨 이름
+  `setattr(…)`도 같다). `def create_app(builtins): builtins.setattr(…)`처럼 매개변수·지역 이름·모듈
   재대입·star import가 그 이름을 가릴 수 있으면, 그리고 증명하지 못한 `<무엇>.setattr(…)`이면 값을 모르는 쓰기다. 블루프린트 자신의 `url_prefix`는 **앱에
   올리는 등록 시점**의 값이다: `parent.register_blueprint(child)` 뒤 `child.url_prefix = "/new"`를 쓰고
   `app.register_blueprint(parent)`를 부르면 `/p/new/x`다(등록 옵션 `url_prefix`가 있으면 그 값). 그 등록과 다른 자리에서 쓴

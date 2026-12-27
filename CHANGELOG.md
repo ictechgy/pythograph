@@ -140,6 +140,22 @@
   - client: 여러 번 묶인 별칭의 후보를 서로 다른 대상만 한 번씩 담고 같은 범위·이름의 계산을 한 번만 한다. `if`/`else`
     단계마다 별칭 두 개를 넘기거나 맞바꾸면 2·4·6·8단계의 후보가 4·16·64·256개로 늘던 것이 단계 수와 관계없이 2개다
     (판정은 그대로 `methodDynamic`).
+- PR #38 재검토(5차) 후속. 4차 수정의 새 코드가 좁은 변형에서 낸 틀린 정적 사실을 고쳤다.
+  - routes(Django·DRF): `urlpatterns *= n`이 되풀이한 항목을 자리마다 다른 객체로 두어, 조건 블록이 그 목록을
+    잘라 다시 묶으면(`if DEBUG: urlpatterns = urlpatterns[:1]`) 빠진 자리의 항목이 조건부가 된다. 그 뒤의 `pop()`·
+    `del urlpatterns[0]`이 뺀 `/old/`가 정적 사실로 남지 않는다. 남은 항목의 순서나 횟수까지 달라지면
+    (`urlpatterns[::-1]`) 기존 항목을 모두 조건부로 둔다. 람다·지역 함수를 다른
+    이름·컨테이너·속성에 옮겨 불러도(`probe = lazy; probe()`, `fns = [lazy]; fns[0]()`, `holder.cb()`, `for f in fns:
+    f()`, `def a(): b()`) 본문의 `r.urls` 읽기와 `urlpatterns.clear()`가 실행된 것으로 보고, 인자 안에 담아 넘긴 함수
+    (`run_all([lazy])`)도 같다. 항목을 뺄 수 있는 함수를 다른 코드에 넘겼으면 그 뒤에 더한 항목도 확정하지 않는다.
+  - routes(Flask): `setattr`·`builtins`·별칭 이름을 묶는 자리를 셀 때 이름을 문자열로 담는 구문도 센다(`match` 패턴
+    캡처 `case {"handler": put}`·`case [*put]`·`case {**put}`, `except … as put`, 타입 매개변수). `globals()`를 쓰는 모듈과
+    `global`로 선언한 이름은 묶은 자리 수로 내장임을 증명하지 못한다.
+  - persistence: 클래스 본문이 지운 이름을 `match` 패턴 캡처·예외 이름이 다시 묶을 수 있으면 모듈 전역으로 확정하지
+    않고(`unresolved-sql-arguments:`), 패턴 캡처는 함수 본문에서도 지역 묶음이다. SQLAlchemy 클래스 본문이나 바깥 함수가
+    다시 묶은 `deferred`·`column_property`·`cast`·`Column`·`relationship`은 모듈의 import로 풀지 않아 앞선 컬럼 선언
+    (`stale_note`)을 되살리지 않는다. `cast(User, relationship(Account))`의 조인 대상과 `secondary`는 타입 힌트가 아니라
+    벗긴 `relationship(…)` 호출에서 읽는다(`JOIN accounts`).
 - 같은 점 경로를 다시 정의한 함수·메서드·클래스(property setter, `@overload` 스텁 뒤 구현, `singledispatch`의
   `@f.register def _`, 모듈·클래스·함수 안 조건부 정의)는 첫 정의 본문만 훑어 뒤 정의의 호출 간선이 한계 없이 사라졌다.
   이제 모든 정의의 본문·장식자·이름 묶음을 한 정점에 모은다. `typing`·`typing_extensions`의 `@overload` 스텁만(모듈 import로
