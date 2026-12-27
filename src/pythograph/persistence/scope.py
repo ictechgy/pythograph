@@ -311,6 +311,19 @@ def _collect_locals(function: ScopeNode, is_method: bool) -> dict[str, list[Bind
     return found
 
 
+#: 클래스 본문 첫 단계에 있으면 반드시 실행되어 이름을 묶는 문장이다(`for`·`with`·`try`는 실행 경로에 따라 다르다).
+_UNCONDITIONAL = (
+    ast.Assign,
+    ast.AnnAssign,
+    ast.AugAssign,
+    ast.Import,
+    ast.ImportFrom,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+)
+
+
 def _in_body(definition: ast.AST, child: ast.AST) -> bool:
     """정의의 직계 자식이 본문에 속하는지 본다(머리의 식은 정의를 실행하는 바깥 범위에서 평가된다).
 
@@ -332,6 +345,11 @@ def _class_locals(node: ast.ClassDef) -> dict[str, list[Binding]]:
     문장보다 앞에서 그 이름을 읽는 자리가 있으면 그 읽기가 클래스 값인지 바깥 값인지 흐름 없이는 정하지 못한다. 그런
     이름에는 값을 모르는 묶음을 하나 더해 유일한 대입으로 읽히지 않게 한다.
 
+    함수와 달리 클래스 본문은 실행되지 않은 대입의 이름도 바깥에서 읽는다(`if False: SQL = …` 뒤의 `SQL`은 모듈
+    값이다). 그래서 본문 첫 단계의 문장이 아닌 자리(`if`·`try`·반복·`with` 블록, 식 안의 `:=`)에서 묶은 이름과
+    `del`로 지운 이름도 값을 모르는 묶음을 더한다. 본문 첫 단계의 `del`이 그 이름의 마지막 묶음보다 뒤에 있고 모든
+    읽기가 그 뒤에 있을 때만 클래스 이름이 아니라고 보고 바깥 값을 읽게 한다.
+
     Args:
         node: 클래스 정의.
 
@@ -340,17 +358,76 @@ def _class_locals(node: ast.ClassDef) -> dict[str, list[Binding]]:
     """
     found: dict[str, list[Binding]] = {}
     first_bound: dict[str, tuple[int, int]] = {}
+    last_bound: dict[str, tuple[int, int]] = {}
+    uncertain: set[str] = set()
     own = _body_nodes(node)
+    direct = {id(statement) for statement in node.body if isinstance(statement, _UNCONDITIONAL)}
     for item in own:
         for name, binding in _node_bindings(item):
             _bind(found, name, binding)
-            position = (getattr(item, "lineno", 0), getattr(item, "col_offset", 0))
+            position = _position(item)
             first_bound[name] = min(first_bound.get(name, position), position)
-    for item in [*own, *_header_nodes(own)]:
-        early = isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load) and item.id in first_bound
-        if early and isinstance(item, ast.Name) and (item.lineno, item.col_offset) < first_bound[item.id]:
-            _bind(found, item.id, Binding("assign", None))
-            del first_bound[item.id]
+            last_bound[name] = max(last_bound.get(name, position), position)
+            if id(item) not in direct:
+                uncertain.add(name)
+    loads = [
+        item for item in [*own, *_header_nodes(own)] if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load)
+    ]
+    for name, deleted in _class_deletions(node, own).items():
+        if name not in found:
+            continue
+        reads = [_position(item) for item in loads if item.id == name]
+        if (
+            deleted is not None
+            and name not in uncertain
+            and deleted > last_bound[name]
+            and min(reads, default=deleted) >= deleted
+        ):
+            del found[name]
+            first_bound.pop(name, None)
+        else:
+            uncertain.add(name)
+    for item in loads:
+        if item.id in first_bound and _position(item) < first_bound[item.id]:
+            uncertain.add(item.id)
+    for name in sorted(uncertain & set(found)):
+        _bind(found, name, Binding("assign", None))
+    return found
+
+
+def _position(node: ast.AST) -> tuple[int, int]:
+    """노드의 소스 위치(줄, 열)를 돌려준다.
+
+    Args:
+        node: 구문 노드.
+
+    Returns:
+        (줄, 열). 위치가 없는 노드는 (0, 0).
+    """
+    return getattr(node, "lineno", 0), getattr(node, "col_offset", 0)
+
+
+def _class_deletions(node: ast.ClassDef, own: list[ast.AST]) -> dict[str, tuple[int, int] | None]:
+    """클래스 본문이 `del`로 지우는 이름과 그 위치를 모은다.
+
+    Args:
+        node: 클래스 정의.
+        own: 클래스 본문이 직접 가진 노드(`_body_nodes`).
+
+    Returns:
+        이름 → 본문 첫 단계의 `del` 한 번뿐이면 그 문장의 위치, 조건 블록 안이거나 여러 번이면 None.
+    """
+    direct = {id(statement) for statement in node.body}
+    found: dict[str, tuple[int, int] | None] = {}
+    for item in own:
+        if not isinstance(item, ast.Delete):
+            continue
+        for target in item.targets:
+            for name in (
+                inner for inner in ast.walk(target) if isinstance(inner, ast.Name) and isinstance(inner.ctx, ast.Del)
+            ):
+                certain = id(item) in direct and name.id not in found
+                found[name.id] = _position(item) if certain else None
     return found
 
 

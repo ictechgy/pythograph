@@ -177,6 +177,8 @@ class _ClassBody:
     abstract: bool = False
     columns: list[tuple[str, ast.Call | None, ast.AST]] = field(default_factory=list)
     relationships: list[tuple[str, ast.Call]] = field(default_factory=list)
+    # 조건 블록이 다시 묶거나 지울 수 있어 컬럼 이름을 확정하지 못하는 속성 키다.
+    unknown_columns: set[str] = field(default_factory=set)
 
 
 class SqlAlchemyCatalog:
@@ -755,10 +757,70 @@ class SqlAlchemyCatalog:
         assert isinstance(node, ast.ClassDef)
         body = _ClassBody()
         for statement in node.body:
+            self._settle_rebinding(symbol, statement, body)
             self._read_statement(symbol, statement, body)
         self._blur_conditional(node, body)
         self._bodies[symbol.id] = body
         return body
+
+    def _settle_rebinding(self, symbol: ProjectSymbol, statement: ast.stmt, body: _ClassBody) -> None:
+        """문장이 다시 묶거나 지우는 속성의 앞선 컬럼·관계 선언을 정리한다.
+
+        클래스 본문은 위에서 아래로 실행되므로 한 클래스 안에서는 마지막 대입이 속성 값이다
+        (`id = Column("first_id")` 뒤 `id = Column("last_id")`면 `last_id`). 클래스 사이에서만 MRO의 첫 선언이
+        보인다. 본문 첫 단계의 대입·정의·`del`은 앞선 선언을 지우고, 조건 블록 안의 대입·`del`은 실행 경로에 따라
+        다르므로 그 속성의 컬럼 이름을 모르는 것으로 둔다.
+
+        Args:
+            symbol: 클래스.
+            statement: 본문 첫 단계 문장.
+            body: 채울 재료.
+        """
+        certain = _rebound_names(statement)
+        if certain:
+            body.columns = [entry for entry in body.columns if entry[0] not in certain]
+            body.relationships = [entry for entry in body.relationships if entry[0] not in certain]
+            body.unknown_columns -= certain
+            return
+        if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Delete, ast.Expr, ast.Pass)):
+            return
+        declared = {key for key, _, _ in body.columns}
+        for name in sorted(conditional_names([statement])):
+            if name not in declared and not self._assigns_column(symbol, statement, name):
+                continue
+            body.unknown_columns.add(name)
+            if name not in declared:
+                body.columns.append((name, None, statement))
+
+    def _assigns_column(self, symbol: ProjectSymbol, statement: ast.stmt, name: str) -> bool:
+        """조건 블록 안에 그 이름으로 컬럼을 대입하는 문장이 있는지 본다.
+
+        Args:
+            symbol: 클래스.
+            statement: 조건 블록 문장.
+            name: 속성 이름.
+
+        Returns:
+            `name = Column(…)`·`name = mapped_column(…)`이 있으면 True.
+        """
+        for node in ast.walk(statement):
+            target, value = _assignment(node) if isinstance(node, ast.stmt) else (None, None)
+            declares = target == name and isinstance(value, ast.Call)
+            if declares and isinstance(value, ast.Call) and self._is_column_call(symbol.path, value):
+                return True
+        return False
+
+    def _is_column_call(self, path: str, call: ast.Call) -> bool:
+        """호출이 `Column`·`mapped_column`인지 본다.
+
+        Args:
+            path: 모듈 경로.
+            call: 호출.
+
+        Returns:
+            컬럼 선언 호출이면 True.
+        """
+        return self.sqlalchemy_name(path, call.func) in ("Column", "mapped_column")
 
     def _blur_conditional(self, node: ast.ClassDef, body: _ClassBody) -> None:
         """조건 블록·`+=`·`del`이 건드리는 테이블 선언을 모르는 값으로 바꾼다.
@@ -808,7 +870,9 @@ class SqlAlchemyCatalog:
         elif (
             value is None and isinstance(statement, ast.AnnAssign) and self._mapped_column_annotation(symbol, statement)
         ):
-            body.columns.append((target, None, statement.target))
+            # 값 없는 주석은 이름을 다시 묶지 않는다. 앞선 `x = Column("이름")` 선언을 가리지 않는다.
+            if all(key != target for key, _, _ in body.columns):
+                body.columns.append((target, None, statement.target))
 
     def _read_attribute_call(
         self, symbol: ProjectSymbol, target: str, value: ast.Call, statement: ast.stmt, body: _ClassBody
@@ -1097,20 +1161,23 @@ class SqlAlchemyCatalog:
                 for key, column in known.columns.items():
                     model.columns.setdefault(key, column)
             # 컬럼 식은 그것을 선언한 클래스의 모듈에서 읽는다(여러 단계를 물려받아도 같다).
+            blurred = inherited.unknown_columns if inherited is not None else set()
             for key, call, node in inherited.columns if inherited is not None else ():
-                model.columns.setdefault(key, self._column(symbol.path, key, call, node, owner))
+                model.columns.setdefault(key, self._column(symbol.path, key, call, node, owner, key in blurred))
         for parent in parents:
             for key, relationship in parent.relationships.items():
                 model.relationships.setdefault(key, relationship)
         for key, call, node in body.columns:
-            model.columns[key] = self._column(model.path, key, call, node, owner)
+            model.columns[key] = self._column(model.path, key, call, node, owner, key in body.unknown_columns)
         table = self._table_object(model.path, body.table)
         for name in sorted(table.columns) if table is not None else ():
             model.columns.setdefault(name, SaColumn(name, name, owner, False, None, model.path))
         for key, call in body.relationships:
             model.relationships[key] = SaRelationship(key, None, self._secondary(model.path, call))
 
-    def _column(self, path: str, key: str, call: ast.expr | None, node: ast.AST, owner: str) -> SaColumn:
+    def _column(
+        self, path: str, key: str, call: ast.expr | None, node: ast.AST, owner: str, unknown: bool = False
+    ) -> SaColumn:
         """컬럼 선언 하나를 속성으로 바꾼다.
 
         Args:
@@ -1119,10 +1186,13 @@ class SqlAlchemyCatalog:
             call: `Column`·`mapped_column` 호출(주석만 있으면 None).
             node: 위치.
             owner: 테이블 소유 클래스 키.
+            unknown: 조건 블록이 다시 묶을 수 있어 컬럼 이름을 확정하지 못하는지.
 
         Returns:
             컬럼 속성.
         """
+        if unknown:
+            return SaColumn(key, None, owner, False, node, path)
         if not isinstance(call, ast.Call):
             return SaColumn(key, key, owner, False, node, path)
         return SaColumn(key, self.column_name(path, call, key), owner, _primary_key(call), node, path)
@@ -1231,6 +1301,31 @@ def _assignment(statement: ast.stmt) -> tuple[str | None, ast.expr | None]:
     if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
         return statement.target.id, statement.value
     return None, None
+
+
+def _rebound_names(statement: ast.stmt) -> set[str]:
+    """본문 첫 단계 문장이 반드시 다시 묶거나 지우는 이름을 모은다.
+
+    Args:
+        statement: 클래스 본문 첫 단계 문장.
+
+    Returns:
+        대입(구조 분해 포함)·값 있는 주석 대입·함수·클래스 정의·`del`의 이름 집합. 그 밖의 문장은 빈 집합.
+    """
+    if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return {statement.name}
+    targets: list[ast.expr] = []
+    if isinstance(statement, (ast.Assign, ast.Delete)):
+        targets = list(statement.targets)
+    elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+        targets = [statement.target]
+    stored = (ast.Store, ast.Del)
+    return {
+        node.id
+        for target in targets
+        for node in ast.walk(target)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, stored)
+    }
 
 
 def _target_node(statement: ast.stmt) -> ast.AST:
