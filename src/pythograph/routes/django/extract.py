@@ -89,12 +89,14 @@ class _FlattenBudget:
         repeated: 반복 펼침으로 지난 걸음 수(낸 항목과 다시 들어간 include).
         visited: 펴면서 지난 모든 걸음 수(처음 펴는 것 포함, 검증용).
         capped: 예산이 떨어져 펼침을 멈췄는지.
+        keys: 항목의 내용 번호표(한 목록 안의 같은 패턴을 한 번만 펴는 데 쓴다).
     """
 
     seen: set[tuple[int, int]] = field(default_factory=set)
     repeated: int = 0
     visited: int = 0
     capped: bool = False
+    keys: _EntryKeys = field(default_factory=lambda: _EntryKeys())
 
     def seen_before(self, include: Include) -> bool:
         """include의 하위 목록을 전에 편 적이 있는지 보고 기록한다.
@@ -557,44 +559,69 @@ def strip_leading_dynamic_prefix(pieces: tuple[Piece, ...]) -> tuple[tuple[Piece
     return pieces, False
 
 
-def _distinct(entries: tuple[Entry, ...]) -> Iterator[Entry]:
-    """한 목록 안에서 내용이 같은 항목을 처음 한 번만 낸다.
+class _EntryKeys:
+    """패턴 항목에 내용이 같으면 같은 번호를 매긴다.
 
-    `urlpatterns *= 2`는 같은 패턴을 목록에 되풀이해 둔다(자리마다 다른 객체, `urlconf._repeated`). Django는 먼저 맞는
-    패턴을 쓰므로 뒤의 같은 패턴은 닿지 않는다. 되풀이한 만큼 같은 사실·한계를 거듭 내지 않는다.
-
-    Args:
-        entries: 항목 목록.
-
-    Yields:
-        처음 나온 항목.
+    `urlpatterns *= 64`는 목록의 자리마다 다른 사본을 둔다(`urlconf._repeated`). 사본은 뷰 식·DRF 연결을 함께 쓰지만
+    include의 하위 튜플은 나중에 바뀐 목록을 다시 실으면서(`_IncludeSwapper`) 사본마다 새로 만들어진다. 객체의
+    정체로는 같은 선언인지 알 수 없으므로 내용으로 가린다: 끝점은 조각·모듈·뷰 식·위치·조건부 여부·DRF 연결,
+    include는 조각·조건부 여부·하위 항목의 번호열이다. 하위 목록을 값으로 비교하지 않고 번호로 줄여 두므로
+    다이아몬드 include에서도 항목마다 한 번만 계산한다. 번호를 매긴 항목은 붙잡아 두어 `id`가 다시 쓰이지 않게 한다.
     """
-    seen: set[object] = set()
-    for entry in entries:
-        key = _entry_key(entry)
-        if key not in seen:
-            seen.add(key)
-            yield entry
 
+    def __init__(self) -> None:
+        """빈 번호표를 만든다."""
+        self._numbers: dict[object, int] = {}
+        self._known: dict[int, tuple[Entry, int]] = {}
 
-def _entry_key(entry: Entry) -> object:
-    """항목이 같은 패턴인지 가리는 열쇠를 만든다.
+    def number(self, entry: Entry) -> int:
+        """항목의 내용 번호를 돌려준다. 깊은 include에서도 스택이 넘치지 않게 명시적 스택으로 내려간다.
 
-    같은 선언에서 나온 사본(`dataclasses.replace`)은 뷰 식·DRF 연결·하위 목록 객체를 함께 쓴다. 그 객체들의 정체와
-    조각·위치·조건부 여부가 같으면 같은 패턴이다. 하위 목록을 값으로 비교하지 않는다(다이아몬드 include에서 비교가
-    깊이의 지수로 는다).
+        Args:
+            entry: 항목.
 
-    Args:
-        entry: 항목.
+        Returns:
+            내용이 같은 항목끼리 같은 번호.
+        """
+        pending = [entry]
+        while pending:
+            current = pending[-1]
+            if id(current) in self._known:
+                pending.pop()
+                continue
+            content: object = current
+            if isinstance(current, Include):
+                missing = [child for child in current.children if id(child) not in self._known]
+                if missing:
+                    pending.extend(missing)
+                    continue
+                children = tuple(self._known[id(child)][1] for child in current.children)
+                content = ("include", current.piece, current.conditional, children)
+            elif isinstance(current, Endpoint):
+                view, drf = id(current.view), id(current.drf)
+                content = ("endpoint", current.piece, current.module, view, current.location, current.conditional, drf)
+            self._known[id(current)] = (current, self._numbers.setdefault(content, len(self._numbers)))
+            pending.pop()
+        return self._known[id(entry)][1]
 
-    Returns:
-        해시할 수 있는 열쇠.
-    """
-    if isinstance(entry, Endpoint):
-        return ("endpoint", entry.piece, entry.module, id(entry.view), entry.location, entry.conditional, id(entry.drf))
-    if isinstance(entry, Include):
-        return ("include", entry.piece, id(entry.children), entry.conditional)
-    return entry
+    def distinct(self, entries: tuple[Entry, ...]) -> Iterator[Entry]:
+        """한 목록 안에서 내용이 같은 항목을 처음 한 번만 낸다.
+
+        Django는 먼저 맞는 패턴을 쓰므로 뒤의 같은 패턴은 닿지 않는다. 되풀이한 만큼 같은 사실·한계를 거듭 내지
+        않는다.
+
+        Args:
+            entries: 항목 목록.
+
+        Yields:
+            처음 나온 항목.
+        """
+        seen: set[int] = set()
+        for entry in entries:
+            number = self.number(entry)
+            if number not in seen:
+                seen.add(number)
+                yield entry
 
 
 def _flatten(
@@ -605,8 +632,8 @@ def _flatten(
     같은 모듈을 여러 경로로 include하면(다이아몬드) 걷는 걸음 수가 include 깊이의 지수로 늘 수 있다. 같은 하위 목록을
     두 번째부터 펴는 동안 지난 걸음은 낸 항목뿐 아니라 다시 들어간 include까지 예산(`_FlattenBudget`)에서 빼고, 예산이
     떨어지면 멈춘다(호출자가 한계를 낸다). 낸 항목만 세면 말단이 빈 목록인 다이아몬드는 아무것도 내지 않으면서 2^깊이
-    걸음을 걷는다. 재귀 대신 명시적 스택을 써 깊은 include에서도 스택이 넘치지 않는다. 한 목록에 같은 항목 객체가
-    여러 번 들어 있으면(`urlpatterns *= 2`) 한 번만 편다(`_distinct`).
+    걸음을 걷는다. 재귀 대신 명시적 스택을 써 깊은 include에서도 스택이 넘치지 않는다. 한 목록에 내용이 같은 항목이
+    여러 번 들어 있으면(`urlpatterns *= 2`) 한 번만 편다(`_EntryKeys.distinct`).
 
     Args:
         entries: 항목 목록.
@@ -618,7 +645,7 @@ def _flatten(
         편 항목.
     """
     pending: list[tuple[Iterator[Entry], tuple[Piece, ...], bool, bool]] = [
-        (_distinct(entries), pieces, conditional, False)
+        (budget.keys.distinct(entries), pieces, conditional, False)
     ]
     while pending:
         iterator, prefix, outer, repeated = pending[-1]
@@ -632,7 +659,7 @@ def _flatten(
             again = repeated or budget.seen_before(entry)
             if again and not budget.spend():
                 return
-            pending.append((_distinct(entry.children), (*prefix, entry.piece), is_conditional, again))
+            pending.append((budget.keys.distinct(entry.children), (*prefix, entry.piece), is_conditional, again))
             continue
         if repeated and not budget.spend():
             return

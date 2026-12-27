@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import ast
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
@@ -392,6 +393,8 @@ class _ModuleInterpreter:
         self._cloned = False
         self._late: list[tuple[list[object], Opaque]] = []
         self._functions: dict[str, list[_Function]] | None = None
+        # 이름에 바로 붙은 정의만 담는다(별칭으로 옮긴 것은 뺀다). `_sole_function`이 호출 대상을 증명할 때 쓴다.
+        self._defined: dict[str, list[_Function]] = {}
         # 다른 코드에 넘겨 언제든 불릴 수 있는 함수가 항목을 뺄 수 있는 목록 이름 → 넘긴 자리(`_poison_function_body`).
         self._volatile: dict[str, ast.AST] = {}
 
@@ -532,6 +535,9 @@ class _ModuleInterpreter:
             if count <= 0:
                 patterns.clear()
                 self._late_change(patterns, statement)
+                return
+            if not patterns:
+                # 빈 목록은 몇 번을 되풀이해도 비어 있다(`[] * 4096`).
                 return
             if len(patterns) * count <= _MAX_REPEATED_ENTRIES:
                 original = list(patterns)
@@ -909,7 +915,8 @@ class _ModuleInterpreter:
         함수를 다른 이름에 담으면 그 이름으로도 부를 수 있다. `probe = lazy` 뒤의 `probe()`, `fns = [lazy]` 뒤의
         `fns[0]()`, `holder.cb = lazy` 뒤의 `holder.cb()`, `fns.append(lazy)`, `for f in fns: f()`가 모두 `lazy`의
         본문을 실행한다. 값 식에 이름이 나오면 대상 이름이 그 이름의 함수를 물려받는 것으로 보고(문장 순서는 보지
-        않는다) 더 늘지 않을 때까지 되풀이한다(`_alias_pairs`).
+        않는다) 닿는 이름마다 한 번씩 싣는다(`_alias_edges`, `_spread_aliases`). 후보를 넓게 모으는 판정이라, 여기서
+        찾은 후보가 하나라고 그 함수만 실행된다고 보지는 않는다(`_sole_function`).
 
         Args:
             name: 이름.
@@ -934,10 +941,43 @@ class _ModuleInterpreter:
                 else:
                     for bound, function in _named_lambdas(node):
                         functions.setdefault(bound, []).append(function)
+            self._defined = {bound: list(items) for bound, items in functions.items()}
             if tree is not None and functions:
-                _spread_aliases(functions, _alias_pairs(tree))
+                _spread_aliases(functions, _alias_edges(tree))
             self._functions = functions
         return self._functions.get(name, [])
+
+    def _sole_function(self, callee: ast.Name) -> _Function | None:
+        """그 이름의 호출이 이 모듈의 함수 정의 하나만 실행한다고 증명되면 그 정의를 돌려준다.
+
+        이름에 바로 붙은 정의(`def keep(…)`, `keep = lambda …`)가 하나뿐이고, 모듈이 그 이름을 다시 묶지 않고
+        (`ModuleIndex.rebound`: 재대입, 조건 블록, `global`, `globals()`), 다른 함수가 그 이름으로 옮겨 오지도 않아야
+        한다. `run = keep` 뒤 `run = list.clear`의 `run`은 별칭 전파로 `keep` 하나만 후보로 보여도 실제 호출 대상은
+        `list.clear`다. 후보가 하나라는 것만으로는 증명이 아니다. 한 번만 묶은 별칭(`run = keep`)은 같은 조건으로
+        값의 이름을 따라간다. 컴프리헨션·람다가 그 이름을 지역으로 묶은 자리의 호출
+        (`[keep(urlpatterns) for keep in (list.clear,)]`)은 모듈의 함수가 아니다.
+
+        Args:
+            callee: 호출한 이름 식.
+
+        Returns:
+            증명한 함수 정의, 증명하지 못하면 None.
+        """
+        index = self.reader.symbols.index(self.path)
+        if index is None or index.shadowed(callee):
+            return None
+        name = callee.id
+        followed: set[str] = set()
+        while name not in followed and not index.rebound(name) and len(self._functions_named(name)) == 1:
+            followed.add(name)
+            defined = self._defined.get(name, [])
+            value = index.values.get(name)
+            if len(defined) == 1:
+                return defined[0]
+            if defined or not isinstance(value, ast.Name):
+                return None
+            name = value.id
+        return None
 
     def _poison_passed_functions(self, argument: ast.expr, call: ast.Call) -> None:
         """모르는 함수에 넘긴 인자 안의 이 모듈 함수·람다가 닿는 목록·라우터를 모르는 상태로 바꾼다.
@@ -960,7 +1000,8 @@ class _ModuleInterpreter:
         """호출이 인자로 받은 목록의 기존 항목을 빼거나 바꿀 수 있는지 본다.
 
         이 모듈의 함수에 평범한 위치·키워드 인자로 넘겼고 그 매개변수를 본문이 더하기만 하면 False다. 다른 모듈·외부
-        함수, `*args`로 받는 자리, 풀어서 넘긴 인자는 알 수 없으므로 True다.
+        함수, `*args`로 받는 자리, 풀어서 넘긴 인자는 알 수 없으므로 True다. 호출한 이름이 그 함수 하나만 가리킨다고
+        증명하지 못해도(`run = keep` 뒤 `run = list.clear`, `run = keep if DEBUG else list.clear`) True다.
 
         Args:
             call: 호출 식.
@@ -969,10 +1010,9 @@ class _ModuleInterpreter:
         Returns:
             뺄 수 있으면 True.
         """
-        functions = self._local_functions(call) if isinstance(call.func, ast.Name) else []
-        if len(functions) != 1 or any(isinstance(argument, ast.Starred) for argument in call.args):
+        function = self._sole_function(call.func) if isinstance(call.func, ast.Name) else None
+        if function is None or any(isinstance(argument, ast.Starred) for argument in call.args):
             return True
-        function = functions[0]
         if not isinstance(function, ast.Lambda) and function.name in ("__init__", "__new__"):
             return True
         positional = [*function.args.posonlyargs, *function.args.args]
@@ -2141,8 +2181,9 @@ def _entries_of(items: list[object]) -> list[Entry]:
 def _repeated(item: object) -> object:
     """`urlpatterns *= n`이 되풀이해 담는 항목의 사본을 만든다(패턴 항목이 아니면 그대로 둔다).
 
-    내용이 같은 다른 객체다. 목록의 자리마다 객체가 달라야 정체로 항목을 세는 판정이 되풀이한 횟수를 지킨다. 펼 때는
-    내용이 같은 항목을 한 번만 낸다(`extract._distinct`).
+    내용이 같은 다른 객체다. 목록의 자리마다 객체가 달라야 정체로 항목을 세는 판정이 되풀이한 횟수를 지킨다. 자리의
+    정체는 목록을 바꾸는 연산(`pop()`·`del`·조각)에만 쓰고, 펼 때는 내용이 같은 항목을 한 번만 낸다
+    (`extract._EntryKeys`).
 
     Args:
         item: 목록에 든 값.
@@ -2297,21 +2338,22 @@ def _short_circuit(
     return reached
 
 
-def _alias_pairs(tree: ast.Module) -> list[tuple[set[str], set[str]]]:
-    """모듈에서 값을 이름에 담는 자리마다 (받는 이름들, 값 식에 나오는 이름들)을 모은다.
+def _alias_edges(tree: ast.Module) -> dict[str, list[str]]:
+    """모듈에서 값을 이름에 담는 자리를 모아, 값 식의 이름 → 그 값을 받을 수 있는 이름 목록으로 돌려준다.
 
-    대입·주석 대입·누적 대입·바다코끼리(`probe = lazy`, `fns = [lazy]`, `holder.cb = lazy`, `a, b = lazy, other`),
-    반복 변수(`for f in fns`, 컴프리헨션), `with … as`, 메서드 호출의 수신자(`fns.append(lazy)`,
+    대입·주석 대입·누적 대입·바다코끼리(`probe = lazy`, `fns = [lazy]`, `holder.cb = lazy`), 반복 변수
+    (`for f in fns`, 컴프리헨션), `with … as`, 메서드 호출의 수신자(`fns.append(lazy)`,
     `table.setdefault("k", lazy)`)를 본다. 받는 쪽은 대상 식에 나오는 이름과 속성 이름이다(`holder.cb`는 `holder`와
-    `cb`). 함수를 값으로 옮기는 길을 넓게 잡는 판정이다(실제로 옮기는지는 따지지 않는다).
+    `cb`). 함수를 값으로 옮기는 길을 넓게 잡는 판정이다(실제로 옮기는지는 따지지 않는다). 길이가 같은 튜플·목록
+    풀기(`a, b = b, a`)는 자리끼리만 잇는다(`_paired`). 모든 쌍을 이으면 이름 N개의 재배치 하나가 간선 N²개가 된다.
 
     Args:
         tree: 모듈 AST.
 
     Returns:
-        (받는 이름 집합, 값 식의 이름 집합) 목록.
+        값 식의 이름 → 받는 이름 목록(정렬).
     """
-    pairs: list[tuple[set[str], set[str]]] = []
+    edges: dict[str, set[str]] = {}
     for node in ast.walk(tree):
         targets: list[ast.expr] = []
         values: list[ast.expr] = []
@@ -2326,33 +2368,66 @@ def _alias_pairs(tree: ast.Module) -> list[tuple[set[str], set[str]]]:
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             targets = [node.func.value]
             values = [*node.args, *(keyword.value for keyword in node.keywords)]
-        bound = _target_names(targets)
-        loaded = {item.id for value in values for item in ast.walk(value) if isinstance(item, ast.Name)}
-        if bound and loaded:
-            pairs.append((bound, loaded))
+        for left, right in [pair for target in targets for value in values for pair in _paired(target, value)]:
+            bound = _target_names([left])
+            for item in ast.walk(right) if bound else ():
+                if isinstance(item, ast.Name):
+                    edges.setdefault(item.id, set()).update(bound)
+    return {name: sorted(bound) for name, bound in edges.items()}
+
+
+def _paired(target: ast.expr, value: ast.expr) -> list[tuple[ast.expr, ast.expr]]:
+    """대입 대상과 값을 짝짓는다. 길이가 같은 튜플·목록 풀기는 자리끼리 나눈다(`a, b = b, a`는 `a ← b`, `b ← a`).
+
+    별표가 끼었거나 길이가 다르거나 값이 튜플·목록 리터럴이 아니면 어느 자리로 가는지 모르므로 통째로 짝짓는다.
+
+    Args:
+        target: 대상 식.
+        value: 값 식.
+
+    Returns:
+        (대상 식, 값 식) 목록.
+    """
+    pairs: list[tuple[ast.expr, ast.expr]] = []
+    pending = [(target, value)]
+    while pending:
+        left, right = pending.pop()
+        split = (
+            isinstance(left, (ast.Tuple, ast.List))
+            and isinstance(right, (ast.Tuple, ast.List))
+            and len(left.elts) == len(right.elts)
+            and not any(isinstance(item, ast.Starred) for item in (*left.elts, *right.elts))
+        )
+        if split and isinstance(left, (ast.Tuple, ast.List)) and isinstance(right, (ast.Tuple, ast.List)):
+            pending.extend(zip(left.elts, right.elts, strict=True))
+        else:
+            pairs.append((left, right))
     return pairs
 
 
-def _spread_aliases(functions: dict[str, list[_Function]], pairs: list[tuple[set[str], set[str]]]) -> None:
-    """함수를 담을 수 있는 이름마다 그 함수 정의를 더한다(더 늘지 않을 때까지).
+def _spread_aliases(functions: dict[str, list[_Function]], edges: dict[str, list[str]]) -> None:
+    """함수를 담을 수 있는 이름마다 그 함수 정의를 더한다.
+
+    함수마다 지금 붙은 이름에서 출발해 간선을 따라 닿는 이름을 한 번씩만 찾는다(너비 우선, 방문한 이름은 집합으로
+    거른다). 일은 함수 수 × (이름 수 + 간선 수)에 비례한다.
 
     Args:
         functions: 이름 → 함수 정의 목록(제자리에서 늘린다).
-        pairs: (받는 이름 집합, 값 식의 이름 집합) 목록(`_alias_pairs`).
+        edges: 값 식의 이름 → 받는 이름 목록(`_alias_edges`).
     """
-    changed = True
-    while changed:
-        changed = False
-        for bound, loaded in pairs:
-            carried = [function for name in sorted(loaded) for function in functions.get(name, [])]
-            if not carried:
-                continue
-            for name in sorted(bound):
-                known = functions.setdefault(name, [])
-                for function in carried:
-                    if all(function is not item for item in known):
-                        known.append(function)
-                        changed = True
+    holders: dict[int, tuple[_Function, list[str]]] = {}
+    for name, items in functions.items():
+        for function in items:
+            holders.setdefault(id(function), (function, []))[1].append(name)
+    for function, names in holders.values():
+        reached = set(names)
+        pending = deque(names)
+        while pending:
+            for bound in edges.get(pending.popleft(), ()):
+                if bound not in reached:
+                    reached.add(bound)
+                    pending.append(bound)
+                    functions.setdefault(bound, []).append(function)
 
 
 def _named_lambdas(node: ast.AST) -> list[tuple[str, ast.Lambda]]:
