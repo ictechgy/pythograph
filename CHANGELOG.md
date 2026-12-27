@@ -156,6 +156,25 @@
     다시 묶은 `deferred`·`column_property`·`cast`·`Column`·`relationship`은 모듈의 import로 풀지 않아 앞선 컬럼 선언
     (`stale_note`)을 되살리지 않는다. `cast(User, relationship(Account))`의 조인 대상과 `secondary`는 타입 힌트가 아니라
     벗긴 `relationship(…)` 호출에서 읽는다(`JOIN accounts`).
+- PR #38 재검토(6차) 후속. 5차 수정의 새 코드가 좁은 변형에서 낸 틀린 정적 사실과 비용 문제를 고쳤다.
+  - routes(Django·DRF): 목록을 인자로 받는 호출은 호출한 이름이 지역 함수 하나만 가리킨다고 증명될 때만 본문을 본다.
+    `run = keep` 뒤 `run = list.clear`, `run = keep if DEBUG else list.clear`, 조건 블록·`global`로 다시 묶은 함수 이름,
+    컴프리헨션 변수·람다 매개변수로 부른 `run(urlpatterns)`는 모르는 함수로의 전달이라 비워진 `/old/`가 정적 사실로 남지
+    않는다(한 번만 묶은 별칭 `run = keep`은 따라간다). 되풀이한 목록을 펼 때 객체의 정체가 아니라 내용으로 같은 항목을
+    가려, include를 담은 목록을 두 단계로 64번씩 되풀이하고 안쪽 목록을 나중에 바꿔도 `/o/i/ok/`가 993번이 아니라 한 번
+    나오고 펼침 예산을 넘겨 뒤의 `/tail/`을 잃지 않는다. 빈 목록의 `*= n`은 바로 끝난다. 별칭 전파는 길이가 같은
+    튜플·목록 풀기를 자리끼리만 잇고 닿는 이름을 한 번씩만 지나, 지역 함수 N개를 한 번에 재배치해도 일이 N에 비례한다
+    (200개 재배치가 12초대에서 0.2초 아래로 줄었다).
+  - persistence(Django): `Meta` 본문을 위에서 아래로 읽는다. 패턴 캡처·조건 블록 뒤의 맨 위 대입(`proxy = True`)이 옵션
+    값이다. `Meta.abstract`·`Meta.proxy`를 끝까지 읽지 못한 모델과 그 자식은 테이블을 dynamic 사실로 두어, 프록시일 수
+    있는 모델의 `shop_customer`·`user_ptr_id`를 지어내지 않는다(`dynamic-relation-names:`). 클래스 본문의 SQL 이름과
+    `__tablename__`도 마지막 맨 위 대입이 앞선 캡처·조건부 묶음을 덮어쓴다.
+  - persistence(SQLAlchemy): 클래스 본문의 가림을 문장 순서로 판정한다. 나중에 묶는 이름(`id = db.Column(…,
+    primary_key=True)` 아래의 `db = Column(Integer)`)은 앞의 선언을 가리지 않아 조인 상속 자식의 컬럼이 부모 테이블
+    (`person.level`)로 가지 않는다. 앞서 다시 묶은 이름으로 만든 속성이 기본 키일 수 있으면 자동 이름 자식의 테이블을
+    정하지 않는다. 모듈이 import 말고 다른 것으로도 묶은 SQLAlchemy 이름(`if True: deferred = lambda col: …`)은 SQLAlchemy
+    함수로 풀지 않는다. 관계의 대상·`secondary` 인자는 본문이 앞서 묶은 이름을 먼저 읽고(`User = Account` 뒤의
+    `relationship(User)`는 `JOIN accounts`), 람다 본문은 모듈에서 읽는다.
 - 같은 점 경로를 다시 정의한 함수·메서드·클래스(property setter, `@overload` 스텁 뒤 구현, `singledispatch`의
   `@f.register def _`, 모듈·클래스·함수 안 조건부 정의)는 첫 정의 본문만 훑어 뒤 정의의 호출 간선이 한계 없이 사라졌다.
   이제 모든 정의의 본문·장식자·이름 묶음을 한 정점에 모은다. `typing`·`typing_extensions`의 `@overload` 스텁만(모듈 import로
