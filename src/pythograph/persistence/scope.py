@@ -14,6 +14,12 @@
 두 가지는 범위 경계를 넘는다. 중첩 함수가 `nonlocal`로 선언한 이름의 쓰기는 그 이름을 가진 바깥 함수의 묶음이다
 (`def reset(): nonlocal SQL; SQL = …`은 바깥 `SQL`을 바꾼다). 컴프리헨션·생성식의 반복 대상은 그 식 안에서만 보이는
 이름이라 모듈·클래스 수준의 식에서도 철자가 같은 바깥 이름을 가린다(첫 반복 대상 식만 바깥 범위에서 평가된다).
+
+식을 평가하는 범위는 식이 적힌 자리가 아니라 실행되는 자리다. 정의의 머리(매개변수 기본값·주석, 장식자, 클래스의
+기반·키워드)는 `def`·`class` 문장을 실행하는 바깥 범위에서 평가된다: `def inner(d=cur.execute(SQL)): SQL = "…"`의
+기본값은 `inner`의 지역 `SQL`이 아니라 바깥의 `SQL`을 읽고, 그 사실의 선언도 바깥 함수다. 클래스 본문은 이름 범위다:
+본문 문장과 본문 컴프리헨션의 첫 반복 대상 식은 클래스가 묶은 이름을 먼저 읽는다(그 밖의 컴프리헨션 부분과 메서드
+본문은 클래스 이름을 보지 못한다).
 """
 
 from __future__ import annotations
@@ -30,13 +36,21 @@ FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 #: 컴프리헨션·생성식 노드 타입이다. 반복 대상을 자기 범위에 묶는다.
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
-#: 이름을 묶는 범위 노드 타입이다(함수 정의, 람다, 컴프리헨션·생성식).
+#: 이름을 묶는 범위 노드 타입이다(함수 정의, 람다, 컴프리헨션·생성식, 클래스 본문).
 ScopeNode = (
-    ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
+    ast.FunctionDef
+    | ast.AsyncFunctionDef
+    | ast.Lambda
+    | ast.ListComp
+    | ast.SetComp
+    | ast.DictComp
+    | ast.GeneratorExp
+    | ast.ClassDef
 )
 
-#: 바깥 범위의 묶음을 그대로 읽는 범위다(정의된 자리에서 바로 평가되는 일이 많다).
-_TRANSPARENT = (ast.Lambda, *_COMPREHENSIONS)
+#: 바깥 범위의 묶음을 그대로 읽는 범위다(정의된 자리에서 바로 평가되는 일이 많다). 클래스 본문은 `class` 문장을
+#: 실행할 때 바로 평가되므로 자기가 묶지 않은 이름은 그때의 바깥 값을 읽는다.
+_TRANSPARENT = (ast.Lambda, ast.ClassDef, *_COMPREHENSIONS)
 
 
 @dataclass(frozen=True)
@@ -101,24 +115,26 @@ class ModuleScopes:
         Returns:
             정의 노드 또는 None(모듈 수준).
         """
+        child = node
         current = self.index.parents.get(node)
         while current is not None:
-            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and _in_body(current, child):
                 return current
-            current = self.index.parents.get(current)
+            child, current = current, self.index.parents.get(current)
         return None
 
     def enclosing_function(self, node: ast.AST) -> ScopeNode | None:
-        """노드를 담은 가장 안쪽 이름 범위(함수·람다·컴프리헨션)를 돌려준다. 사이에 클래스가 있으면 None이다.
+        """노드를 평가하는 가장 안쪽 이름 범위(함수·람다·컴프리헨션·클래스 본문)를 돌려준다.
 
         람다와 컴프리헨션은 선언 심볼에는 투명하지만(`symbol_for`) 이름 범위다. 람다 매개변수와 컴프리헨션의 반복
-        대상은 바깥 이름을 가린다.
+        대상은 바깥 이름을 가린다. 클래스 본문에 바로 놓인 식은 그 클래스가 범위다(클래스가 묶은 이름이 모듈 이름을
+        가린다). 정의의 머리에 놓인 식은 그 정의가 아니라 바깥 범위에서 평가된다.
 
         Args:
             node: 구문 노드.
 
         Returns:
-            범위 노드 또는 None.
+            범위 노드 또는 None(모듈 수준).
         """
         return self._climb(node, stop_at_class=True)
 
@@ -139,9 +155,12 @@ class ModuleScopes:
         컴프리헨션의 첫 반복 대상 식(`[… for x in FIRST]`의 `FIRST`)은 컴프리헨션 범위가 아니라 바깥 범위에서
         평가되므로, 그 자리에서 올라온 노드에는 그 컴프리헨션을 범위로 치지 않는다.
 
+        정의의 머리(기본값·주석·장식자·기반)에서 올라온 노드에도 그 정의를 범위로 치지 않는다(`_in_body`).
+
         Args:
             node: 시작 노드(자신은 제외).
-            stop_at_class: 클래스 정의를 만나면 None으로 끝낼지(아니면 건너뛴다).
+            stop_at_class: 클래스 본문에서 올라왔을 때 그 클래스를 범위로 돌려줄지(아니면 건너뛴다. 클래스 본문은
+                안쪽 함수의 이름 범위가 아니다).
 
         Returns:
             범위 노드 또는 None.
@@ -151,13 +170,14 @@ class ModuleScopes:
         current = self.index.parents.get(node)
         while current is not None:
             if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                return current
-            if isinstance(current, _COMPREHENSIONS):
+                if _in_body(current, child):
+                    return current
+            elif isinstance(current, _COMPREHENSIONS):
                 first = current.generators[0]
                 if not (child is first and below is first.iter):
                     return current
-            elif stop_at_class and isinstance(current, ast.ClassDef):
-                return None
+            elif stop_at_class and isinstance(current, ast.ClassDef) and _in_body(current, child):
+                return current
             below, child = child, current
             current = self.index.parents.get(current)
         return None
@@ -269,6 +289,8 @@ def _collect_locals(function: ScopeNode, is_method: bool) -> dict[str, list[Bind
             for name, binding in _target_bindings(generator.target, Binding("for", generator.iter)):
                 _bind(found, name, binding)
         return found
+    if isinstance(function, ast.ClassDef):
+        return _class_locals(function)
     arguments = [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]
     decorators = [] if isinstance(function, ast.Lambda) else function.decorator_list
     static = any(isinstance(item, ast.Name) and item.id == "staticmethod" for item in decorators)
@@ -287,6 +309,69 @@ def _collect_locals(function: ScopeNode, is_method: bool) -> dict[str, list[Bind
         if name in found:
             _bind(found, name, Binding("assign", None))
     return found
+
+
+def _in_body(definition: ast.AST, child: ast.AST) -> bool:
+    """정의의 직계 자식이 본문에 속하는지 본다(머리의 식은 정의를 실행하는 바깥 범위에서 평가된다).
+
+    Args:
+        definition: 함수·클래스 정의 또는 람다.
+        child: 정의의 직계 자식 노드.
+
+    Returns:
+        본문 문장(람다면 본문 식)이면 True, 매개변수 기본값·주석·장식자·기반·키워드면 False.
+    """
+    body = getattr(definition, "body", None)
+    return child is body if isinstance(definition, ast.Lambda) else any(child is statement for statement in body or [])
+
+
+def _class_locals(node: ast.ClassDef) -> dict[str, list[Binding]]:
+    """클래스 본문이 묶는 이름을 모은다.
+
+    클래스 본문은 위에서 아래로 한 번 실행되고, 아직 묶지 않은 이름은 바깥(모듈) 값을 읽는다. 그래서 이름을 처음 묶는
+    문장보다 앞에서 그 이름을 읽는 자리가 있으면 그 읽기가 클래스 값인지 바깥 값인지 흐름 없이는 정하지 못한다. 그런
+    이름에는 값을 모르는 묶음을 하나 더해 유일한 대입으로 읽히지 않게 한다.
+
+    Args:
+        node: 클래스 정의.
+
+    Returns:
+        이름 → 묶음 목록.
+    """
+    found: dict[str, list[Binding]] = {}
+    first_bound: dict[str, tuple[int, int]] = {}
+    own = _body_nodes(node)
+    for item in own:
+        for name, binding in _node_bindings(item):
+            _bind(found, name, binding)
+            position = (getattr(item, "lineno", 0), getattr(item, "col_offset", 0))
+            first_bound[name] = min(first_bound.get(name, position), position)
+    for item in [*own, *_header_nodes(own)]:
+        early = isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load) and item.id in first_bound
+        if early and isinstance(item, ast.Name) and (item.lineno, item.col_offset) < first_bound[item.id]:
+            _bind(found, item.id, Binding("assign", None))
+            del first_bound[item.id]
+    return found
+
+
+def _header_nodes(own: list[ast.AST]) -> list[ast.AST]:
+    """범위가 직접 가진 중첩 정의의 머리(기본값·주석·장식자·기반) 안의 노드를 모은다.
+
+    머리의 식은 그 정의를 실행하는 이 범위에서 평가되므로 이 범위의 이름을 읽는다.
+
+    Args:
+        own: 범위가 직접 가진 노드(`_body_nodes`).
+
+    Returns:
+        머리 식 안의 노드 목록.
+    """
+    nodes: list[ast.AST] = []
+    for item in own:
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            for child in ast.iter_child_nodes(item):
+                if not _in_body(item, child):
+                    nodes.extend(ast.walk(child))
+    return nodes
 
 
 def _nonlocal_writes(function: FunctionNode | ast.Lambda, own: list[ast.AST]) -> set[str]:
@@ -335,7 +420,7 @@ def _bind(found: dict[str, list[Binding]], name: str, binding: Binding) -> None:
     found.setdefault(name, []).append(binding)
 
 
-def _body_nodes(function: FunctionNode | ast.Lambda) -> list[ast.AST]:
+def _body_nodes(function: FunctionNode | ast.Lambda | ast.ClassDef) -> list[ast.AST]:
     """함수·람다 본문의 노드를 모은다. 중첩 함수·클래스·람다는 노드 자신만 담고 그 안은 보지 않는다.
 
     중첩 정의의 본문은 다른 이름 범위다. 본문 첫 단계의 문장이 중첩 정의여도 같다(안쪽 함수의 `SQL = …`이 바깥 함수의

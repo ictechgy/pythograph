@@ -162,6 +162,10 @@ class SaTable:
     path: str
 
 
+#: MRO 순서의 프로젝트 조상과, 그 본문을 직접 물려받는지(추상 부모·믹스인 쪽 조상인지)다.
+_Lineage = list[tuple[ProjectSymbol, bool]]
+
+
 @dataclass
 class _ClassBody:
     """클래스 본문에서 읽은 매핑 재료."""
@@ -673,18 +677,23 @@ class SqlAlchemyCatalog:
         assert isinstance(node, ast.ClassDef)
         base: BaseInfo | None = None
         parents: list[SaModel] = []
-        mixins: list[ProjectSymbol] = []
+        project_bases: list[ProjectSymbol] = []
+        unmapped: list[ProjectSymbol] = []
         for expression in node.bases:
             info = self.base_info(symbol.path, expression)
             resolved = self.symbols.resolve_expr(symbol.path, expression)
             parent = self._resolve(resolved.id, depth + 1) if isinstance(resolved, ProjectSymbol) else None
+            if isinstance(resolved, ProjectSymbol) and isinstance(resolved.node, ast.ClassDef):
+                project_bases.append(resolved)
             if info is not None:
                 base = base or info
             elif parent is not None:
                 parents.append(parent)
                 base = base or parent.base
+                if parent.abstract and isinstance(resolved, ProjectSymbol):
+                    unmapped.append(resolved)
             elif isinstance(resolved, ProjectSymbol) and isinstance(resolved.node, ast.ClassDef):
-                mixins.append(resolved)
+                unmapped.append(resolved)
             elif isinstance(resolved, ExternalSymbol) and resolved.dotted.startswith("sqlmodel"):
                 self.unsupported.add("sqlmodel")
         if base is None:
@@ -693,9 +702,43 @@ class SqlAlchemyCatalog:
         model = SaModel(symbol.id, symbol.qualname, symbol.path, node, base, abstract=body.abstract)
         model.parents = [parent.key for parent in parents if not parent.abstract]
         self.models[key] = model
-        self._place_table(model, body, parents, mixins)
-        self._collect_columns(model, body, parents, mixins)
+        lineage = self._lineage(project_bases, unmapped)
+        self._place_table(model, body, parents, lineage)
+        self._collect_columns(model, body, parents, lineage)
         return model
+
+    def _lineage(self, bases: list[ProjectSymbol], unmapped: list[ProjectSymbol]) -> _Lineage:
+        """클래스의 프로젝트 조상을 파이썬 MRO 순서 하나로 펴고, 본문을 직접 물려받는 조상을 표시한다.
+
+        추상 매핑 부모(`__abstract__ = True`)와 일반 믹스인은 둘 다 매핑되지 않은 클래스라 SQLAlchemy가 그 속성을 MRO
+        순서로 읽는다. 둘을 따로 훑으면(부모 먼저, 믹스인 다음) `class User(Mixin, Abstract)`에서 뒤에 오는 `Abstract`의
+        `__table_args__`·컬럼이 앞에 오는 `Mixin`의 것을 가린다. 매핑된 구체 부모 뒤에만 있는 조상은 그 부모의 해석
+        결과에 이미 들어 있으므로 본문을 다시 읽지 않는다.
+
+        Args:
+            bases: 클래스 본문에 적은 순서의 프로젝트 기반(매핑 부모·추상 부모·믹스인·declarative 기반 모두).
+            unmapped: 그중 추상 매핑 부모와 일반 믹스인.
+
+        Returns:
+            (조상 클래스, 본문을 직접 물려받는지) 목록(MRO 순서).
+        """
+        direct = {item.id for base in unmapped for item in self._linearize_mixin(base, 0)}
+        return [(item, item.id in direct) for item in self._mixin_order(bases)] if bases else []
+
+    def _inherited_body(self, symbol: ProjectSymbol, direct: bool) -> _ClassBody | None:
+        """조상 클래스가 매핑되지 않은 클래스(추상 부모·믹스인)면 그 본문 재료를 돌려준다.
+
+        Args:
+            symbol: 조상 클래스.
+            direct: 본문을 직접 물려받는 조상인지(`_lineage`).
+
+        Returns:
+            본문 재료, 매핑된 구체 클래스·declarative 기반이거나 직접 물려받지 않으면 None.
+        """
+        known = self.models.get(symbol.id)
+        if not direct or (known is not None and not known.abstract) or self._class_base(symbol) is not None:
+            return None
+        return self._body(symbol)
 
     def _body(self, symbol: ProjectSymbol) -> _ClassBody:
         """클래스 본문의 매핑 재료를 읽는다(캐시).
@@ -839,24 +882,22 @@ class SqlAlchemyCatalog:
         resolved = self.symbols.resolve_name(path, name)
         return isinstance(resolved, ProjectSymbol) and isinstance(resolved.node, ast.ClassDef)
 
-    def _place_table(
-        self, model: SaModel, body: _ClassBody, parents: list[SaModel], mixins: list[ProjectSymbol]
-    ) -> None:
+    def _place_table(self, model: SaModel, body: _ClassBody, parents: list[SaModel], lineage: _Lineage) -> None:
         """테이블 소유자와 이름을 정한다.
 
         Args:
             model: 매핑 클래스.
             body: 자기 본문 재료.
             parents: 매핑된(추상 포함) 부모.
-            mixins: 매핑되지 않은 프로젝트 믹스인.
+            lineage: MRO 순서의 프로젝트 조상(`_lineage`).
         """
         if model.abstract:
             return
-        schema = self._schema(model, body, parents, mixins)
+        schema = self._schema(model, body, lineage)
         if body.table is not None:
             model.table_owner, model.table = model.key, self._table_expression(model.path, body.table)
             return
-        name = body.tablename if body.tablename is not None else self._inherited_tablename(parents, mixins)
+        name = body.tablename if body.tablename is not None else self._inherited_tablename(lineage)
         mapped = [parent for parent in parents if not parent.abstract]
         if body.tablename_none:
             if mapped:
@@ -901,29 +942,23 @@ class SqlAlchemyCatalog:
         self.naming_disagreements += 1
         return ...
 
-    def _inherited_tablename(self, parents: list[SaModel], mixins: list[ProjectSymbol]) -> object:
-        """매핑되지 않은 믹스인·추상 부모의 `__tablename__`을 찾는다(매핑된 부모 이름은 물려받지 않는다).
+    def _inherited_tablename(self, lineage: _Lineage) -> object:
+        """매핑되지 않은 믹스인·추상 부모의 `__tablename__`을 MRO 순서로 찾는다(매핑된 부모 이름은 물려받지 않는다).
 
         Args:
-            parents: 매핑된(추상 포함) 부모.
-            mixins: 믹스인.
+            lineage: MRO 순서의 프로젝트 조상(`_lineage`).
 
         Returns:
             이름, 없으면 None, 계산 이름이면 `...`.
         """
-        for parent in parents:
-            if parent.abstract:
-                body = self._bodies.get(parent.key)
-                if body is not None and body.tablename is not None:
-                    return body.tablename
-        for mixin in self._mixin_order(mixins):
-            tablename = self._body(mixin).tablename
-            if tablename is not None:
-                return tablename
+        for symbol, direct in lineage:
+            body = self._inherited_body(symbol, direct)
+            if body is not None and (body.tablename is not None or body.tablename_none):
+                return body.tablename
         return None
 
-    def _schema(self, model: SaModel, body: _ClassBody, parents: list[SaModel], mixins: list[ProjectSymbol]) -> object:
-        """`__table_args__`(자기·믹스인·추상 부모) 또는 기반 `MetaData`의 스키마를 구한다.
+    def _schema(self, model: SaModel, body: _ClassBody, lineage: _Lineage) -> object:
+        """`__table_args__`(자기, 그다음 MRO에서 처음 선언한 믹스인·추상 부모) 또는 기반 `MetaData`의 스키마를 구한다.
 
         값 식은 `__table_args__`를 선언한 클래스의 모듈에서 읽는다. 다른 모듈의 믹스인이 쓴 `SCHEMA`는 그 모듈의
         상수이지 모델 모듈의 철자 같은 이름이 아니다.
@@ -931,23 +966,17 @@ class SqlAlchemyCatalog:
         Args:
             model: 매핑 클래스.
             body: 자기 본문 재료.
-            parents: 부모.
-            mixins: 믹스인.
+            lineage: MRO 순서의 프로젝트 조상(`_lineage`).
 
         Returns:
             스키마, 없으면 None, 읽지 못하면 `...`.
         """
         args, args_path = body.table_args, model.path
         if args is None:
-            for parent in parents:
-                parent_body = self._bodies.get(parent.key)
-                if parent.abstract and parent_body is not None and parent_body.table_args is not None:
-                    args, args_path = parent_body.table_args, parent.path
-        if args is None:
-            for mixin in self._mixin_order(mixins):
-                inherited = self._body(mixin).table_args
-                if inherited is not None:
-                    args, args_path = inherited, mixin.path
+            for symbol, direct in lineage:
+                inherited = self._inherited_body(symbol, direct)
+                if inherited is not None and inherited.table_args is not None:
+                    args, args_path = inherited.table_args, symbol.path
                     break
         if args is None:
             return model.base.schema
@@ -1048,27 +1077,31 @@ class SqlAlchemyCatalog:
         table = self._table_object(path, node)
         return table.name if table is not None else None
 
-    def _collect_columns(
-        self, model: SaModel, body: _ClassBody, parents: list[SaModel], mixins: list[ProjectSymbol]
-    ) -> None:
-        """부모(소유자 유지)·믹스인(복사)·자기 컬럼과 관계를 모은다.
+    def _collect_columns(self, model: SaModel, body: _ClassBody, parents: list[SaModel], lineage: _Lineage) -> None:
+        """조상(MRO 순서: 매핑 부모는 소유자 유지, 추상 부모·믹스인은 복사)·자기 컬럼과 관계를 모은다.
+
+        같은 속성 키는 MRO에서 처음 선언한 조상의 컬럼이 보인다. `class User(Mixin, Abstract)`의 `id`는 `Abstract`가
+        아니라 `Mixin`의 컬럼이다.
 
         Args:
             model: 매핑 클래스.
             body: 자기 본문 재료.
             parents: 부모.
-            mixins: 믹스인.
+            lineage: MRO 순서의 프로젝트 조상(`_lineage`).
         """
         owner = model.table_owner or model.key
+        for symbol, direct in lineage:
+            known = self.models.get(symbol.id)
+            inherited = self._inherited_body(symbol, direct)
+            if known is not None and not known.abstract:
+                for key, column in known.columns.items():
+                    model.columns.setdefault(key, column)
+            # 컬럼 식은 그것을 선언한 클래스의 모듈에서 읽는다(여러 단계를 물려받아도 같다).
+            for key, call, node in inherited.columns if inherited is not None else ():
+                model.columns.setdefault(key, self._column(symbol.path, key, call, node, owner))
         for parent in parents:
-            for key, column in parent.columns.items():
-                model.columns.setdefault(key, column if not parent.abstract else _owned(column, owner))
             for key, relationship in parent.relationships.items():
                 model.relationships.setdefault(key, relationship)
-        for mixin in self._mixin_order(mixins):
-            # 컬럼 식은 그것을 선언한 클래스의 모듈에서 읽는다(여러 단계를 물려받아도 같다).
-            for key, call, node in self._body(mixin).columns:
-                model.columns.setdefault(key, self._column(mixin.path, key, call, node, owner))
         for key, call, node in body.columns:
             model.columns[key] = self._column(model.path, key, call, node, owner)
         table = self._table_object(model.path, body.table)
