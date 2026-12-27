@@ -15,6 +15,7 @@ import pytest
 from pythograph.graph import revision as revision_module
 from pythograph.graph.change import capture, is_analyzed
 from pythograph.graph.exposure import detect_library
+from pythograph.source import project as project_module
 from pythograph.source.project import Project
 from tests.conftest import GENERATED_AT, run_cli
 from tests.test_review_change_revision import bound_candidates, commit, git, repository, write
@@ -158,6 +159,14 @@ def test_root_spellings_fall_back_to_exact_names(repository: Path, monkeypatch: 
 
     monkeypatch.setattr(Project, "scan_directory", lambda _self, relative: refuse(relative))
     assert project.root_spellings(("pyproject.toml", "setup.cfg")) == [("setup.cfg", "setup.cfg")]
+
+
+def test_root_spellings_do_not_trust_a_truncated_listing(repository: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """루트 항목이 순회 상한보다 많으면 목록을 다 보지 못했으므로 정확한 철자를 직접 확인한다."""
+    write(repository, "setup.cfg", "")
+    monkeypatch.setattr(project_module, "MAX_SCANNED_ENTRIES", 1)
+    assert Project.open(repository).root_spellings(("setup.cfg",)) == [("setup.cfg", "setup.cfg")]
+    assert detect_library(Project.open(repository)) == "setup.cfg at the project root"
 
 
 def test_tracked_case_variant_configuration_keeps_the_revision(repository: Path) -> None:

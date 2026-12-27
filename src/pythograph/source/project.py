@@ -425,17 +425,21 @@ class Project:
 
         Returns:
             (정식 이름, 실제 이름) 목록. `names` 순서이고 같은 이름 안에서는 정확한 철자가 먼저다. 루트 목록을 읽지
-            못하면 정확한 철자만 `is_file`로 확인한다.
+            못하거나 항목이 순회 상한보다 많아 다 보지 못하면 정확한 철자만 `is_file`로 확인한다(예전 판정 그대로다).
         """
         keys = {_entry_key(name): name for name in names}
         found: list[tuple[str, str]] = []
+        seen = 0
         try:
             with self.scan_directory("") as iterator:
-                for entry in islice(iterator, MAX_SCANNED_ENTRIES):
+                for entry in islice(iterator, MAX_SCANNED_ENTRIES + 1):
+                    seen += 1
                     name = keys.get(_entry_key(entry.name))
                     if name is not None and entry.is_file(follow_symlinks=False):
                         found.append((name, entry.name))
         except OSError:
+            seen = MAX_SCANNED_ENTRIES + 1
+        if seen > MAX_SCANNED_ENTRIES:
             return [(name, name) for name in names if self.is_file(name)]
         order = {name: index for index, name in enumerate(names)}
         return sorted(found, key=lambda pair: (order[pair[0]], pair[1] != pair[0], pair[1]))
