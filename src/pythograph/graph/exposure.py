@@ -214,6 +214,10 @@ class ProgramFacts:
         self.sites.setdefault(target.id, []).append(site)
 
 
+#: 라이브러리 판정이 프로젝트 루트에서 읽는 파일 이름이다(판정 순서). 대소문자만 다른 철자도 같은 파일로 본다.
+LIBRARY_METADATA = ("setup.py", "setup.cfg", "pyproject.toml")
+
+
 def detect_library(project: Project) -> str | None:
     """프로젝트 루트가 배포 가능한 패키지(라이브러리)인지 본다.
 
@@ -222,24 +226,29 @@ def detect_library(project: Project) -> str | None:
     setuptools로 설치한다). `[tool.poetry] package-mode = false`·`[tool.uv] package = false`는 설치하지 않는 앱이다.
     `pyproject.toml`을 읽지 못하면 라이브러리로 본다(열린 쪽이 안전하다).
 
+    파일 이름은 대소문자를 접어 찾는다(`Project.root_spellings`). `PYPROJECT.TOML`·`SETUP.CFG`는 대소문자를 가리지
+    않는 파일 시스템에서 설치 도구가 그대로 읽는 설정이다. 파일 시스템에 묻는 대신 루트 목록의 실제 이름으로 판정해야
+    같은 커밋을 다른 곳에 펼친 change-impact 스냅숏과 일반 graph가 같은 답을 낸다. 대소문자를 가리는 파일 시스템에서는
+    그 철자를 설치 도구가 읽지 않지만, 여는 쪽이 안전하므로 똑같이 라이브러리로 본다.
+
     Args:
         project: 분석 대상 프로젝트.
 
     Returns:
-        라이브러리로 본 이유, 애플리케이션이면 None.
+        라이브러리로 본 이유(실제 파일 이름을 적는다), 애플리케이션이면 None.
     """
-    for name in ("setup.py", "setup.cfg"):
-        if project.is_file(name):
-            return f"{name} at the project root"
-    if not project.is_file("pyproject.toml"):
-        return None
-    text = project.read_text("pyproject.toml")
-    if text is None:
-        return "pyproject.toml could not be read"
-    tables = _toml_tables(text)
-    packaged = "project" in tables or "tool.poetry" in tables
-    if packaged and not _application_flag(tables):
-        return "pyproject.toml declares [project] or [tool.poetry]"
+    spellings = project.root_spellings(LIBRARY_METADATA)
+    for name, actual in spellings:
+        if name != "pyproject.toml":
+            return f"{actual} at the project root"
+    for _, actual in spellings:
+        text = project.read_text(actual)
+        if text is None:
+            return f"{actual} could not be read"
+        tables = _toml_tables(text)
+        packaged = "project" in tables or "tool.poetry" in tables
+        if packaged and not _application_flag(tables):
+            return f"{actual} declares [project] or [tool.poetry]"
     return None
 
 

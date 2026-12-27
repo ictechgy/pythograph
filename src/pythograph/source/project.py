@@ -18,7 +18,7 @@ import os
 import stat
 import sys
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import islice
@@ -159,6 +159,8 @@ class Project:
         skipped_module_roots: 상한(`MAX_MODULE_ROOTS`) 밖이라 모듈 루트로 쓰지 않은 `manage.py` 디렉터리 수.
         skipped_source_directories: `PACKAGE_NAMED_SKIPS` 이름이라 들어가지 않았는데 패키지가 아닌 `.py`를 직접 담은
             디렉터리 수.
+        environment_markers: 가상 환경 표식(`pyvenv.cfg`)이 있어 순회가 들어가지 않은 `PACKAGE_NAMED_SKIPS` 디렉터리의
+            프로젝트 상대 경로. 표식은 분석 결과를 바꾼 입력이므로 revision 판정이 추적 파일과 대조한다.
         parsed_source_bytes: 지금까지 파싱에 성공한 모듈의 소스 바이트 합(`MAX_TOTAL_SOURCE_BYTES`와 비교한다).
         budget_skipped_modules: 파싱 총량 예산을 넘게 해 파싱하지 않은 모듈 수.
     """
@@ -175,6 +177,7 @@ class Project:
     scan_errors: int = 0
     skipped_module_roots: int = 0
     skipped_source_directories: int = 0
+    environment_markers: set[str] = field(default_factory=set)
     parsed_source_bytes: int = 0
     budget_skipped_modules: int = 0
     _skipped_link_paths: set[str] = field(default_factory=set)
@@ -311,9 +314,13 @@ class Project:
         """
         if name not in PACKAGE_NAMED_SKIPS:
             return False
-        if self.is_file(f"{relative}/__init__.py") and not self.is_file(f"{relative}/pyvenv.cfg"):
+        if self.is_file(f"{relative}/pyvenv.cfg"):
+            # 표식 하나가 이 디렉터리를 통째로 뺐다. 추적하지 않는 표식이면 HEAD의 그래프는 다를 수 있다.
+            self.environment_markers.add(relative)
+            return False
+        if self.is_file(f"{relative}/__init__.py"):
             return True
-        if not self.is_file(f"{relative}/pyvenv.cfg") and self._holds_python_files(relative):
+        if self._holds_python_files(relative):
             self.skipped_source_directories += 1
         return False
 
@@ -405,6 +412,33 @@ class Project:
         except OSError:
             return False
         return stat.S_ISREG(mode)
+
+    def root_spellings(self, names: Sequence[str]) -> list[tuple[str, str]]:
+        """프로젝트 루트에서 주어진 이름과 대소문자만 다른 일반 파일을 실제 철자로 찾는다.
+
+        대소문자를 가리지 않는 파일 시스템(macOS·Windows 기본)에서는 `PYPROJECT.TOML`이 `pyproject.toml`로 열린다.
+        `is_file("pyproject.toml")`만 물으면 실제 철자를 알 수 없어, Git 인덱스·캡처(실제 철자를 쓴다)와 대조할 때
+        같은 파일을 다른 파일로 본다. 루트 목록의 실제 이름으로 답하면 어느 파일 시스템에서나 같은 파일을 가리킨다.
+
+        Args:
+            names: 찾을 파일 이름(정식 철자).
+
+        Returns:
+            (정식 이름, 실제 이름) 목록. `names` 순서이고 같은 이름 안에서는 정확한 철자가 먼저다. 루트 목록을 읽지
+            못하면 정확한 철자만 `is_file`로 확인한다.
+        """
+        keys = {_entry_key(name): name for name in names}
+        found: list[tuple[str, str]] = []
+        try:
+            with self.scan_directory("") as iterator:
+                for entry in islice(iterator, MAX_SCANNED_ENTRIES):
+                    name = keys.get(_entry_key(entry.name))
+                    if name is not None and entry.is_file(follow_symlinks=False):
+                        found.append((name, entry.name))
+        except OSError:
+            return [(name, name) for name in names if self.is_file(name)]
+        order = {name: index for index, name in enumerate(names)}
+        return sorted(found, key=lambda pair: (order[pair[0]], pair[1] != pair[0], pair[1]))
 
     def read_text(self, relative: str, limit: int = MAX_SOURCE_BYTES) -> str | None:
         """링크가 아닌 작은 UTF-8 텍스트 파일을 읽는다.

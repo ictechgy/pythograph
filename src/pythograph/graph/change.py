@@ -51,6 +51,11 @@ MAX_HASH_BYTES = 4 * 1024 * 1024 * 1024
 #: 환경인지 보는 `pyvenv.cfg`). 이 파일과 `.py`만 바이트를 캡처한다. 펼친 체크아웃에 없으면 graph와 다르게 판정한다.
 _ANALYZED_MANIFESTS = frozenset({"pyproject.toml", "setup.cfg", "pyvenv.cfg"})
 
+#: 그래프가 정해진 이름으로 찾는 파일이다(설정, 라이브러리 판정의 `setup.py`, 패키지 표식 `__init__.py`). 대소문자를
+#: 가리지 않는 파일 시스템에서는 `PYPROJECT.TOML`·`SETUP.PY`·`__INIT__.PY`도 그 이름으로 열리므로, 대소문자만 다른
+#: 철자도 실제 이름 그대로 캡처해 펼친다. 빼면 일반 graph는 읽는 설정을 스냅숏만 못 본다.
+_PROBED_NAMES = frozenset({*_ANALYZED_MANIFESTS, "setup.py", "__init__.py"})
+
 #: Windows가 다르게 푸는 철자(장치 이름, 역슬래시, `:`, 끝의 `.`·공백)를 거부할지다. POSIX에서는 `aux.py`·`con.py`·
 #: `a:b.md`가 보통 파일 이름이라 그대로 캡처한다. Windows에서는 그런 경로를 풀어 쓸 수 없으므로 그 파일만 누락으로
 #: 남긴다.
@@ -105,10 +110,10 @@ def is_analyzed(path: str) -> bool:
         path: 저장소 상대 경로.
 
     Returns:
-        `.py`이거나 패키지 판정 매니페스트면 True.
+        `.py`이거나, 대소문자를 접어 그래프가 정해진 이름으로 찾는 파일(`_PROBED_NAMES`)이면 True.
     """
     name = PurePosixPath(path).name
-    return name.endswith(".py") or name in _ANALYZED_MANIFESTS
+    return name.endswith(".py") or name.casefold() in _PROBED_NAMES
 
 
 def _read_git(root: Path, *args: str, input_data: bytes | None = None, output_limit: int | None = None) -> bytes:

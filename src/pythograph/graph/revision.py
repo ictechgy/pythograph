@@ -197,13 +197,17 @@ class _ForeignRootError(Exception):
     """git이 찾은 저장소 루트가 프로젝트 루트가 아니다(그 저장소의 HEAD는 이 프로젝트의 revision이 아니다)."""
 
 
-#: 그래프가 `.py` 밖에서 읽는 프로젝트 설정 파일 이름이다. 라이브러리 판정(`graph.exposure`: `setup.cfg`,
-#: `pyproject.toml`의 `[project]`·`[tool.poetry]`)과 `requires-python` 진단이 읽으므로, 이 파일이 추적되지 않으면
-#: (`.gitignore`가 가린 설정) 그래프가 달라져도 HEAD는 같다.
-ANALYZED_METADATA = ("pyproject.toml", "setup.cfg")
+#: 그래프가 프로젝트 루트에서 정해진 이름으로 읽는 설정 파일 이름이다. 라이브러리 판정(`graph.exposure`: `setup.py`,
+#: `setup.cfg`, `pyproject.toml`의 `[project]`·`[tool.poetry]`)과 `requires-python` 진단이 읽으므로, 이 파일이
+#: 추적되지 않으면(`.gitignore`가 가린 설정) 그래프가 달라져도 HEAD는 같다. 대소문자만 다른 철자(`PYPROJECT.TOML`)도
+#: 같은 설정으로 읽으므로 호출하는 쪽이 실제 철자(`Project.root_spellings`)를 넘긴다.
+ANALYZED_METADATA = ("pyproject.toml", "setup.cfg", "setup.py")
 
-#: 인덱스 경로(바이트)와 비교하는 `ANALYZED_METADATA`다.
-_METADATA_NAMES = frozenset(name.encode("ascii") for name in ANALYZED_METADATA)
+#: 순회에서 디렉터리를 통째로 빼는 가상 환경 표식 파일 이름이다(`Project._is_named_package`).
+ENVIRONMENT_MARKER = "pyvenv.cfg"
+
+#: 인덱스 경로(바이트)의 파일 이름을 소문자로 바꿔 비교하는 이름이다(`ANALYZED_METADATA`와 표식).
+_METADATA_NAMES = frozenset(name.encode("ascii") for name in (*ANALYZED_METADATA, ENVIRONMENT_MARKER))
 
 
 @dataclass(frozen=True)
@@ -213,7 +217,8 @@ class _IndexSummary:
     Attributes:
         gitlinks: 서브모듈(gitlink, mode 160000) 경로 수.
         flagged: assume-unchanged·skip-worktree 표시가 있는 항목 수.
-        tracked: 추적하는 분석 대상 경로(`.py`와 `ANALYZED_METADATA` 이름의 파일. 프로젝트 상대, `/` 구분).
+        tracked: 추적하는 분석 대상 경로(`.py`, 그리고 대소문자를 접어 `ANALYZED_METADATA`·`ENVIRONMENT_MARKER` 이름인
+            파일. 프로젝트 상대, `/` 구분, 인덱스의 실제 철자).
     """
 
     gitlinks: int
@@ -233,13 +238,15 @@ def git_revision(project: Path) -> str | None:
     return read_git_revision(project).revision
 
 
-def read_git_revision(project: Path, analyzed: Iterable[str] = ()) -> GitRevision:
+def read_git_revision(project: Path, analyzed: Iterable[str] = (), markers: Iterable[str] = ()) -> GitRevision:
     """작업 트리가 깨끗하면 HEAD 커밋 id를, 일부러 확인하지 않았으면 그 이유를 돌려준다.
 
     Args:
         project: 프로젝트 realpath.
         analyzed: 분석한 파일(파이썬 소스와 `ANALYZED_METADATA` 설정 파일)의 프로젝트 상대 경로. 인덱스에 없는
             파일이 있으면(무시된 생성 파일·설정) HEAD는 분석한 입력이 아니다.
+        markers: 가상 환경 표식(`pyvenv.cfg`)이 있어 순회가 들어가지 않은 디렉터리(`Project.environment_markers`).
+            표식은 추적하지 않는데 그 아래 파이썬 파일은 추적하면, HEAD를 펼친 곳의 그래프는 그 파일을 읽는다.
 
     Returns:
         판독 결과. 저장소가 아니거나 믿을 수 있는 git이 없거나 더럽거나 읽지 못하면 revision이 None이다.
@@ -250,7 +257,7 @@ def read_git_revision(project: Path, analyzed: Iterable[str] = ()) -> GitRevisio
     if executable is None:
         return GitRevision(None)
     try:
-        return _clean_head(executable, project, analyzed)
+        return _clean_head(executable, project, analyzed, markers)
     except _UnneutralizableDriverError:
         return GitRevision(None, FILTER_DRIVER_LIMITATION)
     except _LazyFetchRefusedError:
@@ -261,7 +268,9 @@ def read_git_revision(project: Path, analyzed: Iterable[str] = ()) -> GitRevisio
         return GitRevision(None, FOREIGN_ROOT_LIMITATION)
 
 
-def _clean_head(executable: str, project: Path, analyzed: Iterable[str] = ()) -> GitRevision:
+def _clean_head(
+    executable: str, project: Path, analyzed: Iterable[str] = (), markers: Iterable[str] = ()
+) -> GitRevision:
     """서브모듈·숨김 표시·추적하지 않는 분석 파일이 없으면 작업 트리가 깨끗할 때의 HEAD를 읽는다.
 
     서브모듈이 있으면 status를 실행하지 않는다. 그 작업 트리를 보려면 git이 서브모듈 저장소 자신의 설정(filter 등)을
@@ -270,11 +279,13 @@ def _clean_head(executable: str, project: Path, analyzed: Iterable[str] = ()) ->
 
     status가 깨끗해도 HEAD가 분석한 소스가 아닌 두 경우를 인덱스 목록으로 가린다. assume-unchanged·skip-worktree
     표시가 있는 파일은 고쳐도 status에 나오지 않고, `.gitignore`가 가린 파이썬 파일은 분석은 되지만 커밋에 없다.
+    `.gitignore`가 가린 가상 환경 표식은 반대로, 커밋에 있는 파이썬 파일을 분석에서 뺀다(`_hiding_markers`).
 
     Args:
         executable: git 절대 경로.
         project: 프로젝트 realpath.
         analyzed: 분석한 파이썬 파일의 프로젝트 상대 경로.
+        markers: 가상 환경 표식 때문에 들어가지 않은 디렉터리의 프로젝트 상대 경로.
 
     Returns:
         판독 결과.
@@ -297,10 +308,32 @@ def _clean_head(executable: str, project: Path, analyzed: Iterable[str] = ()) ->
     head = _head_if_clean(executable, project)
     if head is None:
         return GitRevision(None)
-    untracked = sum(1 for path in analyzed if path not in summary.tracked)
+    untracked = sum(1 for path in analyzed if path not in summary.tracked) + _hiding_markers(markers, summary.tracked)
     if untracked:
         return GitRevision(None, _untracked_limitation(untracked))
     return GitRevision(head)
+
+
+def _hiding_markers(markers: Iterable[str], tracked: frozenset[str]) -> int:
+    """추적하지 않는 가상 환경 표식이 추적하는 파이썬 파일을 분석에서 뺀 디렉터리 수를 센다.
+
+    `build/__init__.py`·`build/defs.py`는 커밋에 있는데 `build/pyvenv.cfg`만 `.gitignore`가 가리면, 작업 트리의
+    그래프는 `build`를 가상 환경으로 보고 건너뛰지만 HEAD를 펼친 곳의 그래프는 그 패키지를 읽는다. status는 무시된
+    파일을 보고하지 않으므로 인덱스와 직접 대조한다. 추적하는 파이썬 파일이 그 아래에 없는 보통의 가상 환경은 HEAD에도
+    없는 디렉터리라 세지 않는다.
+
+    Args:
+        markers: 표식 때문에 들어가지 않은 디렉터리의 프로젝트 상대 경로.
+        tracked: 추적하는 분석 대상 경로(`_IndexSummary.tracked`).
+
+    Returns:
+        그런 디렉터리 수(표식 파일 하나가 인덱스에 없는 분석 입력 하나다).
+    """
+    hiding = [f"{marker}/" for marker in markers if f"{marker}/{ENVIRONMENT_MARKER}" not in tracked]
+    if not hiding:
+        return 0
+    covered = {prefix for path in tracked if path.endswith(".py") for prefix in hiding if path.startswith(prefix)}
+    return len(covered)
 
 
 def _head_if_clean(executable: str, project: Path) -> str | None:
@@ -388,7 +421,7 @@ def _scan_index(index: bytes) -> _IndexSummary:
             gitlinks.add(path)
         if tag == b"S" or tag.islower():
             flagged += 1
-        if path.endswith(b".py") or path.rpartition(b"/")[2] in _METADATA_NAMES:
+        if path.endswith(b".py") or path.rpartition(b"/")[2].lower() in _METADATA_NAMES:
             python.add(path.decode("utf-8", "surrogateescape"))
         entries += 1
         if not entries % 4096:

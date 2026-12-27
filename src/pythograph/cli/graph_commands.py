@@ -369,9 +369,12 @@ def _common(line: CommandLine, usage: str) -> tuple[Project, GraphHeader]:
     root = resolve_project(project_argument)
     project = Project.open(root)
     # 분석한 파일 목록을 함께 넘긴다. 인덱스에 없는 분석 파일(무시된 생성 파일·설정)이 있으면 HEAD는 분석한 입력이
-    # 아니다. 그래프는 루트의 설정 파일도 읽으므로(라이브러리 판정) 파이썬 소스와 함께 확인한다.
-    analyzed = [*project.python_files(), *(name for name in ANALYZED_METADATA if project.is_file(name))]
-    reading = GitRevision(revision) if revision is not None else read_git_revision(root, analyzed)
+    # 아니다. 그래프는 루트의 설정 파일도 읽으므로(라이브러리 판정) 파이썬 소스와 함께 확인한다. 설정 파일은 인덱스와
+    # 같은 실제 철자로 넘기고, 순회에서 디렉터리를 뺀 가상 환경 표식도 함께 대조한다.
+    metadata = (actual for _, actual in project.root_spellings(ANALYZED_METADATA))
+    analyzed = list(dict.fromkeys([*project.python_files(), *metadata]))
+    markers = sorted(project.environment_markers)
+    reading = GitRevision(revision) if revision is not None else read_git_revision(root, analyzed, markers)
     header = GraphHeader(
         tool_version=__version__,
         generated_at=generated_at or datetime.now(timezone.utc),
