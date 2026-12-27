@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from pythograph.source.cancel import WAIT_SLICE_SECONDS, Completion, forget_finished_thread, raise_if_cancelled
+from pythograph.source.project import ENVIRONMENT_MARKER, EnvironmentMarker
 from pythograph.source.text import FORBIDDEN_CHARACTERS
 
 #: git 명령 시간 제한(초)이다.
@@ -203,9 +204,6 @@ class _ForeignRootError(Exception):
 #: 같은 설정으로 읽으므로 호출하는 쪽이 실제 철자(`Project.root_spellings`)를 넘긴다.
 ANALYZED_METADATA = ("pyproject.toml", "setup.cfg", "setup.py")
 
-#: 순회에서 디렉터리를 통째로 빼는 가상 환경 표식 파일 이름이다(`Project._is_named_package`).
-ENVIRONMENT_MARKER = "pyvenv.cfg"
-
 #: 인덱스 경로(바이트)의 파일 이름을 소문자로 바꿔 비교하는 이름이다(`ANALYZED_METADATA`와 표식).
 _METADATA_NAMES = frozenset(name.encode("ascii") for name in (*ANALYZED_METADATA, ENVIRONMENT_MARKER))
 
@@ -238,15 +236,17 @@ def git_revision(project: Path) -> str | None:
     return read_git_revision(project).revision
 
 
-def read_git_revision(project: Path, analyzed: Iterable[str] = (), markers: Iterable[str] = ()) -> GitRevision:
+def read_git_revision(
+    project: Path, analyzed: Iterable[str] = (), markers: Iterable[EnvironmentMarker] = ()
+) -> GitRevision:
     """작업 트리가 깨끗하면 HEAD 커밋 id를, 일부러 확인하지 않았으면 그 이유를 돌려준다.
 
     Args:
         project: 프로젝트 realpath.
         analyzed: 분석한 파일(파이썬 소스와 `ANALYZED_METADATA` 설정 파일)의 프로젝트 상대 경로. 인덱스에 없는
             파일이 있으면(무시된 생성 파일·설정) HEAD는 분석한 입력이 아니다.
-        markers: 가상 환경 표식(`pyvenv.cfg`)이 있어 순회가 들어가지 않은 디렉터리(`Project.environment_markers`).
-            표식은 추적하지 않는데 그 아래 파이썬 파일은 추적하면, HEAD를 펼친 곳의 그래프는 그 파일을 읽는다.
+        markers: 순회가 디렉터리에 들어가지 않게 한 가상 환경 표식 파일(`Project.environment_markers`의 값, 실제
+            철자). 표식은 추적하지 않는데 그 아래 파이썬 파일은 추적하면, HEAD를 펼친 곳의 그래프는 그 파일을 읽는다.
 
     Returns:
         판독 결과. 저장소가 아니거나 믿을 수 있는 git이 없거나 더럽거나 읽지 못하면 revision이 None이다.
@@ -269,7 +269,7 @@ def read_git_revision(project: Path, analyzed: Iterable[str] = (), markers: Iter
 
 
 def _clean_head(
-    executable: str, project: Path, analyzed: Iterable[str] = (), markers: Iterable[str] = ()
+    executable: str, project: Path, analyzed: Iterable[str] = (), markers: Iterable[EnvironmentMarker] = ()
 ) -> GitRevision:
     """서브모듈·숨김 표시·추적하지 않는 분석 파일이 없으면 작업 트리가 깨끗할 때의 HEAD를 읽는다.
 
@@ -285,7 +285,7 @@ def _clean_head(
         executable: git 절대 경로.
         project: 프로젝트 realpath.
         analyzed: 분석한 파이썬 파일의 프로젝트 상대 경로.
-        markers: 가상 환경 표식 때문에 들어가지 않은 디렉터리의 프로젝트 상대 경로.
+        markers: 순회가 디렉터리에 들어가지 않게 한 가상 환경 표식 파일(실제 철자).
 
     Returns:
         판독 결과.
@@ -314,7 +314,7 @@ def _clean_head(
     return GitRevision(head)
 
 
-def _hiding_markers(markers: Iterable[str], tracked: frozenset[str]) -> int:
+def _hiding_markers(markers: Iterable[EnvironmentMarker], tracked: frozenset[str]) -> int:
     """추적하지 않는 가상 환경 표식이 추적하는 파이썬 파일을 분석에서 뺀 디렉터리 수를 센다.
 
     `build/__init__.py`·`build/defs.py`는 커밋에 있는데 `build/pyvenv.cfg`만 `.gitignore`가 가리면, 작업 트리의
@@ -322,14 +322,23 @@ def _hiding_markers(markers: Iterable[str], tracked: frozenset[str]) -> int:
     파일을 보고하지 않으므로 인덱스와 직접 대조한다. 추적하는 파이썬 파일이 그 아래에 없는 보통의 가상 환경은 HEAD에도
     없는 디렉터리라 세지 않는다.
 
+    표식은 디렉터리 목록에서 본 실제 철자로 대조한다. 대소문자를 가리지 않는 파일 시스템에서 추적하는
+    `build/PYVENV.CFG`는 `build/pyvenv.cfg`로도 열리지만 인덱스에는 실제 철자로 있다. 그런 디렉터리에서는 인덱스의
+    철자가 디스크와 대소문자만 달라도 Git이 같은 파일로 본다(status가 깨끗하다).
+
     Args:
-        markers: 표식 때문에 들어가지 않은 디렉터리의 프로젝트 상대 경로.
+        markers: 순회가 디렉터리에 들어가지 않게 한 표식 파일(실제 철자).
         tracked: 추적하는 분석 대상 경로(`_IndexSummary.tracked`).
 
     Returns:
         그런 디렉터리 수(표식 파일 하나가 인덱스에 없는 분석 입력 하나다).
     """
-    hiding = [f"{marker}/" for marker in markers if f"{marker}/{ENVIRONMENT_MARKER}" not in tracked]
+    folded = {path.lower() for path in tracked if path.rpartition("/")[2].lower() == ENVIRONMENT_MARKER}
+    hiding = [
+        marker.path.rpartition("/")[0] + "/"
+        for marker in markers
+        if marker.path not in tracked and not (marker.folds_case and marker.path.lower() in folded)
+    ]
     if not hiding:
         return 0
     covered = {prefix for path in tracked if path.endswith(".py") for prefix in hiding if path.startswith(prefix)}

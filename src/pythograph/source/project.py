@@ -145,6 +145,26 @@ class SourceOmission:
     may_hide_source: bool
 
 
+#: 가상 환경 표식 파일 이름이다. 건너뛰는 이름의 디렉터리에 있으면 순회가 그 디렉터리에 들어가지 않는다.
+ENVIRONMENT_MARKER = "pyvenv.cfg"
+
+
+@dataclass(frozen=True)
+class EnvironmentMarker:
+    """순회가 디렉터리를 통째로 빼게 한 가상 환경 표식 파일.
+
+    Attributes:
+        path: 표식 파일의 프로젝트 상대 경로(디렉터리 목록에서 본 실제 철자). 대소문자를 가리지 않는 파일 시스템에서는
+            `build/PYVENV.CFG`도 `build/pyvenv.cfg`로 열리므로, 물은 이름이 아니라 실제 이름을 남겨야 Git 인덱스
+            (실제 철자를 쓴다)와 같은 파일로 대조된다.
+        folds_case: 그 디렉터리가 대소문자만 다른 이름을 같은 파일로 여는지. 그렇다면 인덱스의 철자가 디스크와
+            대소문자만 달라도 같은 파일이다.
+    """
+
+    path: str
+    folds_case: bool = False
+
+
 @dataclass
 class Project:
     """분석 대상 프로젝트.
@@ -160,7 +180,8 @@ class Project:
         skipped_source_directories: `PACKAGE_NAMED_SKIPS` 이름이라 들어가지 않았는데 패키지가 아닌 `.py`를 직접 담은
             디렉터리 수.
         environment_markers: 가상 환경 표식(`pyvenv.cfg`)이 있어 순회가 들어가지 않은 `PACKAGE_NAMED_SKIPS` 디렉터리의
-            프로젝트 상대 경로. 표식은 분석 결과를 바꾼 입력이므로 revision 판정이 추적 파일과 대조한다.
+            프로젝트 상대 경로 → 그 표식 파일. 표식은 분석 결과를 바꾼 입력이므로 revision 판정이 추적 파일과
+            대조한다.
         parsed_source_bytes: 지금까지 파싱에 성공한 모듈의 소스 바이트 합(`MAX_TOTAL_SOURCE_BYTES`와 비교한다).
         budget_skipped_modules: 파싱 총량 예산을 넘게 해 파싱하지 않은 모듈 수.
     """
@@ -177,7 +198,7 @@ class Project:
     scan_errors: int = 0
     skipped_module_roots: int = 0
     skipped_source_directories: int = 0
-    environment_markers: set[str] = field(default_factory=set)
+    environment_markers: dict[str, EnvironmentMarker] = field(default_factory=dict)
     parsed_source_bytes: int = 0
     budget_skipped_modules: int = 0
     _skipped_link_paths: set[str] = field(default_factory=set)
@@ -314,15 +335,48 @@ class Project:
         """
         if name not in PACKAGE_NAMED_SKIPS:
             return False
-        if self.is_file(f"{relative}/pyvenv.cfg"):
+        if self.is_file(f"{relative}/{ENVIRONMENT_MARKER}"):
             # 표식 하나가 이 디렉터리를 통째로 뺐다. 추적하지 않는 표식이면 HEAD의 그래프는 다를 수 있다.
-            self.environment_markers.add(relative)
+            self.environment_markers[relative] = self._environment_marker(relative)
             return False
         if self.is_file(f"{relative}/__init__.py"):
             return True
         if self._holds_python_files(relative):
             self.skipped_source_directories += 1
         return False
+
+    def _environment_marker(self, relative: str) -> EnvironmentMarker:
+        """디렉터리의 가상 환경 표식 파일을 실제 철자로 찾는다.
+
+        `is_file("build/pyvenv.cfg")`는 대소문자를 가리지 않는 파일 시스템에서 `build/PYVENV.CFG`에도 참이다. 디렉터리
+        목록의 이름으로 답해야 추적하는 `build/PYVENV.CFG`를 추적하지 않는 `build/pyvenv.cfg`로 잘못 세지 않는다.
+
+        Args:
+            relative: 표식이 있는 디렉터리의 프로젝트 상대 경로.
+
+        Returns:
+            표식 파일. 목록을 읽지 못했거나 항목이 순회 상한보다 많아 다 보지 못하면 물은 철자 그대로다.
+        """
+        key = _entry_key(ENVIRONMENT_MARKER)
+        names: list[str] = []
+        seen = 0
+        try:
+            with self.scan_directory(relative) as iterator:
+                for entry in islice(iterator, MAX_SCANNED_ENTRIES + 1):
+                    seen += 1
+                    if _entry_key(entry.name) == key and entry.is_file(follow_symlinks=False):
+                        names.append(entry.name)
+        except OSError:
+            seen = MAX_SCANNED_ENTRIES + 1
+        if seen > MAX_SCANNED_ENTRIES or not names:
+            return EnvironmentMarker(f"{relative}/{ENVIRONMENT_MARKER}")
+        if ENVIRONMENT_MARKER not in names:
+            # 정확한 철자가 목록에 없는데 그 이름으로 열렸다. 이 디렉터리는 대소문자를 가리지 않는다.
+            return EnvironmentMarker(f"{relative}/{min(names)}", True)
+        other = ENVIRONMENT_MARKER.upper()
+        return EnvironmentMarker(
+            f"{relative}/{ENVIRONMENT_MARKER}", other not in names and self.is_file(f"{relative}/{other}")
+        )
 
     def _holds_python_files(self, relative: str) -> bool:
         """디렉터리가 소스를 담는지 본다: `.py` 일반 파일이나 한 단계 아래 일반 패키지(`__init__.py`).

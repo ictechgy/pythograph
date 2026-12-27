@@ -373,7 +373,7 @@ def _common(line: CommandLine, usage: str) -> tuple[Project, GraphHeader]:
     # 같은 실제 철자로 넘기고, 순회에서 디렉터리를 뺀 가상 환경 표식도 함께 대조한다.
     metadata = (actual for _, actual in project.root_spellings(ANALYZED_METADATA))
     analyzed = list(dict.fromkeys([*project.python_files(), *metadata]))
-    markers = sorted(project.environment_markers)
+    markers = [project.environment_markers[directory] for directory in sorted(project.environment_markers)]
     reading = GitRevision(revision) if revision is not None else read_git_revision(root, analyzed, markers)
     header = GraphHeader(
         tool_version=__version__,

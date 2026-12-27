@@ -16,7 +16,7 @@ from pythograph.graph import revision as revision_module
 from pythograph.graph.change import capture, is_analyzed
 from pythograph.graph.exposure import detect_library
 from pythograph.source import project as project_module
-from pythograph.source.project import Project
+from pythograph.source.project import EnvironmentMarker, Project
 from tests.conftest import GENERATED_AT, run_cli
 from tests.test_review_change_revision import bound_candidates, commit, git, repository, write
 
@@ -262,7 +262,8 @@ def test_hiding_markers_counts_untracked_markers_over_tracked_sources(
     markers: list[str], tracked: set[str], expected: int
 ) -> None:
     """추적하지 않는 표식이 추적하는 파이썬 파일을 가린 디렉터리만 센다."""
-    assert revision_module._hiding_markers(markers, frozenset(tracked)) == expected
+    files = [EnvironmentMarker(f"{directory}/pyvenv.cfg") for directory in markers]
+    assert revision_module._hiding_markers(files, frozenset(tracked)) == expected
 
 
 def test_index_summary_keeps_markers_and_case_variants() -> None:
