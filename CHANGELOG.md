@@ -120,6 +120,26 @@
     아니고, 조건 블록이 다시 묶을 수 있는 컬럼은 이름을 확정하지 않는다.
   - revision: 가상 환경 표식을 디렉터리 목록의 실제 철자로 인덱스와 대조한다. 대소문자를 가리지 않는 파일 시스템에서
     추적하는 `build/PYVENV.CFG`를 추적하지 않는 `build/pyvenv.cfg`로 세어 깨끗한 작업 트리의 `revision`을 빼지 않는다.
+- PR #38 재검토(4차) 후속. 3차 수정의 새 코드가 좁은 변형에서 낸 틀린 정적 사실과 한계 없이 사라진 경로를 고쳤다.
+  - routes(Django·DRF): `http_method_names`를 바꾸는 도우미의 호출을 철자가 아니라 풀린 함수로 찾는다
+    (`from hooks import narrow as restrict` 뒤 `restrict(Custom)`, `import hooks as h` 뒤 `h.narrow(Custom)`, 재수출 별칭).
+    호출을 찾지 못했거나 도우미가 매개변수를 다시 묶거나 장식자가 붙었으면 영향 받는 클래스가 없다고 보지 않고 모든 뷰의
+    동사를 확정하지 않는다. `urlpatterns *= n`(n ≥ 2)은 항목을 n번 되풀이해 두어 뒤의 `pop()`·`del urlpatterns[0]`이 남기는
+    경로가 맞고(`/old/`가 사실도 한계도 없이 사라지지 않는다), 횟수를 모르거나 256개를 넘으면 그 뒤의 삭제도 한계를 지우지
+    않는다. 이름에 묶기만 한 람다의 본문(`lazy = lambda: inspect_urls(r.urls)`)과 정적으로 거짓인 `DEBUG and …`의 뒤쪽은
+    `r.urls`를 읽지 않아 뒤의 `r.trailing_slash = ""`가 반영되고(`/x`), 값을 모르는 `cond and inspect_urls(r.urls)`·
+    넘기거나 부른 람다 안의 읽기는 조건부 읽기다.
+  - routes(Flask): `builtins.setattr(…)`도 호출 자리의 범위에서 내장임을 증명해야 쓰기다. `builtins`가 매개변수·지역
+    이름·모듈 재대입·star import로 가려질 수 있으면(`def create_app(builtins)`를 `create_app(Fake)`로 부름) 값을 모르는
+    쓰기다. `from builtins import setattr as put`의 `put(…)`은 내장으로 읽는다. 도우미 호출을 풀린 함수로 찾는 규칙은
+    `MethodView.methods`에도 같다.
+  - persistence: 함수 안 클래스가 묶었다가 `del`로 지운 이름은 감싸는 함수의 지역이 아니라 모듈 전역을 읽는다(한 번도
+    묶지 않은 이름만 감싸는 함수의 값을 읽는다). SQLAlchemy에서 자기 값을 감싸 다시 묶은 속성(`note = deferred(note)`,
+    `id = cast(int, id)`)은 같은 컬럼이고, 컬럼이 아닌 값으로 묶은 속성(`note = something()`)은 조상의 같은 이름 컬럼을
+    가려 부모의 컬럼으로 내지 않는다. `del note` 뒤에만 조상의 컬럼이 보인다.
+  - client: 여러 번 묶인 별칭의 후보를 서로 다른 대상만 한 번씩 담고 같은 범위·이름의 계산을 한 번만 한다. `if`/`else`
+    단계마다 별칭 두 개를 넘기거나 맞바꾸면 2·4·6·8단계의 후보가 4·16·64·256개로 늘던 것이 단계 수와 관계없이 2개다
+    (판정은 그대로 `methodDynamic`).
 - 같은 점 경로를 다시 정의한 함수·메서드·클래스(property setter, `@overload` 스텁 뒤 구현, `singledispatch`의
   `@f.register def _`, 모듈·클래스·함수 안 조건부 정의)는 첫 정의 본문만 훑어 뒤 정의의 호출 간선이 한계 없이 사라졌다.
   이제 모든 정의의 본문·장식자·이름 묶음을 한 정점에 모은다. `typing`·`typing_extensions`의 `@overload` 스텁만(모듈 import로

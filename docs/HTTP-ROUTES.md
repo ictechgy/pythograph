@@ -138,7 +138,11 @@ pythograph가 Django(+Django REST framework)·Flask 프로젝트에서 isthmus h
   쓰임(`len(V.http_method_names)`)은 사실을 그대로 둔다. 수신자가 함수 매개변수면
   (`def narrow(Other): Other.http_method_names.remove("post")`) 이름이 같은 모듈 클래스가 아니라 그 함수에 넘긴 클래스다:
   모듈 수준 함수의 모든 쓰임이 직접 호출이고 인자가 프로젝트 클래스로 풀리면(`narrow(Custom)`) 그 클래스들에, 하나라도
-  풀지 못하면(반복 변수 인자, 함수 별칭, 함수 안에서 다시 묶은 이름) 모든 뷰에 닿는다. 남은 모양: 프로젝트 클래스 장식자·기반 `__init_subclass__`·
+  풀지 못하면(반복 변수 인자, 함수 별칭, 함수 안에서 다시 묶은 이름) 모든 뷰에 닿는다. 호출은 철자가 아니라 풀린 함수로
+  찾는다: `from hooks import narrow as restrict` 뒤의 `restrict(Custom)`, `import hooks as h` 뒤의 `h.narrow(Custom)`,
+  재수출을 거친 별칭도 같은 함수의 호출이다. 프로젝트 안에서 호출을 찾지 못했거나(설정의 점 경로 문자열·프로젝트 밖에서
+  불릴 수 있다), 함수가 그 매개변수를 다시 묶거나, 장식자가 붙었으면 영향 받는 클래스가 없다고 보지 않고 모든 뷰에 닿는
+  것으로 본다. 남은 모양: 프로젝트 클래스 장식자·기반 `__init_subclass__`·
   메타클래스가 `http_method_names`·lookup 속성에 쓰는 값은 보지 않는다(변환기 `regex`만 위처럼 본다). 프로젝트 밖 기반 클래스의 값(Werkzeug
   `BaseConverter.regex` 등)은 읽지 않아 `regex`를 정의하지 않은 변환기는 dynamic이다. Flask 클래스 뷰 `methods`는 이 규칙이
   아니라 아래 Flask 절의 판정(사슬 순서는 같은 C3)을 쓴다.
@@ -163,7 +167,13 @@ DRF 사실은 Django 규칙 위에서 같은 방식으로 만든다. `router.url
 `first = r.urls; first.clear()`는 다음 `r.urls`도 비우고 `include(r.urls)`도 같은 목록을 문다. 함수에 넘긴 `reset(r.urls)`도
 기억한 목록 객체를 넘기므로, 그 함수가 항목을 뺄 수 있으면 그 목록의 경로를 확정하지 않는다. 함수 기본값·장식자
 (`def f(a=r.urls)`)는 정의 시점에 평가되는 읽기다. 평가되지 않을 수 있는 자리(조건문, 연쇄 비교의 셋째 피연산자부터 —
-`0 > 1 > len(r.urls)`는 `r.urls`를 읽지 않는다 —, 클래스 본문, 매개변수 주석)에서 처음 읽었으면 기억했는지 모르므로 뒤의 속성 대입부터 불투명이다. 모르는 기반 클래스를 가진 viewset, 리터럴이 아닌
+`0 > 1 > len(r.urls)`는 `r.urls`를 읽지 않는다 —, 클래스 본문, 매개변수 주석, 값을 모르는 `cond and inspect_urls(r.urls)`의
+뒤쪽, 다른 함수에 넘긴 람다의 본문)에서 처음 읽었으면 기억했는지 모르므로 뒤의 속성 대입부터 불투명이다. 함수 인자로 넘긴
+`r.urls`도 같은 판정을 따른다. 실행되지 않는 자리의 읽기는 기억을 만들지 않는다: 이름에 묶기만 한 람다의 본문
+(`lazy = lambda: inspect_urls(r.urls)`, 기본값은 정의할 때 평가된다)과 앞 피연산자가 정적으로 판정되는 단락 평가·조건식의
+건너뛰는 쪽(`DEBUG = False` 뒤의 `DEBUG and inspect_urls(r.urls)`)이 그렇다. 그 뒤의 `r.trailing_slash = ""`는 그대로
+반영된다(`/x`). 그 람다를 부르거나(`lazy()`) 그 람다·이 모듈의 함수 이름을 다른 함수에 넘기면(`atexit.register(peek)`)
+본문이 읽는 라우터·목록은 불투명이다. 모르는 기반 클래스를 가진 viewset, 리터럴이 아닌
 `trailing_slash`·lookup 속성, 사용자 라우터 하위 클래스는 등록 prefix 아래 `route-coverage:` 스코프로 남긴다.
 DefaultRouter의 상세 경로 형식 접미사 변형(`/orders/{}.{}`)은 한 세그먼트에 파라미터가 둘이라 계약대로 dynamic이다.
 
@@ -185,8 +195,11 @@ DRF가 실제로 받는 동사와 URLconf의 최종 모양은 증명한 만큼�
   가린다. `url_path=""`는 DRF처럼 함수 이름이다.
 - `DefaultRouter`의 풀지 못한 등록은 스코프를 부모 경로로 넓혀 형식 접미사(`.json`) 요청도 덮는다.
 - `urlpatterns` 변경: 이름 대입은 같은 목록을 가리킨다(`extra = urlpatterns; extra.append(...)`). `*=`는 횟수를 정수로
-  읽으면 0 이하일 때 목록을 제자리에서 비우고(`urlpatterns *= 0`, 같은 목록을 문 include도 빈다) 1 이상이면 항목을 그대로
-  둔다. 횟수를 읽지 못하거나 조건 아래이거나 `+=`·`*=`가 아닌 누적 연산자면 그 목록을 확정하지 않는다. 리터럴 자리의 원소
+  읽으면 0 이하일 때 목록을 제자리에서 비우고(`urlpatterns *= 0`, 같은 목록을 문 include도 빈다) 2 이상이면 같은 목록에
+  항목을 그 횟수만큼 되풀이해 둔다(`[path("old/", v)] * 2` 뒤의 `pop()`·`del urlpatterns[0]`은 하나만 빼므로 `/old/`는
+  남는다. 같은 패턴 객체가 되풀이된 만큼 사실을 거듭 내지는 않는다). 횟수를 읽지 못하거나 되풀이한 항목이 256개를 넘거나
+  조건 아래이거나 `+=`·`*=`가 아닌 누적 연산자면 그 목록을 확정하지 않고, 그 뒤의 `pop()`·`del`·조각 대입도 한계를 지우지
+  않는다. 리터럴 자리의 원소
   교체·삭제, 전체 조각 대입(`urlpatterns[:] = [...]`은 내용을 통째로 바꾼다), `pop()`·`pop(<정수>)`·`clear()`는 반영하고,
   그 밖의 슬라이스 대입·`del`·`match`·`try*`·반복문 재대입·모르는 함수로의 전달·전역을 쓰는 헬퍼 호출은 닿은
   목록에 불투명 항목(`route-coverage:`)을 남긴다. 그 문장이 항목을 뺄 수 있으면(모르는 자리의 삭제·대입, `remove`, 조건부
@@ -355,7 +368,10 @@ DRF가 실제로 받는 동사와 URLconf의 최종 모양은 증명한 만큼�
   대상·이름이나 값을 모르는 `setattr`·`delattr`·`app.url_map = Map(…)`은 값을 모르는 쓰기라 기본값으로 확정하지 않는다.
   이름이 리터럴인 `setattr(app.url_map, "merge_slashes", False)`는 내장 함수임을 증명했을 때만 보통 대입처럼 읽는다: 모듈이
   어느 범위에서든 `setattr`·`delattr`를 다시 묶었으면(`def setattr(*args): pass`, import·star import, 대입, 매개변수) 그
-  호출이 무엇을 하는지 모르므로 값을 모르는 쓰기이고, `builtins.setattr(…)`는 가려지지 않는다. 블루프린트 자신의 `url_prefix`는 **앱에
+  호출이 무엇을 하는지 모르므로 값을 모르는 쓰기다. `builtins.setattr(…)`·`import builtins as b`의 `b.setattr(…)`·
+  `from builtins import setattr as put`의 `put(…)`은 호출 자리의 범위에서 `builtins` 모듈의 함수로 풀리고 맨 앞 이름을
+  모듈이 import 한 번으로만 묶을 때 내장이다. `def create_app(builtins): builtins.setattr(…)`처럼 매개변수·지역 이름·모듈
+  재대입·star import가 그 이름을 가릴 수 있으면, 그리고 증명하지 못한 `<무엇>.setattr(…)`이면 값을 모르는 쓰기다. 블루프린트 자신의 `url_prefix`는 **앱에
   올리는 등록 시점**의 값이다: `parent.register_blueprint(child)` 뒤 `child.url_prefix = "/new"`를 쓰고
   `app.register_blueprint(parent)`를 부르면 `/p/new/x`다(등록 옵션 `url_prefix`가 있으면 그 값). 그 등록과 다른 자리에서 쓴
   접두사는 `pathAnchor: "base"`와 `unresolved-route-prefix:`다.

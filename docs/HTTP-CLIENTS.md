@@ -94,7 +94,9 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
   타입 모르는 매개변수의 `target.API_ROOT = …`)이 있으면 상수가 아니다. 재수출을 거친 이름은 거쳐 간 모든 모듈 이름의
   쓰기를 본다(`cfg`가 `cfg2.BASE`를 다시 내보내면 `cfg.BASE = …` 하나로도 `cfg2.BASE`를 접지 않는다). 동사 별칭도 같다:
   다른 모듈에서 두 번 묶인 별칭(`if False:` 가지 포함)은 `from helper import go`·`helper.go(...)`로 써도 한 동사가 아니다.
-  가져온 이름을 쓰는 모듈에서 다시 묶으면 양쪽 후보를 합치고(겹치는 한 동사로 줄이지 않는다), 경유 모듈의 속성을 다른
+  가져온 이름을 쓰는 모듈에서 다시 묶으면 양쪽 후보를 합치고(겹치는 한 동사로 줄이지 않는다), 후보는 서로 다른 대상만
+  한 번씩 센다(`if`/`else` 단계마다 GET·POST 별칭 두 개를 넘기거나 맞바꾸는 함수는 단계 수와 관계없이 후보가 둘이고, 같은
+  범위·이름의 후보 계산은 한 번만 한다). 경유 모듈의 속성을 다른
   값으로 덮어썼으면(`helper.go = local`) 그 호출은 HTTP 요청으로 내지 않고 `route-call-coverage:`로 센다. 메서드의 첫
   매개변수에 쓴 속성은 `self`·`cls`의 것이지만, `@staticmethod`의 첫 매개변수와 클래스로 부른 메서드의 첫 인자
   (`Setup.change(helper)`)는 넘긴 객체라 그 쓰기(`cfg.BASE = …`)는 모듈 속성 쓰기다. 어느 범위든 `globals()`를, 모듈 수준에서 `vars()`·
