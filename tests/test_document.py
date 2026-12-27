@@ -262,10 +262,15 @@ _LONG_EXTRAS = "apache-airflow[" + ",".join(f"provider{index}" for index in rang
             '[tool.poetry.dependencies]\nwerkzeug = "^3.1"\ndjango = {version = ">=5.2, <6", extras = ["bcrypt"]}\n',
             [("djangorestframework", ">=3.15,<4"), ("httpx", "~=0.27"), ("werkzeug", "^3.1"), ("django", ">=5.2, <6")],
         ),
-        ("pyproject.toml", 'flask = {\n  version = "~3.1",\n  optional = true\n}\n', [("flask", "~3.1")]),
         (
             "pyproject.toml",
-            '\n\n\n  aiohttp = ">=3.12"\n\t\nrequests = { python = ">=3.10", version = "2.*" }\n',
+            '[tool.poetry.dependencies]\nflask = {\n  version = "~3.1",\n  optional = true\n}\n',
+            [("flask", "~3.1")],
+        ),
+        (
+            "pyproject.toml",
+            '[tool.poetry.dependencies]\n\n\n\n  aiohttp = ">=3.12"\n\t\n'
+            'requests = { python = ">=3.10", version = "2.*" }\n',
             [("aiohttp", ">=3.12"), ("requests", "2.*")],
         ),
         (

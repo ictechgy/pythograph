@@ -6,6 +6,175 @@
 
 ### Fixed
 
+- 이름을 철자만으로 모듈 전역 값에 묶던 상수 평가기·호출 그래프 해석기가 렉시컬 범위를 따른다. 람다 매개변수·컴프리헨션
+  변수·함수 매개변수·지역 대입이 가린 이름은 모듈 상수·클라이언트·정의로 확정하지 않고, `global`·`nonlocal`로 다시 쓰이거나
+  `m.fn = other`·`C.meth = other`·`setattr(...)`로 바뀐 정의는 원래 대상의 `direct` 간선이 되지 않는다. 해제된 임시 식
+  노드의 `id()`가 재사용되어 다른 식의 메모 값이 섞이던 문제도 고쳤다(메모에 노드를 함께 붙잡는다).
+- client: `"{²}".format(...)`가 `int()` 오류로 끝나던 문제를 고쳤다(ASCII 숫자만 위치 인덱스이고, 자동·수동 번호를 섞은
+  템플릿은 풀지 않는다). 여러 대상으로 다시 묶인 import 이름(`get as go` 뒤 `post as go`)은 동사를 고르지 않고, 모듈 수준
+  클라이언트는 문자열 상수와 같은 유일성 증명을 지나야 한다. 클래스 본문의 조건부 대입·`+=`·튜플 대입·`setattr`·데이터
+  클래스 필드는 상수의 유일성을 깬다. 생성 뒤 바꾸거나 다른 함수로 넘긴 `urllib.request.Request`는 URL·동사를 모르는 값으로
+  둔다. aiohttp 버전 하한은 의존성 선언에서만 읽는다(주석·`description`의 `aiohttp>=3.12`는 근거가 아니다).
+  `http-wrappers`는 불리언 `version`·null `index`를 거부하고 v2 파일과 go·rust 항목을 받으며, 선언한 모양(클래스의
+  메서드·모듈 함수)이 아닌 대상과 바꿔 끼운 래퍼 이름에는 적용하지 않는다.
+- routes(DRF): 라우터 등록과 수동 `ViewSet.as_view({...})`가 연결한 동사와 `http_method_names`의 교집합만 낸다(DRF는 목록
+  밖 동사를 405로 거부한다). `@action`은 클래스 사전에 남는 정의만 보아 자식의 메서드·대입이 부모 action을 가리고,
+  `url_path=""`는 함수 이름이다. HEAD는 같은 연결에 GET이 있을 때만 줄이고 직접 정의한 `options`는 선언으로 남긴다.
+  `DefaultRouter`의 풀지 못한 등록은 형식 접미사 요청까지 덮는 스코프를 단다.
+- routes(Django URLconf): 이름 대입으로 같은 목록을 가리키는 별칭의 변경을 반영하고, 모델링하지 않은 변경(슬라이스 대입·
+  `del`·`match`·`try*`·반복문 재대입·모르는 함수로의 전달·전역을 쓰는 헬퍼)은 조용히 넘기지 않고 불투명 항목과
+  `route-coverage:`로 남긴다. `i18n_patterns(*목록)`을 읽고, `SimpleRouter(**kwargs)`·제3 모듈이 등록한 공유 라우터는 모르는
+  라우터다. 같은 하위 목록을 반복해 펴는 다이아몬드 include에 펼침 예산을 두어, 깊이 22(400만 경로)에서 90초 넘게 돌던
+  입력이 한계와 함께 1초 안에 끝난다.
+- routes(Flask): `strict_slashes`·`merge_slashes`·사용자 변환기를 규칙을 URL 맵에 넣는 시점(앱 규칙은 규칙을 단 문장,
+  블루프린트 규칙은 `register_blueprint` 문장)의 값으로 읽는다. 뒤에 바꾼 설정이 앞서 단 규칙에 닿지 않는다. 함수 안에서 같은
+  이름에 다시 만든 `Flask`·`Blueprint`를 생성 호출마다 따로 두어 앞 객체의 접두사를 덮지 않는다. `**options`로 넘긴
+  `methods`·`strict_slashes`·`url_prefix`·정적 경로를 기본값으로 두지 않고, 풀지 못한 `register_blueprint` 인자를
+  `route-coverage:`로 남긴다. 주석 대입(`app: Flask = Flask(__name__)`)의 앱을 읽고, `Cls.as_view(...)`의 클래스 식을 등록
+  문장의 범위에서 풀며, 장식자가 감싼 변환기 `__init__`·`__new__`는 `regex`를 바꿀 수 있다고 본다.
+- persistence: 함수의 지역 이름 수집이 중첩 함수·클래스 안으로 내려가지 않아 안쪽 함수의 `SQL = …`이 바깥 실행문의 SQL로
+  귀속되지 않는다. 람다 매개변수와 클로저 이름이 철자가 같은 모듈 SQL 상수·모델을 가린다. 물려받은 SQLAlchemy
+  `__table_args__`의 스키마 식은 그것을 선언한 믹스인·추상 부모의 모듈에서 읽고, `Column(PK_NAME, Integer)`의 상수 이름을
+  컬럼 이름으로 읽는다. 조건 블록·`+=`·`del`이 건드리는 `__tablename__`·`__table__`·`__table_args__`·Django `Meta` 옵션과
+  조건부로 정의하거나 다시 묶은 `class Meta`는 모르는 값이다(본문에 `class Meta`가 둘이면 마지막 것). 믹스인·`Meta` 조회를
+  (클래스, 깊이)마다 기억해 다이아몬드 상속에서 경로 수만큼 되풀이하지 않는다.
+- change-impact: 건너뛰기 이름(`build`·`dist`·`env`·`venv`)의 디렉터리도 `__init__.py`가 있고 `pyvenv.cfg`가 없는 실제
+  패키지면 그 안의 링크·서브모듈을 소스를 가릴 수 있는 누락으로 분류한다(일반 그래프와 같은 판정). 작업 트리 재확인에서
+  내용 해시와 함께 누락 목록도 비교한다. rename 후보는 같은 내용의 삭제 하나와 추가 하나가 짝일 때만 표시하고 행 수에
+  선형으로 찾는다. `aux.py`·`con.py`·`a:b.md` 같은 POSIX 파일 이름을 그대로 캡처한다(Windows에서는 그 파일만
+  `unsupported-path` 누락). git이 찾은 저장소 루트가 `--project`가 아니면(빈·깨진 `.git`) 거부한다.
+- revision: git이 찾은 저장소 루트가 프로젝트 루트가 아니거나, 인덱스 항목에 assume-unchanged·skip-worktree 표시가 있거나,
+  분석한 파이썬 파일이 인덱스에 없으면(무시된 생성 파일) `revision`을 싣지 않고 `revision-unverified:`로 알린다. git
+  출력은 64 MiB 상한 안에서 읽고, 모든 git 호출에 `GIT_NO_REPLACE_OBJECTS=1`·`GIT_ALLOW_PROTOCOL=""`·
+  `-c protocol.allow=never`를 준다.
+- 상한: `--roots-from` 입력 상한(16 MiB)을 UTF-8 바이트로, 출력 문서 상한(16 Mi)을 isthmus와 같은 UTF-16 코드 단위로
+  잰다. BMP 밖 문자가 많은 문서가 문자 수로는 상한 안인데 isthmus에서 거부되던 차이를 없앴다.
+- PR #38 재검토(1차) 후속. 경고와 함께라도 틀린 정적 사실이 남던 자리를 고쳤다.
+  - graph·client: 재수출 경유 모듈의 이름을 다시 쓰거나(`helper.target = other`) 가져온 이름을 `global`로 다시 묶으면 원래
+    정의의 `direct` 간선·래퍼 호출을 내지 않는다. 한 번 대입한 별칭(`send = go`)은 후보를 모두 물려받아 동사 하나를 고르지
+    않는다. 함수 안 `import cfg2 as cfg`의 `cfg.BASE`는 `cfg2`의 값이고, 클래스 본문 안 람다·컴프리헨션 본문과 `nonlocal`은
+    클래스 이름공간을 건너뛴다. `Request` 객체를 받는 호출이 urllib 전송인지는 풀린 대상으로 정한다(사용자 함수
+    `open(req)`는 변경 가능, `urlopen as send`는 전송). `"{0:{}}"` 같은 중첩 형식 필드도 번호 상태를 함께 센다.
+  - client 선언: `pyproject.toml`은 `[project]`·`[dependency-groups]`·알려진 도구의 의존성 표·키만 읽고, 지정자 없는
+    `aiohttp` 선언이 있으면 다른 줄의 하한으로 버전을 증명하지 않는다. `--wrappers`는 파싱 전에 1 MiB(isthmus 계약)로
+    자르고 다른 언어 v2 항목의 `pathSuffix` 항목 모양을 검사한다. 도움말은 v1·v2를 안내한다.
+  - routes(Django·DRF): 읽지 못한 `http_method_names`(본문 변경, 같은 대입의 별칭, `as_view(**options)`)는 `ANY`와
+    한계다(금지된 POST를 사실로 남기지 않는다). 암시적 HEAD와 사용자 OPTIONS를 채운 뒤 허용 동사로 거르고 GET이 남을
+    때만 HEAD를 줄인다. `urlpatterns[:] = [...]`·`pop()`·`clear()`를 반영하고, 항목을 뺄 수 있는 모르는 변경은 기존 항목을
+    조건부로 내린다. `include(children)` 뒤의 목록 변경은 include 아래 경로에 반영한다. `router.urls`는 처음 읽은 결과를
+    기억하고 `register`만 지운다. 펼침 예산은 다시 들어간 include 걸음까지 세고, 형식 접미사 변환은 결과를 함께 쓴다.
+  - routes(Flask): 중첩 블루프린트의 `url_prefix`는 맨 위 블루프린트를 앱에 등록하는 시점의 값이다. 증명하지 못한
+    `merge_slashes`로 `//` 규칙을 합치지 않고, 등록과 다른 범위에서 쓴 `strict_slashes` 등은 하나뿐이어도 소급하지 않는다.
+  - persistence: 안쪽 함수의 `nonlocal` 쓰기는 바깥 이름을 바꾸고, 컴프리헨션 반복 변수는 모듈 SQL 상수를 가린다.
+    SQLAlchemy 믹스인 값은 C3 MRO에서 처음 정의한 클래스의 것을 그 클래스의 모듈에서 읽는다(간접 믹스인의 컬럼 이름 상수,
+    다이아몬드의 `__table_args__`).
+  - change-impact·revision: 패키지 표식은 대소문자를 접어 견준다(`build/__INIT__.py`). 경로 판정을 캡처·읽기·임시 기록이
+    함께 써 루트의 `a:b.md`·`a:b.py`가 중첩 경로와 같게 처리된다. `.gitignore`가 가린 `pyproject.toml`·`setup.cfg`가 있으면
+    `revision`을 싣지 않는다.
+- PR #38 재검토(2차) 후속. 1차 수정의 변형에서 남거나 새로 생긴 틀린 정적 사실과 사라진 핸들러를 고쳤다.
+  - client: 다른 모듈에서 두 번 묶인 동사 별칭을 `from helper import go`·`helper.go(...)`로 써도 한 동사로 확정하지 않는다.
+    재수출 경유 모듈의 속성 쓰기(`cfg.BASE = …`)가 있으면 원래 상수를 URL로 접지 않는다. `.open(req)`는 urllib opener임을
+    증명한 수신자에서만 전송이고(`SimpleNamespace(open=patch).open(req)`는 전달), 매개변수 기본값·장식자는 정의를 실행하는
+    바깥 범위에서 판정한다. 중첩 서식 필드의 번호는 속성·첨자를 뗀 첫 부분으로 센다(`"{:{0.width}}"`는 dynamic).
+  - client 선언: TOML 점 키와 표 머리를 같은 경로로 정규화해, 루트의 `project.dependencies`가
+    `[project.optional-dependencies]`에 가려 더 높은 aiohttp 하한을 증명하지 않는다. `pathSuffix`의 `shape`가 배열·객체면
+    내부 오류(종료 2)가 아니라 선언 오류(64)다.
+  - routes(Django·DRF): 클래스 본문 밖의 `http_method_names` 변경(`Custom.http_method_names.remove("post")`, 대입,
+    `setattr`, 메서드 안 `self.http_method_names = …`)을 프로젝트 전체에서 찾아 그 클래스의 동사를 확정하지 않는다. viewset이
+    직접 정의한 동사 메서드(`def post`)는 연결에 없어도 핸들러다. 중첩 include가 안쪽 접두사를 잃고 `/outer/x/`를 확정하던
+    1차 수정의 회귀를 없앴고, 조건부 교체·반복문·헬퍼가 항목을 뺄 수 있으면 기존 항목을 조건부로 내린다(더하기만 하면
+    그대로 사실이다). `router.urls`는 어떤 읽기든 처음에 목록을 만들고 그 목록 객체 자체를 돌려준다
+    (`first = r.urls; first.clear()`는 다음 조회도 비운다).
+  - routes(Flask): 규칙별 `merge_slashes=False`를 맵 기본값보다 앞세운다(`/a//b` 그대로). 값 있는 주석 대입은 보통 대입과
+    같은 쓰기이고, 누적 대입·묶음 대상·`setattr`·`app.url_map = Map(…)`은 값을 모르는 쓰기다. 본문 밖의
+    `Item.methods.remove("POST")`도 그 뷰의 동사를 확정하지 않게 한다.
+  - persistence: 매개변수 기본값·장식자·주석·기반 식은 정의를 감싼 범위에서 읽고 그 범위에 귀속한다. 클래스 본문은 자기
+    이름 범위이고 컴프리헨션은 첫 반복 대상만 클래스 이름을 본다. SQLAlchemy 추상 declarative 부모와 일반 믹스인을 MRO
+    하나로 훑어 `class User(Mixin, Abstract)`의 스키마·`__tablename__`·같은 키의 컬럼을 `Mixin`에서 읽는다
+    (`x.users.mixin_id`, 모델과 질의 모두).
+  - change-impact·revision: 루트 설정(`setup.py`·`setup.cfg`·`pyproject.toml`)을 루트 목록의 실제 이름으로 찾고, 대소문자만
+    다른 철자(`PYPROJECT.TOML`·`SETUP.CFG`)도 캡처해 실제 이름으로 펼친다. 일반 graph만 라이브러리로 보고 스냅숏은 모듈
+    함수를 `bound`로 올리던 불일치를 없앴다. 무시된 `build/pyvenv.cfg`가 커밋된 `build` 패키지를 분석에서 빼면
+    `revision`을 싣지 않는다(추적하는 파이썬 파일이 없는 보통의 가상 환경은 그대로 HEAD다).
+- PR #38 재검토(3차) 후속. 2차 수정의 새 코드가 좁은 변형에서 낸 틀린 정적 사실을 고쳤다.
+  - client: 경유 모듈 속성을 HTTP 함수가 아닌 값으로 덮어쓴 호출(`helper.go = local` 뒤 `helper.go(...)`)을 동사 모르는
+    요청으로도 내지 않는다. 가져온 이름을 같은 모듈에서 다시 묶으면 양쪽 후보를 합친다(겹치는 한 동사로 줄이지 않는다).
+    `@staticmethod`의 첫 매개변수와 클래스로 부른 메서드의 첫 인자(`Setup.change(helper)`)는 `self`가 아니라 넘긴 객체라
+    그 쓰기(`cfg.BASE = …`)가 모듈 상수를 바꾼다. `urlopen(req, data=…)`·`opener.open(req, data=…)`는 `req.data`를 바꾸므로
+    같은 요청 객체의 다른 전송을 GET으로 확정하지 않는다. ASCII가 아닌 십진 숫자 서식 번호(`{٠}`, `{:{٠.real}}`)는
+    CPython이 인자 번호로 읽으므로 풀지 않는다.
+  - client 선언: 인라인 표(`project = {description = "TODO aiohttp>=3.12", dependencies = ["requests"]}`)는 값을 TOML로
+    읽어(3.11 이상 `tomllib`, 3.10은 같은 답을 내는 내장 읽개) 의존성 키의 값만 선언으로 본다. 읽지 못한 인라인 표는 버전
+    증거로 쓰지 않는다.
+  - routes(Django·DRF): 클래스 본문 끝의 `del post`로 지운 메서드·속성은 그 클래스의 사전에 없다(기반의 값이 보인다).
+    함수 매개변수가 수신자인 `http_method_names` 변경(`def narrow(Other): …`, `narrow(Custom)`)은 이름이 같은 모듈
+    클래스가 아니라 넘긴 클래스에 닿고, 인자를 풀지 못하면 모든 뷰에 닿는다. `urlpatterns *= 0`은 목록을 제자리에서
+    비우고, 횟수를 모르거나 조건 아래이거나 다른 누적 연산자면 그 목록을 확정하지 않는다. 연쇄 비교의 셋째 피연산자부터
+    (`0 > 1 > len(r.urls)`)·클래스 본문·주석 안의 `r.urls`는 캐시를 증명하지 못하고, 함수 기본값·장식자의 읽기는 증명한다.
+    `reset(r.urls)`는 캐시된 목록 객체를 넘긴다.
+  - routes(Flask): `setattr`·`delattr`는 내장 함수임을 증명했을 때만 설정 쓰기로 읽는다. 모듈이 같은 이름을 정의·import·
+    대입했으면(`def setattr(*args): pass`) 값을 모르는 쓰기이고 `builtins.setattr(…)`는 그대로 읽는다.
+  - persistence: 클래스 본문의 조건 블록 대입(`if False: SQL = …`)·반복 대상·`del`이 건드린 이름으로 SQL을 확정하지 않는다
+    (맨 위 `del` 뒤에서만 읽으면 바깥 값이다). SQLAlchemy는 한 클래스 안에서 마지막 대입을 속성으로 읽고(`id`를 두 번
+    대입한 추상 부모는 `last_id`) 클래스 사이에서만 MRO의 첫 선언을 쓴다. `del`·컬럼이 아닌 값으로 다시 묶은 속성은 컬럼이
+    아니고, 조건 블록이 다시 묶을 수 있는 컬럼은 이름을 확정하지 않는다.
+  - revision: 가상 환경 표식을 디렉터리 목록의 실제 철자로 인덱스와 대조한다. 대소문자를 가리지 않는 파일 시스템에서
+    추적하는 `build/PYVENV.CFG`를 추적하지 않는 `build/pyvenv.cfg`로 세어 깨끗한 작업 트리의 `revision`을 빼지 않는다.
+- PR #38 재검토(4차) 후속. 3차 수정의 새 코드가 좁은 변형에서 낸 틀린 정적 사실과 한계 없이 사라진 경로를 고쳤다.
+  - routes(Django·DRF): `http_method_names`를 바꾸는 도우미의 호출을 철자가 아니라 풀린 함수로 찾는다
+    (`from hooks import narrow as restrict` 뒤 `restrict(Custom)`, `import hooks as h` 뒤 `h.narrow(Custom)`, 재수출 별칭).
+    호출을 찾지 못했거나 도우미가 매개변수를 다시 묶거나 장식자가 붙었으면 영향 받는 클래스가 없다고 보지 않고 모든 뷰의
+    동사를 확정하지 않는다. `urlpatterns *= n`(n ≥ 2)은 항목을 n번 되풀이해 두어 뒤의 `pop()`·`del urlpatterns[0]`이 남기는
+    경로가 맞고(`/old/`가 사실도 한계도 없이 사라지지 않는다), 횟수를 모르거나 256개를 넘으면 그 뒤의 삭제도 한계를 지우지
+    않는다. 이름에 묶기만 한 람다의 본문(`lazy = lambda: inspect_urls(r.urls)`)과 정적으로 거짓인 `DEBUG and …`의 뒤쪽은
+    `r.urls`를 읽지 않아 뒤의 `r.trailing_slash = ""`가 반영되고(`/x`), 값을 모르는 `cond and inspect_urls(r.urls)`·
+    넘기거나 부른 람다 안의 읽기는 조건부 읽기다.
+  - routes(Flask): `builtins.setattr(…)`도 호출 자리의 범위에서 내장임을 증명해야 쓰기다. `builtins`가 매개변수·지역
+    이름·모듈 재대입·star import로 가려질 수 있으면(`def create_app(builtins)`를 `create_app(Fake)`로 부름) 값을 모르는
+    쓰기다. `from builtins import setattr as put`의 `put(…)`은 내장으로 읽는다. 도우미 호출을 풀린 함수로 찾는 규칙은
+    `MethodView.methods`에도 같다.
+  - persistence: 함수 안 클래스가 묶었다가 `del`로 지운 이름은 감싸는 함수의 지역이 아니라 모듈 전역을 읽는다(한 번도
+    묶지 않은 이름만 감싸는 함수의 값을 읽는다). SQLAlchemy에서 자기 값을 감싸 다시 묶은 속성(`note = deferred(note)`,
+    `id = cast(int, id)`)은 같은 컬럼이고, 컬럼이 아닌 값으로 묶은 속성(`note = something()`)은 조상의 같은 이름 컬럼을
+    가려 부모의 컬럼으로 내지 않는다. `del note` 뒤에만 조상의 컬럼이 보인다.
+  - client: 여러 번 묶인 별칭의 후보를 서로 다른 대상만 한 번씩 담고 같은 범위·이름의 계산을 한 번만 한다. `if`/`else`
+    단계마다 별칭 두 개를 넘기거나 맞바꾸면 2·4·6·8단계의 후보가 4·16·64·256개로 늘던 것이 단계 수와 관계없이 2개다
+    (판정은 그대로 `methodDynamic`).
+- PR #38 재검토(5차) 후속. 4차 수정의 새 코드가 좁은 변형에서 낸 틀린 정적 사실을 고쳤다.
+  - routes(Django·DRF): `urlpatterns *= n`이 되풀이한 항목을 자리마다 다른 객체로 두어, 조건 블록이 그 목록을
+    잘라 다시 묶으면(`if DEBUG: urlpatterns = urlpatterns[:1]`) 빠진 자리의 항목이 조건부가 된다. 그 뒤의 `pop()`·
+    `del urlpatterns[0]`이 뺀 `/old/`가 정적 사실로 남지 않는다. 남은 항목의 순서나 횟수까지 달라지면
+    (`urlpatterns[::-1]`) 기존 항목을 모두 조건부로 둔다. 람다·지역 함수를 다른
+    이름·컨테이너·속성에 옮겨 불러도(`probe = lazy; probe()`, `fns = [lazy]; fns[0]()`, `holder.cb()`, `for f in fns:
+    f()`, `def a(): b()`) 본문의 `r.urls` 읽기와 `urlpatterns.clear()`가 실행된 것으로 보고, 인자 안에 담아 넘긴 함수
+    (`run_all([lazy])`)도 같다. 항목을 뺄 수 있는 함수를 다른 코드에 넘겼으면 그 뒤에 더한 항목도 확정하지 않는다.
+  - routes(Flask): `setattr`·`builtins`·별칭 이름을 묶는 자리를 셀 때 이름을 문자열로 담는 구문도 센다(`match` 패턴
+    캡처 `case {"handler": put}`·`case [*put]`·`case {**put}`, `except … as put`, 타입 매개변수). `globals()`를 쓰는 모듈과
+    `global`로 선언한 이름은 묶은 자리 수로 내장임을 증명하지 못한다.
+  - persistence: 클래스 본문이 지운 이름을 `match` 패턴 캡처·예외 이름이 다시 묶을 수 있으면 모듈 전역으로 확정하지
+    않고(`unresolved-sql-arguments:`), 패턴 캡처는 함수 본문에서도 지역 묶음이다. SQLAlchemy 클래스 본문이나 바깥 함수가
+    다시 묶은 `deferred`·`column_property`·`cast`·`Column`·`relationship`은 모듈의 import로 풀지 않아 앞선 컬럼 선언
+    (`stale_note`)을 되살리지 않는다. `cast(User, relationship(Account))`의 조인 대상과 `secondary`는 타입 힌트가 아니라
+    벗긴 `relationship(…)` 호출에서 읽는다(`JOIN accounts`).
+- PR #38 재검토(6차) 후속. 5차 수정의 새 코드가 좁은 변형에서 낸 틀린 정적 사실과 비용 문제를 고쳤다.
+  - routes(Django·DRF): 목록을 인자로 받는 호출은 호출한 이름이 지역 함수 하나만 가리킨다고 증명될 때만 본문을 본다.
+    `run = keep` 뒤 `run = list.clear`, `run = keep if DEBUG else list.clear`, 조건 블록·`global`로 다시 묶은 함수 이름,
+    컴프리헨션 변수·람다 매개변수로 부른 `run(urlpatterns)`는 모르는 함수로의 전달이라 비워진 `/old/`가 정적 사실로 남지
+    않는다(한 번만 묶은 별칭 `run = keep`은 따라간다). 되풀이한 목록을 펼 때 객체의 정체가 아니라 내용으로 같은 항목을
+    가려, include를 담은 목록을 두 단계로 64번씩 되풀이하고 안쪽 목록을 나중에 바꿔도 `/o/i/ok/`가 993번이 아니라 한 번
+    나오고 펼침 예산을 넘겨 뒤의 `/tail/`을 잃지 않는다. 빈 목록의 `*= n`은 바로 끝난다. 별칭 전파는 길이가 같은
+    튜플·목록 풀기를 자리끼리만 잇고 닿는 이름을 한 번씩만 지나, 지역 함수 N개를 한 번에 재배치해도 일이 N에 비례한다
+    (200개 재배치가 12초대에서 0.2초 아래로 줄었다).
+  - persistence(Django): `Meta` 본문을 위에서 아래로 읽는다. 패턴 캡처·조건 블록 뒤의 맨 위 대입(`proxy = True`)이 옵션
+    값이다. `Meta.abstract`·`Meta.proxy`를 끝까지 읽지 못한 모델과 그 자식은 테이블을 dynamic 사실로 두어, 프록시일 수
+    있는 모델의 `shop_customer`·`user_ptr_id`를 지어내지 않는다(`dynamic-relation-names:`). 클래스 본문의 SQL 이름과
+    `__tablename__`도 마지막 맨 위 대입이 앞선 캡처·조건부 묶음을 덮어쓴다.
+  - persistence(SQLAlchemy): 클래스 본문의 가림을 문장 순서로 판정한다. 나중에 묶는 이름(`id = db.Column(…,
+    primary_key=True)` 아래의 `db = Column(Integer)`)은 앞의 선언을 가리지 않아 조인 상속 자식의 컬럼이 부모 테이블
+    (`person.level`)로 가지 않는다. 앞서 다시 묶은 이름으로 만든 속성이 기본 키일 수 있으면 자동 이름 자식의 테이블을
+    정하지 않는다. 모듈이 import 말고 다른 것으로도 묶은 SQLAlchemy 이름(`if True: deferred = lambda col: …`)은 SQLAlchemy
+    함수로 풀지 않는다. 관계의 대상·`secondary` 인자는 본문이 앞서 묶은 이름을 먼저 읽고(`User = Account` 뒤의
+    `relationship(User)`는 `JOIN accounts`), 람다 본문은 모듈에서 읽는다.
 - 같은 점 경로를 다시 정의한 함수·메서드·클래스(property setter, `@overload` 스텁 뒤 구현, `singledispatch`의
   `@f.register def _`, 모듈·클래스·함수 안 조건부 정의)는 첫 정의 본문만 훑어 뒤 정의의 호출 간선이 한계 없이 사라졌다.
   이제 모든 정의의 본문·장식자·이름 묶음을 한 정점에 모은다. `typing`·`typing_extensions`의 `@overload` 스텁만(모듈 import로

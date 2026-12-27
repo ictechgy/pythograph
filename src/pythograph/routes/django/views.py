@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 
+from pythograph.routes.class_writes import changed_outside_body
 from pythograph.routes.classes import ClassInfo, analyze_class, attribute_literal
 from pythograph.source.evaluate import Evaluator
 from pythograph.source.symbols import (
@@ -27,6 +28,9 @@ from pythograph.source.symbols import (
     SymbolTable,
     is_external,
 )
+
+#: 허용 동사를 정하지 못했을 때의 사유 문구다.
+_NAMES_UNKNOWN = "http_method_names is not a literal list or is changed outside the class body"
 
 #: Django `View.http_method_names`와 DRF `APIView.http_method_names`의 기본값이다.
 DEFAULT_HTTP_METHOD_NAMES = ("get", "post", "put", "patch", "delete", "head", "options", "trace")
@@ -184,11 +188,13 @@ class ViewResolver:
             return self._manual_viewset(info, path, call)
         names = self._method_names(info, path, call)
         if names is None:
-            return _unknown("http_method_names is not a literal list")
-        handlers = [name for name in names if name in info.names and name != "options"]
-        if "head" in handlers and "get" in handlers:
-            handlers.remove("head")
-        resolved = tuple(_class_handler(info, name, name.upper()) for name in handlers)
+            return _unknown(_NAMES_UNKNOWN)
+        bound = _bound_members(info, names)
+        resolved = tuple(
+            _class_handler(info, member, verb.upper())
+            for verb, member in bound
+            if not (verb == "head" and any(other == "get" for other, _ in bound))
+        )
         if not resolved:
             return _unknown("the class defines no handler")
         return ViewResolution(resolved, info.unknown_bases)
@@ -207,12 +213,9 @@ class ViewResolver:
         for keyword in call.keywords:
             if keyword.arg == "http_method_names":
                 return self.evaluator.string_list(path, keyword.value)
-        value = attribute_literal(info, "http_method_names")
-        if value is None:
-            return list(DEFAULT_HTTP_METHOD_NAMES)
-        if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
-            return [str(item) for item in value]
-        return None
+        if any(keyword.arg is None for keyword in call.keywords):
+            return None  # `as_view(**options)`에 `http_method_names`가 들어 있을 수 있다.
+        return class_method_names(info, self.symbols)
 
     def _manual_viewset(self, info: ClassInfo, path: str, call: ast.Call) -> ViewResolution:
         """`ViewSet.as_view({"get": "list"})`처럼 직접 연결한 viewset을 푼다.
@@ -232,29 +235,129 @@ class ViewResolver:
         )
         if not isinstance(mapping_node, ast.Dict):
             return _unknown("the viewset action mapping is not a literal dict")
-        handlers: list[Handler] = []
+        mapping: list[tuple[str, str]] = []
         for key_node, value_node in zip(mapping_node.keys, mapping_node.values, strict=False):
-            method = self.evaluator.string(path, key_node)
+            method = self.evaluator.string(path, key_node) if key_node is not None else None
             action = self.evaluator.string(path, value_node)
             if method is None or action is None:
                 return _unknown("the viewset action mapping is not literal")
-            if method.lower() != "head" or "get" not in [h.method.lower() for h in handlers]:
-                handlers.append(_class_handler(info, action, method.upper()))
-        return ViewResolution(tuple(handlers), info.unknown_bases)
+            mapping.append((method.lower(), action))
+        return viewset_resolution(info, tuple(mapping), self._method_names(info, path, call))
 
 
-def viewset_handler(info: ClassInfo, action: str, method: str) -> Handler:
-    """라우터가 연결한 viewset action의 핸들러를 만든다.
+def _bound_members(info: ClassInfo, names: list[str]) -> list[tuple[str, str]]:
+    """허용 동사마다 요청을 받는 클래스 멤버를 정한다(`View.setup`·`View.dispatch`).
+
+    `View.setup`은 `get`이 있고 `head`가 없으면 `self.head = self.get`으로 묶는다. 그래서 `http_method_names`가 `get`을
+    빼고 `head`만 남겨도 HEAD는 `get` 멤버가 받는다(GET은 405). 프레임워크가 주는 자동 OPTIONS는 내지 않고, 프로젝트
+    클래스가 직접 정의한 `options`만 핸들러다. HEAD를 GET으로 줄일지는 허용 동사로 거른 뒤에 부르는 쪽이 정한다.
+
+    Args:
+        info: 클래스 분석 결과.
+        names: 허용 동사(소문자).
+
+    Returns:
+        (동사, 멤버 이름) 목록(허용 동사 순서).
+    """
+    bound: list[tuple[str, str]] = []
+    for name in names:
+        if name == "options" and not defines_method(info, "options"):
+            continue
+        if name in info.names:
+            bound.append((name, name))
+        elif name == "head" and "get" in info.names:
+            bound.append((name, "get"))
+    return bound
+
+
+def class_method_names(info: ClassInfo, symbols: SymbolTable) -> list[str] | None:
+    """클래스 속성 `http_method_names`를 읽는다(사슬에서 처음 묶은 클래스의 값).
+
+    본문의 리터럴은 본문 밖에서 그 값을 바꾸지 않을 때만 최종 값이다. 모듈·함수 수준의
+    `Custom.http_method_names.remove("post")`·`Custom.http_method_names = […]`, 메서드 안의
+    `self.http_method_names = […]`가 있으면 읽지 않는다(`class_writes`).
+
+    Args:
+        info: 클래스 분석 결과.
+        symbols: 이름 해석기(본문 밖 쓰기를 프로젝트 전체에서 찾는다).
+
+    Returns:
+        소문자 동사 목록, 리터럴 목록이 아니거나 본문 안팎에서 값을 바꿀 수 있으면 None.
+    """
+    if changed_outside_body(symbols, info, "http_method_names"):
+        return None
+    value = attribute_literal(info, "http_method_names")
+    if value is None:
+        return list(DEFAULT_HTTP_METHOD_NAMES)
+    if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
+        return [str(item) for item in value]
+    return None
+
+
+def defines_method(info: ClassInfo, name: str) -> bool:
+    """사슬의 프로젝트 클래스가 그 이름의 메서드를 본문에 직접 정의했는지 본다.
+
+    Args:
+        info: 클래스 분석 결과.
+        name: 메서드 이름.
+
+    Returns:
+        정의했으면 True(프레임워크 클래스가 주는 기본 구현만 있으면 False).
+    """
+    return any(
+        isinstance(entry, ProjectSymbol)
+        and isinstance(entry.node, ast.ClassDef)
+        and any(
+            isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name == name
+            for statement in entry.node.body
+        )
+        for entry in info.chain
+    )
+
+
+def viewset_resolution(
+    info: ClassInfo, mapping: tuple[tuple[str, str], ...], allowed: list[str] | None
+) -> ViewResolution:
+    """viewset의 동사 → action 연결을 핸들러로 바꾼다(라우터 등록과 수동 `as_view({...})`가 함께 쓴다).
+
+    DRF `APIView.dispatch`는 요청 동사가 `http_method_names`에 없으면 연결한 action이 있어도 405다. 그래서 연결과
+    허용 동사의 교집합만 낸다. 허용 동사를 읽지 못하면(본문이 목록을 바꾸거나 `as_view(**options)`) 연결한 동사 중
+    어느 것이 405인지 모르므로 동사를 확정하지 않고 `ANY` 하나와 불확실로 낸다(금지된 동사를 정적 사실로 남기지
+    않는다).
+
+    연결은 `ViewSetMixin.as_view`가 실제로 묶는 모양으로 먼저 채운다: `get`을 연결하고 `head`를 연결하지 않았으면
+    `head`도 같은 action이고(`actions["head"] = actions["get"]`), 프로젝트 클래스가 직접 정의한 `options`는 연결에
+    없어도 `dispatch`가 부른다. 연결이 덮지 않은 허용 동사도 클래스가 그 이름의 메서드를 갖고 있으면 `dispatch`의
+    `getattr(self, request.method.lower())`가 그 메서드를 부른다(`list`와 `post`만 구현한 viewset을
+    `as_view({"get": "list"})`로 연결해도 POST는 200이다). `as_view`는 `View.setup`을 부르지 않으므로 `get` 메서드가
+    HEAD를 대신 받지는 않는다. 그 다음 허용 동사로 거르고, 남은 것에 GET이 있을 때만 HEAD를 줄인다(`head-as-get`).
+    GET이 걸러졌거나 HEAD만 연결한 action은 GET으로 대신 맞출 수 없으므로 HEAD를 남긴다. 사전의 키 순서와 무관하다.
 
     Args:
         info: viewset 분석 결과.
-        action: action(메서드) 이름.
-        method: 대문자 HTTP 동사.
+        mapping: (소문자 동사, action 이름) 목록.
+        allowed: 허용 동사(소문자), 모르면 None.
 
     Returns:
-        핸들러.
+        해석 결과.
     """
-    return _class_handler(info, action, method)
+    if allowed is None:
+        return _unknown(_NAMES_UNKNOWN)
+    bound = dict(mapping)
+    if "get" in bound:
+        bound.setdefault("head", bound["get"])
+    if defines_method(info, "options"):
+        bound.setdefault("options", "options")
+    for verb in allowed:
+        if verb != "options" and verb in info.names:
+            bound.setdefault(verb, verb)
+    kept = {method: action for method, action in bound.items() if method in allowed}
+    handlers = tuple(
+        _class_handler(info, action, method.upper())
+        for method, action in kept.items()
+        if not (method == "head" and "get" in kept)
+    )
+    return ViewResolution(handlers, info.unknown_bases)
 
 
 def _class_handler(info: ClassInfo, member: str, method: str) -> Handler:

@@ -22,7 +22,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 
-from pythograph.graph.index import Definition
+from pythograph.graph.index import Definition, body_statements
 from pythograph.graph.scope import Binding, Resolver
 from pythograph.graph.values import ClassValue, InstanceValue, ModuleValue
 from pythograph.routes.client.compose import Literal, Part, QueryTail, Value
@@ -101,14 +101,110 @@ def collect_attribute_writes(resolver: Resolver) -> AttributeWrites:
         색인.
     """
     writes = AttributeWrites()
-    for definition in sorted(resolver.index.definitions.values(), key=lambda item: item.id):
+    receivers: _ReceiverWrites = {}
+    definitions = sorted(resolver.index.definitions.values(), key=lambda item: item.id)
+    for definition in definitions:
         raise_if_cancelled()  # 정의마다 Ctrl+C로 멈출 수 있는 자리(`source.cancel`).
         for node in own_nodes(definition):
             target = _written_attribute(node)
             if target is not None:
                 raise_if_cancelled()  # 큰 모듈 본문도 속성 쓰기마다 멈출 수 있다(해석이 비싸다).
-                _record_write(resolver, definition, target[0], target[1], writes)
+                _record_write(resolver, definition, target[0], target[1], writes, receivers)
+    if receivers:
+        _record_unbound_uses(resolver, definitions, receivers, writes)
     return writes
+
+
+#: 메서드 이름 → (메서드 정의, 첫 매개변수에 쓴 속성 이름) 목록이다. 그 메서드를 클래스로 직접 꺼내 쓰면
+#: (`Setup.change(helper)`) 첫 매개변수는 수신자가 아니라 호출자가 넘긴 값이다.
+_ReceiverWrites = dict[str, list[tuple[Definition, str]]]
+
+
+def _record_unbound_uses(
+    resolver: Resolver, definitions: list[Definition], receivers: _ReceiverWrites, writes: AttributeWrites
+) -> None:
+    """첫 매개변수에 속성을 쓰는 보통 메서드를 클래스에서 직접 꺼낸 자리를 찾아, 넘긴 첫 인자를 수신자로 기록한다.
+
+    `class Setup: def change(cfg): cfg.BASE = …`는 `Setup().change()`면 `cfg`가 인스턴스지만 `Setup.change(helper)`면
+    모듈 `helper`다(묶이지 않은 함수라 인자 0이 매개변수 0이다). `@classmethod`는 클래스로 불러도 첫 매개변수가
+    클래스이므로 해당하지 않는다. 부르지 않고 꺼내기만 한 자리(`f = Setup.change`)는 무엇을 넘길지 모른다.
+
+    Args:
+        resolver: 값 해석기.
+        definitions: 프로젝트 정의(정렬된 순서).
+        receivers: 메서드 이름 → 첫 매개변수 쓰기.
+        writes: 채울 색인.
+    """
+    for definition in definitions:
+        raise_if_cancelled()
+        called: set[int] = set()
+        for node in own_nodes(definition):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in receivers:
+                called.add(id(node.func))
+                _record_unbound_use(resolver, definition, node.func, node, receivers, writes)
+            elif (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, ast.Load)
+                and node.attr in receivers
+                and id(node) not in called
+            ):
+                _record_unbound_use(resolver, definition, node, None, receivers, writes)
+
+
+def _record_unbound_use(
+    resolver: Resolver,
+    scope: Definition,
+    access: ast.Attribute,
+    call: ast.Call | None,
+    receivers: _ReceiverWrites,
+    writes: AttributeWrites,
+) -> None:
+    """`Cls.method` 접근 하나를 본다. 수신자가 프로젝트 클래스이고 그 계층의 메서드가 첫 매개변수에 쓰면 기록한다.
+
+    Args:
+        resolver: 값 해석기.
+        scope: 접근을 담은 범위.
+        access: `Cls.method` 속성 식.
+        call: 그 속성을 바로 부른 호출식(꺼내기만 했으면 None).
+        receivers: 메서드 이름 → 첫 매개변수 쓰기.
+        writes: 채울 색인.
+    """
+    owner = resolver.value(scope, access.value)
+    if not isinstance(owner, ClassValue):
+        return
+    related = {item.id for item in related_classes(resolver, owner.definition, exact=False)}
+    names = [
+        name for method, name in receivers[access.attr] if method.parent is not None and method.parent.id in related
+    ]
+    if not names:
+        return
+    passed = _first_argument(call, receivers[access.attr][0][0]) if call is not None else None
+    value = resolver.value(scope, passed) if passed is not None else None
+    if isinstance(value, (ClassValue, InstanceValue)) and value.definition.id in related:
+        return  # `Base.__init__(self)`처럼 그 계층의 객체를 넘기면 메서드 안 `self.X = …`와 같은 쓰기다.
+    for name in names:
+        if isinstance(value, ModuleValue):
+            writes.module.add((value.path, name))
+        elif isinstance(value, (ClassValue, InstanceValue)):
+            writes.typed.add((value.definition.id, name))
+        else:
+            writes.untyped.add(name)
+
+
+def _first_argument(call: ast.Call, method: Definition) -> ast.expr | None:
+    """묶이지 않은 메서드 호출이 첫 매개변수에 넘기는 식을 찾는다.
+
+    Args:
+        call: `Cls.method(...)` 호출식.
+        method: 그 이름의 메서드 정의(첫 매개변수 이름을 읽는다).
+
+    Returns:
+        첫 위치 인자 또는 첫 매개변수 이름의 키워드 인자, 풀기(`*args`·`**kwargs`)에 가려 알 수 없으면 None.
+    """
+    if call.args:
+        return None if isinstance(call.args[0], ast.Starred) else call.args[0]
+    first = _first_parameter(method)
+    return next((keyword.value for keyword in call.keywords if first is not None and keyword.arg == first), None)
 
 
 def _written_attribute(node: ast.AST) -> tuple[ast.expr, str] | None:
@@ -130,13 +226,19 @@ def _written_attribute(node: ast.AST) -> tuple[ast.expr, str] | None:
 
 
 def _record_write(
-    resolver: Resolver, scope: Definition, receiver: ast.expr, name: str, writes: AttributeWrites
+    resolver: Resolver,
+    scope: Definition,
+    receiver: ast.expr,
+    name: str,
+    writes: AttributeWrites,
+    receivers: _ReceiverWrites,
 ) -> None:
     """바깥 대입 하나를 기록한다.
 
     메서드 자신의 첫 매개변수(`self`·`cls`) 대입은 클래스 대입 수집(`self_assignments`)이 따로 보므로 뺀다. 이름만으로
     빼지 않는다 — 모듈 함수의 `self` 매개변수나 메서드 안 중첩 함수의 `self`(바깥 메서드의 수신자) 대입은 그 수집이 보지
-    못하므로 여기서 기록해야 한다.
+    못하므로 여기서 기록해야 한다. `@staticmethod`의 첫 매개변수는 수신자가 아니라 보통 인자라 빼지 않는다. 뺀 쓰기는
+    `receivers`에 남겨, 그 메서드를 클래스로 직접 부르는 자리(`Setup.change(helper)`)가 있는지 따로 본다.
 
     Args:
         resolver: 값 해석기.
@@ -144,8 +246,11 @@ def _record_write(
         receiver: 수신자 식.
         name: 속성 이름.
         writes: 채울 색인.
+        receivers: 메서드 이름 → 첫 매개변수 쓰기(채운다).
     """
-    if isinstance(receiver, ast.Name) and receiver.id == _first_parameter(scope):
+    if isinstance(receiver, ast.Name) and receiver.id == _first_parameter(scope) and not _is_static(resolver, scope):
+        if not _binds_class(resolver, scope):
+            receivers.setdefault(_method_name(scope), []).append((scope, name))
         return
     value = resolver.value(scope, receiver)
     if isinstance(value, (ClassValue, InstanceValue)):
@@ -154,6 +259,61 @@ def _record_write(
         writes.module.add((value.path, name))
     else:
         writes.untyped.add(name)
+
+
+def _method_name(scope: Definition) -> str:
+    """메서드 정의의 이름을 돌려준다.
+
+    Args:
+        scope: 메서드 범위.
+
+    Returns:
+        이름(함수 정의가 아니면 빈 문자열).
+    """
+    node = scope.node
+    return node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else ""
+
+
+def _method_decorators(resolver: Resolver, scope: Definition) -> set[str]:
+    """메서드의 종류 장식자 이름(`staticmethod`·`classmethod` 등)을 돌려준다.
+
+    Args:
+        resolver: 값 해석기.
+        scope: 메서드 범위.
+
+    Returns:
+        장식자 이름 집합(메서드가 아니면 빈 집합).
+    """
+    if scope.kind != "method" or scope.parent is None:
+        return set()
+    return resolver.index.class_members(scope.parent).decorators.get(_method_name(scope), set())
+
+
+def _is_static(resolver: Resolver, scope: Definition) -> bool:
+    """메서드가 `@staticmethod`인지 본다(첫 매개변수가 수신자가 아니다).
+
+    Args:
+        resolver: 값 해석기.
+        scope: 메서드 범위.
+
+    Returns:
+        정적 메서드면 True.
+    """
+    return "staticmethod" in _method_decorators(resolver, scope)
+
+
+def _binds_class(resolver: Resolver, scope: Definition) -> bool:
+    """클래스로 불러도 첫 매개변수가 클래스로 묶이는 메서드인지 본다(`@classmethod`, 암묵적 클래스 메서드).
+
+    Args:
+        resolver: 값 해석기.
+        scope: 메서드 범위.
+
+    Returns:
+        그렇다면 True.
+    """
+    implicit = _method_name(scope) in ("__init_subclass__", "__class_getitem__")
+    return implicit or "classmethod" in _method_decorators(resolver, scope)
 
 
 def _first_parameter(scope: Definition) -> str | None:
@@ -239,7 +399,10 @@ class PartBuilder:
         if isinstance(expr, ast.Call):
             return self._format(scope, expr, depth)
         if isinstance(expr, ast.Name):
-            return self._name(scope, expr.id, depth)
+            # 람다 매개변수·컴프리헨션 변수는 철자가 같은 바깥 지역 변수·모듈 상수가 아니다.
+            if self.resolver.inline_binding(scope, expr) is not None:
+                return (Value(),)
+            return self._name(self.resolver.reading_scope(scope, expr), expr.id, depth)
         if isinstance(expr, ast.Attribute):
             text = self.attribute_string(scope, expr, depth)
             return (Literal(text),) if text is not None else (Value(),)
@@ -385,10 +548,39 @@ class PartBuilder:
         receiver = self.resolver.value(scope, expr.value)
         if isinstance(receiver, (ClassValue, InstanceValue)):
             return self.class_attribute(receiver.definition, expr.attr, receiver.exact, depth)
-        symbol = self.resolver.symbols.resolve_expr(scope.path, expr)
-        if isinstance(symbol, ValueSymbol) and self.constants.proven(symbol.path, symbol.name):
+        local = self._locally_bound(scope, expr)
+        if not isinstance(receiver, ModuleValue) and local:
+            # 수신자 이름을 매개변수·지역 변수·람다·컴프리헨션이 가리면(`def run(cfg): cfg.BASE`) 같은 철자의 모듈이
+            # 아니다.
+            return None
+        if isinstance(receiver, ModuleValue) and local:
+            # 지역에서 묶은 모듈(`import cfg2 as cfg`)이다. 속성은 수신자가 가리키는 모듈에서 찾는다. 식의 철자로
+            # 찾으면 모듈 수준의 같은 이름(`import cfg`)이 가리키는 다른 모듈의 상수를 읽는다.
+            symbol = self.resolver.symbols.resolve_name(receiver.path, expr.attr)
+        else:
+            symbol = self.resolver.symbols.resolve_expr(scope.path, expr)
+        if isinstance(symbol, ValueSymbol) and self.constants.proven_symbol(symbol):
             return _joined_literal(self._symbol_parts(symbol, depth))
         return None
+
+    def _locally_bound(self, scope: Definition, expr: ast.expr) -> bool:
+        """식의 뿌리 이름(`a.b.c`의 `a`)이 모듈 전역이 아닌 지역 묶음인지 본다.
+
+        Args:
+            scope: 범위.
+            expr: 속성 접근 식.
+
+        Returns:
+            함수 지역 이름·람다 매개변수·컴프리헨션 변수면 True.
+        """
+        root = expr
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name):
+            return False
+        if self.resolver.inline_binding(scope, root) is not None:
+            return True
+        return self.local_binding(self.resolver.reading_scope(scope, root), root.id) is not None
 
     def module_constant(self, path: str, name: str, depth: int) -> tuple[Part, ...]:
         """모듈 전역 이름을 증명한 상수면 그 값 조각으로 바꾼다.
@@ -406,7 +598,7 @@ class PartBuilder:
         symbol = self.resolver.symbols.resolve_name(path, name)
         if not isinstance(symbol, ValueSymbol) or not self.constants.proven(path, name):
             return (Value(),)
-        if not self.constants.proven(symbol.path, symbol.name):
+        if not self.constants.proven_symbol(symbol):
             return (Value(),)
         return self._symbol_parts(symbol, depth)
 
@@ -525,8 +717,8 @@ class PartBuilder:
         Returns:
             값 조각 하나.
         """
-        if isinstance(argument, ast.Name):
-            binding = self.local_binding(scope, argument.id)
+        if isinstance(argument, ast.Name) and self.resolver.inline_binding(scope, argument) is None:
+            binding = self.local_binding(self.resolver.reading_scope(scope, argument), argument.id)
             if binding is not None and binding.kind == "param":
                 return (Value(parameter=argument.id),)
         return (Value(),)
@@ -711,11 +903,119 @@ def attribute_assignments(
     result: list[tuple[Definition, ast.expr]] = []
     for definition in related_classes(resolver, owner, exact):
         members = resolver.index.class_members(definition)
-        if name in members.attributes:
-            result.append((definition, members.attributes[name]))
+        result.extend((definition, value) for value in class_body_values(resolver, definition, name))
         for method in members.methods.values():
             result.extend((method, value) for value in self_assignments(method, name))
     return result
+
+
+def class_body_values(resolver: Resolver, definition: Definition, name: str) -> list[ast.expr]:
+    """클래스 본문(조건문·반복문 안 포함, 메서드·중첩 정의 본문 제외)이 이름에 대입하는 모든 값 식을 모은다.
+
+    클래스 멤버 표는 단순 대입의 마지막 값 하나만 가진다. 조건부로 다시 대입하거나(`if DEBUG: BASE = …`) 누적 대입·
+    풀기·반복 변수로 묶은 이름을 마지막 값으로 확정하면 거짓 증명이 되므로, 단순 대입은 값마다, 그 밖의 묶음은
+    `UNKNOWN_EXPR`로 돌려준다. 생성자를 필드에서 만드는 클래스(`@dataclass`·attrs·pydantic 등)의 주석 달린 기본값은
+    생성자 인자가 덮어쓸 수 있어 값을 모른다.
+
+    Args:
+        resolver: 값 해석기.
+        definition: 클래스 정의.
+        name: 속성 이름.
+
+    Returns:
+        값 식 목록(값을 모르는 묶음은 `UNKNOWN_EXPR`).
+    """
+    values: list[ast.expr] = []
+    fields = _synthesizes_init(resolver, definition)
+    pending: list[ast.AST] = list(reversed(body_statements(definition)))
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name == name:
+                values.append(UNKNOWN_EXPR)
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, ast.Assign):
+            values.extend(node.value for target in node.targets if _is_name(target, name))
+        elif isinstance(node, ast.AnnAssign) and _is_name(node.target, name):
+            # 값 없는 주석(`http: httpx.Client`)은 대입이 아니다. 형은 주석 쪽 해석이 따로 읽는다.
+            if node.value is not None:
+                values.append(UNKNOWN_EXPR if fields and not _is_class_variable(node.annotation) else node.value)
+            continue
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            values.extend(UNKNOWN_EXPR for alias in node.names if (alias.asname or alias.name.split(".")[0]) == name)
+        elif isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+            values.append(UNKNOWN_EXPR)
+        pending.extend(
+            reversed([child for child in ast.iter_child_nodes(node) if not _simple_target(node, child, name)])
+        )
+    return values
+
+
+def _is_name(node: ast.AST, name: str) -> bool:
+    """노드가 그 이름의 이름 노드인지 본다.
+
+    Args:
+        node: 구문 노드.
+        name: 이름.
+
+    Returns:
+        그렇다면 True.
+    """
+    return isinstance(node, ast.Name) and node.id == name
+
+
+def _simple_target(statement: ast.AST, child: ast.AST, name: str) -> bool:
+    """자식이 단순 대입문의 그 이름 대상인지 본다(값 식으로 이미 셌으므로 다시 세지 않는다).
+
+    Args:
+        statement: 문장.
+        child: 문장의 자식 노드.
+        name: 이름.
+
+    Returns:
+        그렇다면 True.
+    """
+    return isinstance(statement, ast.Assign) and _is_name(child, name) and child in statement.targets
+
+
+def _is_class_variable(annotation: ast.expr) -> bool:
+    """주석이 `ClassVar[…]`인지 본다(데이터 클래스 필드가 아니라 생성자 인자가 되지 않는다).
+
+    Args:
+        annotation: 주석 식.
+
+    Returns:
+        `ClassVar`면 True.
+    """
+    target = annotation.value if isinstance(annotation, ast.Subscript) else annotation
+    if isinstance(target, ast.Attribute):
+        return target.attr == "ClassVar"
+    return isinstance(target, ast.Name) and target.id == "ClassVar"
+
+
+def _synthesizes_init(resolver: Resolver, definition: Definition) -> bool:
+    """클래스가 주석 달린 본문 이름으로 생성자를 만들 수 있는지 본다.
+
+    `@dataclass`·`@attrs.define`처럼 장식한 클래스(프로젝트 기반 클래스 포함)나 프로젝트 밖 기반(pydantic `BaseModel`,
+    `NamedTuple` 등)을 가진 클래스다. 어떤 장식자·기반인지 따로 증명하지 않는다 — 생성자를 만들지 않는 장식자여도
+    값을 모른다고 보는 쪽이 안전하다(주석 없는 `BASE = "…"`는 필드가 아니라 영향받지 않는다).
+
+    Args:
+        resolver: 값 해석기.
+        definition: 클래스 정의.
+
+    Returns:
+        만들 수 있으면 True.
+    """
+    for entry in resolver.linearizer.mro(definition):
+        if entry.definition is None:
+            return True
+        nodes = entry.definition.nodes
+        if any(isinstance(node, ast.ClassDef) and (node.decorator_list or node.keywords) for node in nodes):
+            return True
+    return False
 
 
 def self_assignments(method: Definition, name: str) -> list[ast.expr]:
@@ -764,21 +1064,60 @@ def _assigned_values(node: ast.AST, receiver: str, name: str) -> list[ast.expr]:
             and target.value.id == receiver
         )
 
+    def unpacks_attribute(target: ast.expr) -> bool:
+        """풀기 대상(`a, self.x = …`, `[*self.x, b]`, 중첩 포함) 안에 그 속성이 있는지 본다."""
+        pending: list[ast.expr] = [target]
+        while pending:
+            current = pending.pop()
+            if targets_attribute(current):
+                return True
+            if isinstance(current, (ast.Tuple, ast.List)):
+                pending.extend(current.elts)
+            elif isinstance(current, ast.Starred):
+                pending.append(current.value)
+        return False
+
     if isinstance(node, ast.Assign):
         values: list[ast.expr] = []
         for target in node.targets:
             if targets_attribute(target):
                 values.append(node.value)
-            elif isinstance(target, (ast.Tuple, ast.List)) and any(targets_attribute(item) for item in target.elts):
+            elif unpacks_attribute(target):
                 values.append(UNKNOWN_EXPR)
         return values
     if isinstance(node, ast.AnnAssign) and targets_attribute(node.target):
         return [node.value] if node.value is not None else []
-    if isinstance(node, (ast.AugAssign, ast.For, ast.AsyncFor)) and targets_attribute(node.target):
+    if isinstance(node, (ast.AugAssign, ast.For, ast.AsyncFor, ast.comprehension)) and unpacks_attribute(node.target):
         return [UNKNOWN_EXPR]
-    if isinstance(node, ast.withitem) and node.optional_vars is not None and targets_attribute(node.optional_vars):
+    if isinstance(node, ast.withitem) and node.optional_vars is not None and unpacks_attribute(node.optional_vars):
+        return [UNKNOWN_EXPR]
+    if isinstance(node, ast.Delete) and any(unpacks_attribute(target) for target in node.targets):
+        return [UNKNOWN_EXPR]
+    if _literal_setattr(node, receiver, name):
         return [UNKNOWN_EXPR]
     return []
+
+
+def _literal_setattr(node: ast.AST, receiver: str, name: str) -> bool:
+    """노드가 수신자의 그 속성을 리터럴 이름으로 쓰거나 지우는 `setattr`·`delattr` 호출인지 본다.
+
+    메서드 안 `setattr(self, "base", value)`는 바깥 속성 대입 색인이 첫 매개변수라 빼므로 여기서 값을 모르는 대입으로
+    센다.
+
+    Args:
+        node: 구문 노드.
+        receiver: 첫 매개변수 이름.
+        name: 속성 이름.
+
+    Returns:
+        그렇다면 True.
+    """
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("setattr", "delattr")):
+        return False
+    if len(node.args) < 2 or not (isinstance(node.args[0], ast.Name) and node.args[0].id == receiver):
+        return False
+    literal = node.args[1]
+    return isinstance(literal, ast.Constant) and literal.value == name
 
 
 def own_nodes(definition: Definition) -> list[ast.AST]:
@@ -791,8 +1130,9 @@ def own_nodes(definition: Definition) -> list[ast.AST]:
         노드 목록(소스 순서).
     """
     result: list[ast.AST] = []
-    body = getattr(definition.node, "body", [])
-    pending: list[ast.AST] = list(reversed(body)) if isinstance(body, list) else []
+    # 같은 점 경로의 모든 정의 본문을 본다. `@overload` 스텁 뒤의 실제 구현(`body_nodes`)을 첫 정의 노드만 보고
+    # 놓치지 않는다.
+    pending: list[ast.AST] = list(reversed(body_statements(definition)))
     while pending:
         current = pending.pop()
         result.append(current)

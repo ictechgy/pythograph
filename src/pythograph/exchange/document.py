@@ -7,13 +7,14 @@
 - 스코프 없는 같은 공백은 한 문장으로 모아 개수를 센다. 스코프 있는 공백은 스코프마다 한 문장이며
   스코프는 계약 검사(`scope_problem`)를 통과할 때만 싣는다. 통과하지 못하면 스코프를 버리고 문서 전체
   효과로 남긴다(좁히는 쪽보다 넓히는 쪽이 안전하다).
-- 사실 수 상한(100,000)과 출력 길이 상한(16 Mi 문자)은 isthmus 입력 상한과 같다. 넘으면 부분 문서
-  대신 `DocumentLimitError`로 실패한다.
+- 사실 수 상한(100,000)과 출력 길이 상한(16 Mi 문자, UTF-16 코드 단위로 센다)은 isthmus 입력 상한과 같다. 넘으면
+  부분 문서 대신 `DocumentLimitError`로 실패한다.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -25,8 +26,12 @@ from pythograph.source.text import is_contract_safe
 #: 문서 하나에 담는 최대 사실 수다(isthmus 입력 상한).
 MAX_FACTS = 100_000
 
-#: 출력 문서의 최대 길이(문자)다(isthmus 파일당 입력 상한).
+#: 출력 문서의 최대 길이다(isthmus 파일당 입력 상한). isthmus는 JavaScript 문자열 길이, 곧 UTF-16 코드 단위로 세므로
+#: U+FFFF를 넘는 문자(이모지 등)는 2로 센다(`utf16_length`).
 MAX_OUTPUT_LENGTH = 16 * 1024 * 1024
+
+#: UTF-16에서 코드 단위 둘(서러게이트 쌍)이 되는 문자다.
+_SUPPLEMENTARY = re.compile("[\U00010000-\U0010ffff]")
 
 #: 문서당 최대 스코프 수다(계약 상한).
 MAX_SCOPES = 1000
@@ -133,13 +138,30 @@ def encode_document(document: dict[str, object]) -> str:
         DocumentEncodingError: UTF-8로 쓸 수 없는 문자가 있을 때.
     """
     text = json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    if len(text) > MAX_OUTPUT_LENGTH:
+    if len(text) > MAX_OUTPUT_LENGTH or utf16_length(text) > MAX_OUTPUT_LENGTH:
         raise DocumentLimitError(
-            f"the output document would exceed {MAX_OUTPUT_LENGTH} characters, which isthmus rejects; "
-            "scan a smaller project root."
+            f"the output document would exceed {MAX_OUTPUT_LENGTH} characters (UTF-16 code units), which isthmus "
+            "rejects; scan a smaller project root."
         )
     check_encodable(text)
     return text
+
+
+def utf16_length(text: str) -> int:
+    """문자열의 UTF-16 코드 단위 수를 센다(소비자 isthmus가 입력 길이를 재는 단위다).
+
+    파이썬 `len`은 코드 포인트 수라 U+FFFF를 넘는 문자를 1로 센다. 그런 문자가 많은 문서는 파이썬 길이로는 상한
+    안이어도 소비자가 거절한다. ASCII 문서는 두 길이가 같으므로 다시 훑지 않는다.
+
+    Args:
+        text: 문자열.
+
+    Returns:
+        UTF-16 코드 단위 수.
+    """
+    if text.isascii():
+        return len(text)
+    return len(text) + sum(1 for _ in _SUPPLEMENTARY.finditer(text))
 
 
 def check_encodable(text: str) -> None:

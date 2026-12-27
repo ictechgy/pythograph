@@ -39,9 +39,11 @@ from pythograph.routes.class_body import (
     NAMESPACE_WRITES,
     calls_super_hook,
     irregular_names,
+    reads_shared_value,
     returns_class_decorator,
     returns_its_argument,
 )
+from pythograph.routes.class_writes import outside_writes
 from pythograph.routes.classes import ClassInfo, class_chain, framework_class, own_assignment
 from pythograph.routes.flask.view_options import stores_options
 from pythograph.source.evaluate import literal_value
@@ -439,9 +441,16 @@ class ClassViewMethods:
         assert isinstance(node, ast.ClassDef)
         if self._binds_irregularly(symbol, _METHODS_NAMES):
             return True, ...
+        if id(node) in outside_writes(self.symbols, "methods").classes:
+            # 본문 밖의 `Custom.methods.remove("POST")`·`Custom.methods = […]`는 본문에 적힌 값을 바꾼다.
+            return True, ...
         expr = own_assignment(node, "methods")
         if expr is None:
             return False, None
+        if not isinstance(expr, ast.Constant) and reads_shared_value(node, "methods"):
+            # `methods = ["GET", "POST"]` 뒤 `methods.remove("POST")`(또는 `methods = alias = […]` 뒤
+            # `alias.remove("POST")`)처럼 본문이 목록을 다시 읽으면 적힌 값이 최종 값이 아닐 수 있다.
+            return True, ...
         declared = literal_value(expr)
         if declared is None:
             return True, None

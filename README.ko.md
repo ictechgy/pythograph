@@ -98,7 +98,7 @@ bridge-facts v1 문서를 표준 출력에 쓴다: `platform: "python"`, `target
 - `--dispatch specificity`: Django 문서를 `specificity`로 선언하고 `order`를 싣지 않는다([결정 사항](#결정-사항)).
 - `--generated-at`: 바이트 단위로 같은 출력을 위한 고정 `generatedAt`.
 - 종료 코드: `0` 성공(사실 0건도 성공이며 완전성의 증거가 아니다), `2` 읽을 수 없는 프로젝트·사실 100,000건
-  초과·출력 16 Mi 문자 초과·내부 오류(문구에 원인과 해결 방향을 담고 소스 원문·절대 경로는 싣지 않는다),
+  초과·출력 16 Mi 문자(isthmus가 세는 UTF-16 코드 단위) 초과·내부 오류(문구에 원인과 해결 방향을 담고 소스 원문·절대 경로는 싣지 않는다),
   `64` 사용법 오류. `1`은 예약이다. 문서는 표준 출력 아래 파일에 직접 쓰므로, 끝까지 쓰지 못한 출력(읽는 쪽이 닫은
   파이프, 가득 찬 디스크·파일 크기 상한, 블로킹하지 않는 파이프)은 `python -u`·`PYTHONUNBUFFERED`에서도 `2`다.
 
@@ -245,7 +245,7 @@ bridge-facts v1 문서(`platform: "python"`, `target: "http"`, `roles: ["client"
   `vars()`·`locals()`를 부르지 않는 모듈), 값이 하나인 클래스 속성·`__init__` 필드, 증명한 query 꼬리 지역 변수. 보간은
   세그먼트 전체를 채울 때만 `{}`이고 아니면 `dynamic`과 마스킹한 `channelPrefix`다(`channel`은 null이라 URL 원문이 도구
   밖으로 나가지 않는다). host가 리터럴이면 `root`와 `authority`, host가 값이거나 base를 모르면 `base`다.
-- **래퍼**(`--wrappers`, isthmus `http-wrappers` v1): `"language": "python"` 항목. `owner`는 메서드·생성자(`name: "__init__"`,
+- **래퍼**(`--wrappers`, isthmus `http-wrappers` v1·v2, 최대 1 MiB): `"language": "python"` 항목. `owner`는 메서드·생성자(`name: "__init__"`,
   데이터 클래스 포함)면 pythograph 클래스 id(`api/client.py#Gateway`), 모듈 함수면 모듈 경로(`api/net.py`)다. `label`은 키워드
   인자, `index`는 위치 인자(수신자 제외)다. 모르는 필드·잘못된 항목은 64로 끝나고, 아무것도 맞지 않는 선언은
   `http-wrapper-unresolved:`로 낸다. 래퍼 `service`는 `--service` 대신 그 래퍼 사실에 싣는다. `--service`와 다르면 문서 수준
@@ -335,8 +335,9 @@ pythograph impact (reach와 같은 옵션)
 - **순회 문서**: `dispatch` 선언, root별 하한 `evidence`, `unresolvedCalls`, 다중 root 단일 패스(root별 오라클과 무작위 비교),
   `--max-depth`·`--max-reached` 잘림, `rootsTruncated`. 정점이 아닌 root는 `symbol` 없이 싣고 문서를 쓴 뒤 64로 끝난다.
   `revision`은 `--revision` 또는 작업 트리가 깨끗할 때의 git HEAD다. 저장소 git 설정을 따르지 않고는 깨끗한지 확인할
-  수 없는 작업 트리(서브모듈이 있는 트리, 확인에 쓰는 객체가 빠진 부분 clone, [보안](#보안))는 생략하고 스냅샷과 순회
-  문서에 `revision-unverified:` 한계를 단다. `graphRevision`은 그래프 내용 SHA-256이다.
+  수 없는 작업 트리(서브모듈이 있는 트리, 확인에 쓰는 객체가 빠진 부분 clone)와 HEAD가 분석한 소스가 아닐 수 있는
+  트리(assume-unchanged·skip-worktree 표시가 있는 인덱스, git이 추적하지 않는 분석 파이썬 파일·프로젝트 설정 파일, 다른 저장소로 풀리는
+  `.git`, [보안](#보안))는 생략하고 스냅샷과 순회 문서에 `revision-unverified:` 한계를 단다. `graphRevision`은 그래프 내용 SHA-256이다.
 
 ## 검증
 
@@ -391,7 +392,7 @@ route-decl·route-call 문서를 입력 오류로 거부한다. 그런 옛 판�
 ## 소스 읽기 상한
 
 파일은 최대 4 MiB와 초과 확인용 1바이트만 읽고, 메모리는 상한 전체를 미리 잡지 않고 실제 내용만큼만 잡습니다(파일
-크기, 파이프·텍스트 입력은 64 KiB 조각). `--wrappers`(상한 4 MiB)와 `--roots-from`(상한 16 MiB)도 같은 방식으로
+크기, 파이프·텍스트 입력은 64 KiB 조각). `--wrappers`(상한 1 MiB)와 `--roots-from`(상한 16 MiB, UTF-8 바이트 기준)도 같은 방식으로
 읽습니다. 디렉터리 열거는 최대 200,000개와 초과 확인용 항목 하나, 깊이는 64까지입니다. 상한을 넘는 디렉터리는
 파일시스템 열거 순서에 따른 임의의 일부 대신 전체를 제외하고, 앞서 완전히 순회한 디렉터리의 파일은 보존합니다. 읽지
 못한 디렉터리 항목 수는 routes·schema·graph 한계에 남기고,
@@ -546,7 +547,8 @@ Flask-SQLAlchemy 3 규칙은 길이와 관계없이 적용합니다.
 pythograph가 띄우는 외부 프로그램은 프로젝트 루트에서 실행하는 `git` 하나다. `--revision` 없이 `graph`·`reach`·`impact`를
 실행하고 프로젝트 루트에 `.git`이 있으면 `revision`을 읽으려고 `git config`·`git ls-files`·`git status`·`git rev-parse`를
 실행한다. `change-impact`는 비교할 소스를 캡처하려고 사용자가 준 `--base`·`--head`에 `git rev-parse`(`--end-of-options`
-포함)를, 커밋에는 `git ls-tree`와 `git cat-file --batch` 한 번을, 작업 트리에는
+포함)를, `--project`가 저장소 루트인지 확인하려고 `git rev-parse --show-toplevel`을, 커밋에는 `git ls-tree`와
+`git cat-file --batch` 한 번을, 작업 트리에는
 `git ls-files --cached --others --exclude-standard`와 `git rev-parse --show-object-format`을 실행하며, 각 명령 앞에 같은
 `git config` 조회를 한다. `PATH`의 절대 경로 항목에서 처음 찾은 `git`을 쓰고, 프로젝트 안이나 현재 디렉터리에 바로 있는 것은 건너뛴다.
 압축본·사본과 함께 온 `.git` 디렉터리는 git이 작업 트리를 읽으며 실행할 명령을 정할 수 있다(git(1)의 "SECURITY").
@@ -565,6 +567,9 @@ pythograph는 이 git 호출이 그런 명령에 닿는 것으로 아는 경로�
   끈다. pythograph는 `git diff`·`git log`를 실행하지 않는다.
 - 서브모듈 안에서는 git을 띄우지 않는다. `git status`는 `--ignore-submodules=all`로 돌고, 인덱스에 서브모듈이 있으면 아예
   실행하지 않는다.
+- git이 전송을 시작하거나 대체 객체를 따르지 못하게 한다. 모든 호출에 `GIT_ALLOW_PROTOCOL=""`·`-c protocol.allow=never`·
+  `GIT_NO_REPLACE_OBJECTS=1`을 준다(`refs/replace/` 항목이 git이 보고하는 커밋·파일 내용을 바꿔치기하지 못한다).
+- `revision`을 읽는 동안 git 명령 하나의 출력을 64 MiB까지만 읽고, 넘으면 git을 멈춘다.
 - 이 설정을 모으지 못하거나 드라이버 이름에 `=`·제어 문자·UTF-8이 아닌 바이트가 있으면(git의 `-c`는 첫 `=`에서
   나누므로 그런 드라이버는 덮을 수 없다) 다른 git 명령을 실행하지 않는다.
 
@@ -579,6 +584,13 @@ pythograph는 이 git 호출이 그런 명령에 닿는 것으로 아는 경로�
 - 부분 clone은 이미 있는 객체로만 읽는다. 작업 트리를 확인하는 데 빠진 객체가 필요하거나 git이 2.45보다 오래되면
   `revision`을 싣지 않고 같은 `revision-unverified:` 한계로 이유를 단다. 확인에 쓰는 객체를 모두 가진 부분 clone은 git 2.45
   이상에서 `revision`을 그대로 싣는다.
+- HEAD가 분석한 소스가 아닐 수 있으면 `revision`을 자동으로 싣지 않고 `revision-unverified:` 한계로 이유를 단다. git이 찾은
+  저장소 루트가 프로젝트 디렉터리가 아닌 경우(빈·깨진 `.git`이면 git이 부모 저장소로 올라간다), 인덱스 항목에
+  assume-unchanged·skip-worktree 표시가 있는 경우(`git status`가 그 파일의 변경을 보고하지 않는다. sparse checkout은
+  `revision`을 자동으로 싣지 않는다), 분석한 파이썬 파일이나 프로젝트 설정 파일(`pyproject.toml`·`setup.cfg`·`setup.py`, 대소문자 무관)을 git이 추적하지 않는 경우(`.gitignore`가 가린 파일 등),
+  추적하지 않는 `pyvenv.cfg`가 추적하는 파이썬 파일을 분석에서 뺀 경우(커밋된 `build/__init__.py` 옆의 무시된 `build/pyvenv.cfg`.
+  표식은 디스크의 실제 철자로 대조하므로 대소문자를 가리지 않는 파일 시스템에서 추적하는 `build/PYVENV.CFG`는 그대로 HEAD다),
+  git 명령이 64 MiB 넘게 쓴 경우다. `change-impact`는 저장소 루트가 아닌 `--project`를 거부한다.
 - 나머지 git 설정은 여전히 git이 무엇을 보고할지를 정하고(예: `core.worktree`), 위에서 막은 경로 밖의 설정은 그대로 믿는다.
   그래서 자동 `revision`은 `.git` 디렉터리만큼만 믿을 수 있다. `.git`을 신뢰하지 않는 트리라면 `--revision <id>`를 준다.
   그러면 git을 전혀 실행하지 않는다.

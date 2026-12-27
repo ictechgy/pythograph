@@ -79,11 +79,12 @@ class DrfRouterBuilder(RouterBuilder):
         entries: list[Entry] = []
         for prefix, module, viewset, location in router.registrations:
             entries.extend(self._registration(router, prefix, module, viewset, location, conditional))
-        if router.kind == "default":
+        if router.kind == "default" and router.include_root_view:
             binding = DrfBinding(router.location.path, None, (("get", "get"),), API_ROOT_VIEW)
             entries.append(
                 Endpoint(Piece("route", "", True), router.location.path, None, router.location, conditional, binding)
             )
+        if router.kind == "default" and router.include_format_suffixes:
             entries = self._apply_suffix(entries, None)
         return entries
 
@@ -291,33 +292,69 @@ class DrfRouterBuilder(RouterBuilder):
         return text
 
     def _apply_suffix(
-        self, entries: list[Entry], allowed: list[str] | None, suffix_required: bool = False
+        self,
+        entries: list[Entry],
+        allowed: list[str] | None,
+        suffix_required: bool = False,
+        memo: dict[int, tuple[Entry, tuple[Entry, ...]]] | None = None,
     ) -> list[Entry]:
         """`apply_suffix_patterns`: 각 endpoint 뒤에 형식 접미사 변형을 더한다(include는 안쪽에 적용).
+
+        풀지 못한 등록(불투명 항목)만 든 include는 prefix를 떼고 불투명 항목을 부모 자리에 둔다.
+
+        같은 항목 객체는 한 번만 변환하고 결과를 함께 쓴다(`memo`). 같은 모듈을 여러 번 include한 트리(다이아몬드)를
+        include마다 다시 복제하면 변환이 깊이의 지수 시간이고, 복제본은 정체가 달라 펼침 예산의 "전에 편 목록"
+        판정도 빠져나간다.
 
         Args:
             entries: 패턴 목록.
             allowed: 허용 접미사 목록(None이면 `[a-z0-9]+`).
             suffix_required: 원본을 빼고 접미사 변형만 남길지.
+            memo: 항목 정체(`id`) → (항목, 변환 결과). 호출 하나 안에서 재귀가 함께 쓴다(항목을 함께 쥐어 `id`가
+                다시 쓰이지 않게 한다).
 
         Returns:
             변환한 목록.
         """
-        regex_suffix, converter = self._suffix_forms(allowed)
+        memo = {} if memo is None else memo
         result: list[Entry] = []
         for entry in entries:
-            if isinstance(entry, Include):
-                result.append(
-                    replace(entry, children=tuple(self._apply_suffix(list(entry.children), allowed, suffix_required)))
-                )
-                continue
-            if not isinstance(entry, Endpoint):
-                result.append(entry)
-                continue
-            if not suffix_required:
-                result.append(entry)
-            result.append(_suffixed(entry, regex_suffix, converter))
+            known = memo.get(id(entry))
+            if known is None:
+                known = memo[id(entry)] = (entry, tuple(self._suffixed_entry(entry, allowed, suffix_required, memo)))
+            result.extend(known[1])
         return result
+
+    def _suffixed_entry(
+        self,
+        entry: Entry,
+        allowed: list[str] | None,
+        suffix_required: bool,
+        memo: dict[int, tuple[Entry, tuple[Entry, ...]]],
+    ) -> list[Entry]:
+        """항목 하나에 형식 접미사 변환을 적용한다(`_apply_suffix`의 한 걸음).
+
+        Args:
+            entry: 패턴 항목.
+            allowed: 허용 접미사 목록.
+            suffix_required: 원본을 빼고 접미사 변형만 남길지.
+            memo: 변환 결과 기억(`_apply_suffix`).
+
+        Returns:
+            그 항목 자리에 들어갈 항목들.
+        """
+        if isinstance(entry, Include) and all(isinstance(child, Opaque) for child in entry.children):
+            # 풀지 못한 등록을 prefix 아래에 둔 항목이다. 형식 접미사 변형(`/notes.json`)은 그 prefix 세그먼트
+            # (`/notes/`) 밖이므로 범위를 부모 경로로 넓힌다(좁은 범위는 정상 요청을 공백 밖에 둔다).
+            return [replace(child, conditional=child.conditional or entry.conditional) for child in entry.children]
+        if isinstance(entry, Include):
+            children = self._apply_suffix(list(entry.children), allowed, suffix_required, memo)
+            return [replace(entry, children=tuple(children), source=None)]
+        if not isinstance(entry, Endpoint):
+            return [entry]
+        regex_suffix, converter = self._suffix_forms(allowed)
+        suffixed = _suffixed(entry, regex_suffix, converter)
+        return [suffixed] if suffix_required else [entry, suffixed]
 
     def _suffix_forms(self, allowed: list[str] | None) -> tuple[str, str]:
         """정규식 접미사와 경로 모드 변환기 이름을 만들고 변환기를 등록부에 더한다.

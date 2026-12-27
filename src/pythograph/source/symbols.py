@@ -25,6 +25,7 @@ import ast
 from dataclasses import dataclass, field
 
 from pythograph.source.bindings import ModuleBindings, module_bindings
+from pythograph.source.lexical import LexicalIndex
 from pythograph.source.project import Project, SourceModule
 
 #: 이름 해석에서 따라가는 최대 import 홉 수다(순환 방지).
@@ -152,6 +153,31 @@ class ModuleIndex:
     parents: dict[ast.AST, ast.AST] = field(default_factory=dict)
     _bindings: ModuleBindings | None = field(default=None, init=False, repr=False)
     _namespace: bool | None = field(default=None, init=False, repr=False)
+    _lexical: LexicalIndex | None = field(default=None, init=False, repr=False)
+
+    def lexical(self) -> LexicalIndex:
+        """어휘 범위 색인을 처음 쓸 때 만든다(캐시). 함수·클래스·람다·컴프리헨션 안 이름이 모듈 전역인지 판정한다.
+
+        Returns:
+            색인.
+        """
+        if self._lexical is None:
+            self._lexical = LexicalIndex(self.module.tree)
+        return self._lexical
+
+    def shadowed(self, node: ast.expr) -> bool:
+        """식의 뿌리 이름(`a.b[c]`의 `a`)이 모듈 전역이 아닌 지역 묶음을 읽는지 본다.
+
+        Args:
+            node: 이 모듈의 식.
+
+        Returns:
+            함수·클래스·람다·컴프리헨션이 묶은 이름이면 True.
+        """
+        root = node
+        while isinstance(root, (ast.Attribute, ast.Subscript)):
+            root = root.value
+        return isinstance(root, ast.Name) and self.lexical().owner(root) is not None
 
     def bindings(self) -> ModuleBindings:
         """모듈 수준 묶음 요약을 처음 쓸 때 만든다(캐시). 상수를 증명하지 않는 명령(graph)은 만들지 않는다.

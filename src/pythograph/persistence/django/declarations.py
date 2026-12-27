@@ -49,10 +49,7 @@ class DjangoDeclarations:
         location = fact_location(self.scopes, node)
         relation = self.catalog.relation(model.concrete)
         if relation is None:
-            self.extraction.add_dynamic(
-                model.name, location, symbol,
-                "{count} Django model tables depend on an unresolved app label or database backend",
-            )  # fmt: skip
+            self.extraction.add_dynamic(model.name, location, symbol, self.catalog.unnamed_reason(model.key))
             return
         self.extraction.add_relation(relation, location, symbol)
         if model.proxy:

@@ -41,7 +41,12 @@ APP = "def handler():\n    return 1\n"
 OBJECT_ID = "0123456789abcdef0123456789abcdef01234567"
 
 #: 모든 git 호출 맨 앞에 붙는 공통 설정이다.
-BASE_CONFIG = ["core.fsmonitor=false", "core.untrackedCache=false", "log.showSignature=false"]
+BASE_CONFIG = [
+    "core.fsmonitor=false",
+    "core.untrackedCache=false",
+    "log.showSignature=false",
+    "protocol.allow=never",
+]
 
 #: 드라이버 이름과 promisor 키를 모으는 설정 조회 인자다.
 SETTINGS_QUERY = [
@@ -540,6 +545,9 @@ class FakeGit:
         self.calls.append(arguments)
         self.environments.append(keywords.get("env"))
         code, stdout = self.answers[subcommand(arguments)]
+        if "--show-toplevel" in arguments and code == 0 and stdout.count(b"\n") == 1:
+            # HEAD와 함께 묻는 저장소 루트 줄이다. 답에 루트 줄이 없으면 작업 디렉터리(프로젝트)를 루트로 답한다.
+            stdout = os.fsencode(str(keywords["cwd"])) + b"\n" + stdout
         return subprocess.CompletedProcess(arguments, code, stdout=stdout, stderr=b"")
 
     def subcommands(self) -> list[str]:

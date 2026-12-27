@@ -11,7 +11,6 @@ import re
 import sys
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import TextIO
 
 from pythograph import __version__
@@ -27,7 +26,7 @@ from pythograph.graph.document import (
     encode_snapshot,
 )
 from pythograph.graph.model import DISPATCH_MODES, CallGraph
-from pythograph.graph.revision import GitRevision, read_git_revision
+from pythograph.graph.revision import ANALYZED_METADATA, GitRevision, read_git_revision
 from pythograph.graph.roots import RootsError, collect_roots
 from pythograph.graph.traversal import (
     MAX_REACHED,
@@ -228,8 +227,8 @@ def run_graph(arguments: list[str]) -> str:
     line = parse_command_line(arguments, _GRAPH_VALUES, GRAPH_USAGE, positional=False)
     if "--help" in line.flags:
         return GRAPH_USAGE
-    root, header = _common(line, GRAPH_USAGE)
-    graph = build_graph(Project.open(root), "--include-tests" in line.flags)
+    project, header = _common(line, GRAPH_USAGE)
+    graph = build_graph(project, "--include-tests" in line.flags)
     try:
         return encode_snapshot(build_graph_document(header, graph))
     except DocumentEncodingError as error:
@@ -272,8 +271,8 @@ def run_traversal(arguments: list[str], direction: str, stdin: TextIO | None = N
         requested = collect_roots(line.positional, line.values.get("--roots-from"), stdin or sys.stdin)
     except RootsError as error:
         raise UsageError(str(error)) from error
-    root, header = _common(line, usage)
-    graph = build_graph(Project.open(root), "--include-tests" in line.flags)
+    project, header = _common(line, usage)
+    graph = build_graph(project, "--include-tests" in line.flags)
     request = TraversalRequest(requested, direction, max_depth, max_reached, dispatch)
     document, missing = traversal_document(graph, header, request)
     text = _encode(document)
@@ -345,7 +344,7 @@ def _bounded(value: str | None, limit: int, name: str) -> int:
     return int(value)
 
 
-def _common(line: CommandLine, usage: str) -> tuple[Path, GraphHeader]:
+def _common(line: CommandLine, usage: str) -> tuple[Project, GraphHeader]:
     """공통 인자(project·format·revision·generated-at)를 검증하고 머리 필드를 만든다.
 
     Args:
@@ -353,7 +352,7 @@ def _common(line: CommandLine, usage: str) -> tuple[Path, GraphHeader]:
         usage: 사용법.
 
     Returns:
-        (프로젝트 realpath, 머리 필드).
+        (연 프로젝트, 머리 필드).
 
     Raises:
         UsageError: 사용법 오류.
@@ -368,7 +367,14 @@ def _common(line: CommandLine, usage: str) -> tuple[Path, GraphHeader]:
         raise UsageError(f"--revision must be 1-{MAX_REVISION_LENGTH} characters without control characters.")
     generated_at = parse_timestamp(line.values.get("--generated-at"))
     root = resolve_project(project_argument)
-    reading = GitRevision(revision) if revision is not None else read_git_revision(root)
+    project = Project.open(root)
+    # 분석한 파일 목록을 함께 넘긴다. 인덱스에 없는 분석 파일(무시된 생성 파일·설정)이 있으면 HEAD는 분석한 입력이
+    # 아니다. 그래프는 루트의 설정 파일도 읽으므로(라이브러리 판정) 파이썬 소스와 함께 확인한다. 설정 파일은 인덱스와
+    # 같은 실제 철자로 넘기고, 순회에서 디렉터리를 뺀 가상 환경 표식도 함께 대조한다.
+    metadata = (actual for _, actual in project.root_spellings(ANALYZED_METADATA))
+    analyzed = list(dict.fromkeys([*project.python_files(), *metadata]))
+    markers = [project.environment_markers[directory] for directory in sorted(project.environment_markers)]
+    reading = GitRevision(revision) if revision is not None else read_git_revision(root, analyzed, markers)
     header = GraphHeader(
         tool_version=__version__,
         generated_at=generated_at or datetime.now(timezone.utc),
@@ -376,7 +382,7 @@ def _common(line: CommandLine, usage: str) -> tuple[Path, GraphHeader]:
         revision=reading.revision,
         revision_limitation=reading.limitation,
     )
-    return root, header
+    return project, header
 
 
 def _encode(document: dict[str, object]) -> str:

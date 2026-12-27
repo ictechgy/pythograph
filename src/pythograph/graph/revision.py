@@ -29,21 +29,34 @@ git 실행 파일은 PATH의 절대 경로 항목에서만 찾아 그 절대 경
 정규화되던 파일은 stat 캐시가 낡으면 바뀐 것으로 보여 revision을 싣지 않는다(fail-safe). 나머지 설정(`core.worktree`
 등)은 git이 무엇을 보고할지를 정하고 위에서 닫은 경로 밖의 설정은 여전히 믿으므로, revision은 `.git`만큼만 믿을 수
 있다.
+
+HEAD가 분석한 소스를 가리키지 않을 수 있는 네 경우도 revision을 싣지 않고 `revision-unverified:`로 알린다.
+- git이 찾은 저장소 루트(`rev-parse --show-toplevel`)가 프로젝트 루트가 아니다(빈·깨진 `.git` 아래에서 git이 부모
+  저장소를 찾아 올라간 경우). 부모 저장소의 HEAD는 이 프로젝트의 revision이 아니다.
+- 인덱스 항목에 assume-unchanged·skip-worktree 표시가 있다. status는 그런 파일의 변경을 보고하지 않는다.
+- 분석한 파이썬 파일 가운데 인덱스에 없는 것이 있다(`.gitignore`가 가린 생성 파일). status는 무시된 파일을 보고하지
+  않는다.
+- git 출력이 조회 예산(`MAX_REVISION_OUTPUT_BYTES`)을 넘었다. 인덱스 목록을 통째로 메모리에 담지 않는다.
+`GIT_NO_REPLACE_OBJECTS=1`로 대체 참조(`git replace`)를 따르지 않고, `protocol.allow=never`·`GIT_ALLOW_PROTOCOL=""`로
+어떤 전송도 시작하지 못하게 한다.
 """
 
 from __future__ import annotations
 
 import os
 import re
+import selectors
 import stat
 import subprocess
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
 from pythograph.source.cancel import WAIT_SLICE_SECONDS, Completion, forget_finished_thread, raise_if_cancelled
+from pythograph.source.project import ENVIRONMENT_MARKER, EnvironmentMarker
 from pythograph.source.text import FORBIDDEN_CHARACTERS
 
 #: git 명령 시간 제한(초)이다.
@@ -53,12 +66,38 @@ GIT_TIMEOUT_SECONDS = 60
 #: 그만두면 자식을 죽이고 거둔다(`source.syntax.run_on_parse_stack`).
 _WAIT_SLICE_SECONDS = WAIT_SLICE_SECONDS
 
+#: revision 조회의 git 호출 하나가 낼 수 있는 stdout·stderr 합산 바이트 상한이다. 넘으면 읽기를 멈추고 revision을
+#: 싣지 않는다. 항목당 100바이트 안팎인 `ls-files --stage` 목록으로 수십만 파일까지 받는다. 상한이 없으면 접두사를
+#: 압축한 작은 인덱스 하나가 기가바이트 단위의 목록으로 풀려 메모리를 다 쓴다.
+MAX_REVISION_OUTPUT_BYTES = 64 * 1024 * 1024
+
 #: 커밋 id 형식(SHA-1 40자, SHA-256 64자)이다.
 _OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 #: 모든 git 호출(드라이버 조회 포함)에 붙이는 설정이다. fsmonitor 훅과 untracked cache 기록을 끄고(isthmus capture와
 #: 같은 설정), log 계열이 서명을 확인하려고 gpg를 실행하지 않게 한다(분석 대상 설정의 명령을 막는 계열 공통 설정).
-_GIT_CONFIG = ("-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "log.showSignature=false")
+#: `protocol.allow=never`는 어떤 전송(fetch·clone·서브모듈 갱신)도 시작하지 못하게 한다(읽기 전용 조회에는 필요 없다).
+_GIT_CONFIG = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    "log.showSignature=false",
+    "-c",
+    "protocol.allow=never",
+)
+
+#: 모든 git 호출에 주는 환경이다. 선택 잠금·프롬프트·지연 fetch를 끄고, 대체 참조(`git replace`)를 따르지 않으며
+#: (같은 커밋 id가 다른 내용을 가리키지 않게), 전송 프로토콜 허용 목록을 비운다.
+_GIT_ENVIRONMENT = {
+    "GIT_OPTIONAL_LOCKS": "0",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_ALLOW_PROTOCOL": "",
+    "LC_ALL": "C",
+}
 
 #: 분석용 git 호출마다 먼저 모으는 설정 키다. git이 작업 트리 파일을 읽고 쓸 때 실행하는 filter 드라이버 명령 키와,
 #: promisor 원격(부분 clone)을 만드는 키다. 섹션·변수 이름은 소문자로 맞춘 키에 대어 본다.
@@ -101,6 +140,21 @@ LAZY_FETCH_LIMITATION = (
 )
 
 
+#: git이 찾은 저장소 루트가 프로젝트 루트가 아닐 때의 한계 문구다.
+FOREIGN_ROOT_LIMITATION = (
+    "revision-unverified: git resolved a repository whose work tree root is not the project directory (the "
+    "project's .git is empty or broken, so git used an enclosing repository), and that repository's HEAD does not "
+    "identify the analyzed source; pass --revision to record the analyzed revision"
+)
+
+#: git 출력이 조회 예산을 넘었을 때의 한계 문구다.
+OUTPUT_BUDGET_LIMITATION = (
+    f"revision-unverified: a git command wrote more than {MAX_REVISION_OUTPUT_BYTES // (1024 * 1024)} MiB while "
+    "pythograph checked the work tree (a very large index listing), so pythograph stopped reading it and cannot "
+    "tell whether the analyzed source is HEAD; pass --revision to record the analyzed revision"
+)
+
+
 @dataclass(frozen=True)
 class GitRevision:
     """revision 판독 결과.
@@ -136,6 +190,40 @@ class _LazyFetchRefusedError(Exception):
     """promisor 원격이 있는 저장소에서 지연 fetch를 끈 git 명령이 실패했다(git 명령을 더 실행하지 않는다)."""
 
 
+class _OutputBudgetError(Exception):
+    """revision 조회의 git 출력이 `MAX_REVISION_OUTPUT_BYTES`를 넘었다(읽기를 멈추고 자식을 거둔다)."""
+
+
+class _ForeignRootError(Exception):
+    """git이 찾은 저장소 루트가 프로젝트 루트가 아니다(그 저장소의 HEAD는 이 프로젝트의 revision이 아니다)."""
+
+
+#: 그래프가 프로젝트 루트에서 정해진 이름으로 읽는 설정 파일 이름이다. 라이브러리 판정(`graph.exposure`: `setup.py`,
+#: `setup.cfg`, `pyproject.toml`의 `[project]`·`[tool.poetry]`)과 `requires-python` 진단이 읽으므로, 이 파일이
+#: 추적되지 않으면(`.gitignore`가 가린 설정) 그래프가 달라져도 HEAD는 같다. 대소문자만 다른 철자(`PYPROJECT.TOML`)도
+#: 같은 설정으로 읽으므로 호출하는 쪽이 실제 철자(`Project.root_spellings`)를 넘긴다.
+ANALYZED_METADATA = ("pyproject.toml", "setup.cfg", "setup.py")
+
+#: 인덱스 경로(바이트)의 파일 이름을 소문자로 바꿔 비교하는 이름이다(`ANALYZED_METADATA`와 표식).
+_METADATA_NAMES = frozenset(name.encode("ascii") for name in (*ANALYZED_METADATA, ENVIRONMENT_MARKER))
+
+
+@dataclass(frozen=True)
+class _IndexSummary:
+    """`git ls-files --stage -v -z` 목록에서 revision 판정에 쓰는 것만 추린 요약.
+
+    Attributes:
+        gitlinks: 서브모듈(gitlink, mode 160000) 경로 수.
+        flagged: assume-unchanged·skip-worktree 표시가 있는 항목 수.
+        tracked: 추적하는 분석 대상 경로(`.py`, 그리고 대소문자를 접어 `ANALYZED_METADATA`·`ENVIRONMENT_MARKER` 이름인
+            파일. 프로젝트 상대, `/` 구분, 인덱스의 실제 철자).
+    """
+
+    gitlinks: int
+    flagged: int
+    tracked: frozenset[str]
+
+
 def git_revision(project: Path) -> str | None:
     """작업 트리가 깨끗하면 HEAD 커밋 id를 돌려준다(`read_git_revision`의 revision만).
 
@@ -148,11 +236,17 @@ def git_revision(project: Path) -> str | None:
     return read_git_revision(project).revision
 
 
-def read_git_revision(project: Path) -> GitRevision:
+def read_git_revision(
+    project: Path, analyzed: Iterable[str] = (), markers: Iterable[EnvironmentMarker] = ()
+) -> GitRevision:
     """작업 트리가 깨끗하면 HEAD 커밋 id를, 일부러 확인하지 않았으면 그 이유를 돌려준다.
 
     Args:
         project: 프로젝트 realpath.
+        analyzed: 분석한 파일(파이썬 소스와 `ANALYZED_METADATA` 설정 파일)의 프로젝트 상대 경로. 인덱스에 없는
+            파일이 있으면(무시된 생성 파일·설정) HEAD는 분석한 입력이 아니다.
+        markers: 순회가 디렉터리에 들어가지 않게 한 가상 환경 표식 파일(`Project.environment_markers`의 값, 실제
+            철자). 표식은 추적하지 않는데 그 아래 파이썬 파일은 추적하면, HEAD를 펼친 곳의 그래프는 그 파일을 읽는다.
 
     Returns:
         판독 결과. 저장소가 아니거나 믿을 수 있는 git이 없거나 더럽거나 읽지 못하면 revision이 None이다.
@@ -163,23 +257,35 @@ def read_git_revision(project: Path) -> GitRevision:
     if executable is None:
         return GitRevision(None)
     try:
-        return _clean_head(executable, project)
+        return _clean_head(executable, project, analyzed, markers)
     except _UnneutralizableDriverError:
         return GitRevision(None, FILTER_DRIVER_LIMITATION)
     except _LazyFetchRefusedError:
         return GitRevision(None, LAZY_FETCH_LIMITATION)
+    except _OutputBudgetError:
+        return GitRevision(None, OUTPUT_BUDGET_LIMITATION)
+    except _ForeignRootError:
+        return GitRevision(None, FOREIGN_ROOT_LIMITATION)
 
 
-def _clean_head(executable: str, project: Path) -> GitRevision:
-    """서브모듈이 없으면 작업 트리가 깨끗할 때의 HEAD를 읽는다.
+def _clean_head(
+    executable: str, project: Path, analyzed: Iterable[str] = (), markers: Iterable[EnvironmentMarker] = ()
+) -> GitRevision:
+    """서브모듈·숨김 표시·추적하지 않는 분석 파일이 없으면 작업 트리가 깨끗할 때의 HEAD를 읽는다.
 
     서브모듈이 있으면 status를 실행하지 않는다. 그 작업 트리를 보려면 git이 서브모듈 저장소 자신의 설정(filter 등)을
     따라야 하는데, 그 설정은 상위 저장소의 드라이버 조회에 보이지 않아 덮을 수 없다. 서브모듈을 건너뛴 status는
     서브모듈 안의 변경을 못 본 채 깨끗하다고 주장하므로 쓰지 않는다(pythograph는 서브모듈 디렉터리도 분석한다).
 
+    status가 깨끗해도 HEAD가 분석한 소스가 아닌 두 경우를 인덱스 목록으로 가린다. assume-unchanged·skip-worktree
+    표시가 있는 파일은 고쳐도 status에 나오지 않고, `.gitignore`가 가린 파이썬 파일은 분석은 되지만 커밋에 없다.
+    `.gitignore`가 가린 가상 환경 표식은 반대로, 커밋에 있는 파이썬 파일을 분석에서 뺀다(`_hiding_markers`).
+
     Args:
         executable: git 절대 경로.
         project: 프로젝트 realpath.
+        analyzed: 분석한 파이썬 파일의 프로젝트 상대 경로.
+        markers: 순회가 디렉터리에 들어가지 않게 한 가상 환경 표식 파일(실제 철자).
 
     Returns:
         판독 결과.
@@ -187,18 +293,63 @@ def _clean_head(executable: str, project: Path) -> GitRevision:
     Raises:
         _UnneutralizableDriverError: 덮을 수 없는 드라이버 이름이 있다.
         _LazyFetchRefusedError: 부분 clone에서 지연 fetch를 끈 git 명령이 실패했다.
+        _OutputBudgetError: git 출력이 조회 예산을 넘었다.
+        _ForeignRootError: git이 찾은 저장소 루트가 프로젝트 루트가 아니다.
     """
-    index = _git(executable, project, "ls-files", "--stage", "-z")
+    index = _git(executable, project, "ls-files", "--stage", "-v", "-z")
     if index is None:
         return GitRevision(None)
-    submodules = _count_gitlinks(index)
-    if submodules:
-        return GitRevision(None, _submodule_limitation(submodules))
-    return GitRevision(_head_if_clean(executable, project))
+    summary = _scan_index(index)
+    del index
+    if summary.gitlinks:
+        return GitRevision(None, _submodule_limitation(summary.gitlinks))
+    if summary.flagged:
+        return GitRevision(None, _flagged_limitation(summary.flagged))
+    head = _head_if_clean(executable, project)
+    if head is None:
+        return GitRevision(None)
+    untracked = sum(1 for path in analyzed if path not in summary.tracked) + _hiding_markers(markers, summary.tracked)
+    if untracked:
+        return GitRevision(None, _untracked_limitation(untracked))
+    return GitRevision(head)
+
+
+def _hiding_markers(markers: Iterable[EnvironmentMarker], tracked: frozenset[str]) -> int:
+    """추적하지 않는 가상 환경 표식이 추적하는 파이썬 파일을 분석에서 뺀 디렉터리 수를 센다.
+
+    `build/__init__.py`·`build/defs.py`는 커밋에 있는데 `build/pyvenv.cfg`만 `.gitignore`가 가리면, 작업 트리의
+    그래프는 `build`를 가상 환경으로 보고 건너뛰지만 HEAD를 펼친 곳의 그래프는 그 패키지를 읽는다. status는 무시된
+    파일을 보고하지 않으므로 인덱스와 직접 대조한다. 추적하는 파이썬 파일이 그 아래에 없는 보통의 가상 환경은 HEAD에도
+    없는 디렉터리라 세지 않는다.
+
+    표식은 디렉터리 목록에서 본 실제 철자로 대조한다. 대소문자를 가리지 않는 파일 시스템에서 추적하는
+    `build/PYVENV.CFG`는 `build/pyvenv.cfg`로도 열리지만 인덱스에는 실제 철자로 있다. 그런 디렉터리에서는 인덱스의
+    철자가 디스크와 대소문자만 달라도 Git이 같은 파일로 본다(status가 깨끗하다).
+
+    Args:
+        markers: 순회가 디렉터리에 들어가지 않게 한 표식 파일(실제 철자).
+        tracked: 추적하는 분석 대상 경로(`_IndexSummary.tracked`).
+
+    Returns:
+        그런 디렉터리 수(표식 파일 하나가 인덱스에 없는 분석 입력 하나다).
+    """
+    folded = {path.lower() for path in tracked if path.rpartition("/")[2].lower() == ENVIRONMENT_MARKER}
+    hiding = [
+        marker.path.rpartition("/")[0] + "/"
+        for marker in markers
+        if marker.path not in tracked and not (marker.folds_case and marker.path.lower() in folded)
+    ]
+    if not hiding:
+        return 0
+    covered = {prefix for path in tracked if path.endswith(".py") for prefix in hiding if path.startswith(prefix)}
+    return len(covered)
 
 
 def _head_if_clean(executable: str, project: Path) -> str | None:
     """작업 트리가 깨끗하면(서브모듈은 보지 않는다) HEAD 커밋 id를 읽는다.
+
+    HEAD와 함께 git이 찾은 저장소 루트를 읽어 프로젝트 루트인지 확인한다. `.git`이 비었거나 깨졌으면 git은 부모
+    디렉터리의 저장소를 찾아 올라가므로, 프로젝트와 무관한 커밋을 revision으로 싣지 않게 한다.
 
     Args:
         executable: git 절대 경로.
@@ -210,30 +361,113 @@ def _head_if_clean(executable: str, project: Path) -> str | None:
     Raises:
         _UnneutralizableDriverError: 덮을 수 없는 드라이버 이름이 있다.
         _LazyFetchRefusedError: 부분 clone에서 지연 fetch를 끈 git 명령이 실패했다.
+        _OutputBudgetError: git 출력이 조회 예산을 넘었다.
+        _ForeignRootError: git이 찾은 저장소 루트가 프로젝트 루트가 아니다.
     """
     status = _git(
         executable, project, "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=all"
     )
     if status is None or status.strip():
         return None
-    head = _git(executable, project, "rev-parse", "--verify", "HEAD")
-    text = "" if head is None else head.decode("ascii", "replace").strip()
-    return text if _OBJECT_ID.fullmatch(text) else None
+    head = _git(executable, project, "rev-parse", "--show-toplevel", "--verify", "HEAD")
+    if head is None or not head.endswith(b"\n"):
+        return None
+    toplevel, separator, commit = head[:-1].rpartition(b"\n")
+    text = commit.decode("ascii", "replace")
+    if not separator or not _OBJECT_ID.fullmatch(text):
+        return None
+    if not is_project_root(toplevel, project):
+        raise _ForeignRootError
+    return text
 
 
-def _count_gitlinks(index: bytes) -> int:
-    """`git ls-files --stage -z` 출력에서 서브모듈(gitlink, mode 160000) 경로 수를 센다.
+def is_project_root(toplevel: bytes, project: Path) -> bool:
+    """git이 보고한 저장소 루트(`rev-parse --show-toplevel`)가 프로젝트 디렉터리인지 본다.
 
-    항목은 `<mode> <object> <stage>\\t<경로>\\0`이다. 충돌 중인 gitlink는 stage마다 한 항목씩 나오므로 경로로 센다.
+    문자열이 아니라 파일 신원으로 견준다(`os.path.samefile`). git은 링크를 푼 경로를, Windows에서는 `/` 구분 경로를
+    돌려주므로 철자가 달라도 같은 디렉터리일 수 있다. 확인하지 못하면 아니라고 본다(fail-closed).
+
+    Args:
+        toplevel: git이 보고한 경로 바이트(끝 줄바꿈 없음).
+        project: 프로젝트 realpath.
+
+    Returns:
+        같은 디렉터리면 True.
+    """
+    try:
+        return bool(toplevel) and os.path.samefile(os.fsdecode(toplevel), project)
+    except (OSError, ValueError):
+        return False
+
+
+def _scan_index(index: bytes) -> _IndexSummary:
+    """`git ls-files --stage -v -z` 출력을 항목 하나씩 훑어 요약한다(목록 전체를 조각 리스트로 펼치지 않는다).
+
+    항목은 `[<표시> ]<mode> <object> <stage>\\t<경로>\\0`이다. 표시(`-v`)는 소문자면 assume-unchanged, `S`면
+    skip-worktree다. 충돌 중인 gitlink는 stage마다 한 항목씩 나오므로 경로로 센다.
 
     Args:
         index: ls-files 출력.
 
     Returns:
-        gitlink 경로 수.
+        요약.
     """
-    entries = (entry.partition(b"\t") for entry in index.split(b"\0"))
-    return len({path for meta, tab, path in entries if tab and meta.split(b" ", 1)[0] == _GITLINK_MODE})
+    gitlinks: set[bytes] = set()
+    python: set[str] = set()
+    flagged = 0
+    start = 0
+    entries = 0
+    while start < len(index):
+        end = index.find(b"\0", start)
+        end = len(index) if end < 0 else end
+        meta, tab, path = index[start:end].partition(b"\t")
+        start = end + 1
+        if not tab:
+            continue
+        fields = meta.split(b" ")
+        tag = fields[0] if len(fields) == 4 else b"H"
+        if fields[-3:-2] == [_GITLINK_MODE]:
+            gitlinks.add(path)
+        if tag == b"S" or tag.islower():
+            flagged += 1
+        if path.endswith(b".py") or path.rpartition(b"/")[2].lower() in _METADATA_NAMES:
+            python.add(path.decode("utf-8", "surrogateescape"))
+        entries += 1
+        if not entries % 4096:
+            raise_if_cancelled()
+    return _IndexSummary(len(gitlinks), flagged, frozenset(python))
+
+
+def _flagged_limitation(count: int) -> str:
+    """assume-unchanged·skip-worktree 표시 때문에 revision을 싣지 않은 이유다.
+
+    Args:
+        count: 표시가 있는 인덱스 항목 수.
+
+    Returns:
+        한계 문구.
+    """
+    return (
+        f"revision-unverified: {count} index entries are marked assume-unchanged or skip-worktree, and git status "
+        "does not report changes to those files, so pythograph cannot tell whether the analyzed source is HEAD; "
+        "pass --revision to record the analyzed revision"
+    )
+
+
+def _untracked_limitation(count: int) -> str:
+    """분석한 파이썬 파일이 인덱스에 없어 revision을 싣지 않은 이유다.
+
+    Args:
+        count: 인덱스에 없는 분석 파일 수.
+
+    Returns:
+        한계 문구.
+    """
+    return (
+        f"revision-unverified: {count} analyzed files (Python sources or project configuration) are not tracked by "
+        "git (for example files hidden by .gitignore), so HEAD does not contain all of the analyzed input; pass "
+        "--revision to record the analyzed revision"
+    )
 
 
 def _submodule_limitation(count: int) -> str:
@@ -523,7 +757,7 @@ def _run_git(
         끝난 프로세스, git을 실행하지 못했거나 시간이 지나면 None.
     """
     environment = {key: value for key, value in os.environ.items() if key in ("PATH", "HOME", "SYSTEMROOT")}
-    environment.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1", "LC_ALL": "C"})
+    environment.update(_GIT_ENVIRONMENT)
     command = [executable, *_GIT_CONFIG, *arguments]
     if output_limit is None:
         return _run_git_process(command, project, environment)
@@ -533,14 +767,13 @@ def _run_git(
 def _run_git_process(
     command: list[str], project: Path, environment: dict[str, str]
 ) -> subprocess.CompletedProcess[bytes] | None:
-    """출력 상한 없이 git 프로세스 하나를 스레드 없이 실행한다(revision 조회).
+    """git 프로세스 하나를 출력 상한(`MAX_REVISION_OUTPUT_BYTES`) 안에서 실행한다(revision 조회).
 
-    0.3.1의 `subprocess.run`처럼 POSIX에서는 스레드를 만들지 않는다: `Popen.communicate`는 POSIX에서 선택기로 두
-    파이프를 함께 읽고, 시간 제한으로 TimeoutExpired가 나도 다시 부르면 읽은 출력을 잃지 않는다(`subprocess` 문서).
-    그래서 `_WAIT_SLICE_SECONDS`씩 나눠 부르고 조각마다 취소 표시를 본다(`_communicate_in_slices`). 읽기 스레드를 쓰면
-    스레드를 만들 수 없거나 주소 공간이 빠듯할 때(스레드마다 glibc 아레나) revision 조회가 내부 오류가 됐다(5차 리뷰
-    F1). Windows의 `communicate`는 0.3.1과 같이 읽기 스레드를 쓴다. 그만두거나 시간이 지나면 자식을 죽이고 거둔다(4차
-    리뷰 I-S3).
+    POSIX에서는 0.3.1의 `subprocess.run`처럼 스레드를 만들지 않는다: 선택기로 두 파이프를 함께 읽으며 읽은 합이 상한을
+    넘는 순간 멈춘다(`_read_in_slices`). 기다림은 `_WAIT_SLICE_SECONDS`씩 나누고 조각마다 취소 표시를 본다. 읽기
+    스레드를 쓰면 스레드를 만들 수 없거나 주소 공간이 빠듯할 때(스레드마다 glibc 아레나) revision 조회가 내부 오류가
+    됐다(5차 리뷰 F1). Windows는 파이프에 선택기를 쓸 수 없어 change 캡처와 같은 읽기 스레드(`_run_git_bounded`)로
+    같은 상한을 지킨다. 그만두거나 시간이 지나거나 상한을 넘으면 자식을 죽이고 거둔다(4차 리뷰 I-S3).
 
     Args:
         command: 실행할 인자.
@@ -552,7 +785,14 @@ def _run_git_process(
 
     Raises:
         KeyboardInterrupt: 명령을 그만두라고 했다(`raise_if_cancelled`).
+        _OutputBudgetError: 출력이 상한을 넘었다.
     """
+    if os.name == "nt":
+        overflow: list[bool] = []
+        bounded = _run_git_bounded(command, project, environment, MAX_REVISION_OUTPUT_BYTES, overflow=overflow)
+        if overflow:
+            raise _OutputBudgetError
+        return bounded
     try:
         process = subprocess.Popen(
             command,
@@ -564,43 +804,63 @@ def _run_git_process(
         )
     except (OSError, UnicodeError):
         return None
+    code: int | None = None
     try:
-        output = _communicate_in_slices(process, time.monotonic() + GIT_TIMEOUT_SECONDS)
-    except (OSError, subprocess.SubprocessError):
+        deadline = time.monotonic() + GIT_TIMEOUT_SECONDS
+        output = _read_in_slices(process, deadline, MAX_REVISION_OUTPUT_BYTES)
+        if output is not None:
+            code = _wait_process(process, deadline)
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
     finally:
         _reap_child(process)
         _close_pipes(process)
-    if output is None:
+    if output is None or code is None:
         return None
-    return subprocess.CompletedProcess(command, process.returncode, *output)
+    return subprocess.CompletedProcess(command, code, *output)
 
 
-def _communicate_in_slices(process: subprocess.Popen[bytes], deadline: float) -> tuple[bytes, bytes] | None:
-    """자식의 출력을 끝까지 읽고 끝나기를 기한까지 나눠 기다리며, 조각마다 취소 표시를 본다.
+def _read_in_slices(process: subprocess.Popen[bytes], deadline: float, limit: int) -> tuple[bytes, bytes] | None:
+    """자식의 두 파이프를 스레드 없이 끝까지 읽되 합산 바이트 상한과 기한을 지키고, 조각마다 취소 표시를 본다.
+
+    선택기로 읽을 수 있는 파이프만 `os.read`로 읽는다(POSIX). 한쪽만 기다리지 않으므로 다른 쪽 파이프가 차서 자식이
+    멈추는 교착이 없다. 상한을 넘는 청크는 보관하지 않고 바로 멈춘다.
 
     Args:
         process: 표준 출력·오류를 파이프로 연 자식.
         deadline: `time.monotonic` 기한.
+        limit: stdout·stderr 합산 바이트 상한.
 
     Returns:
         (표준 출력, 표준 오류), 기한이 지나면 None.
 
     Raises:
         KeyboardInterrupt: 명령을 그만두라고 했다(`raise_if_cancelled`).
+        _OutputBudgetError: 읽은 합이 상한을 넘었다.
     """
-    while True:
-        try:
-            stdout: bytes
-            stderr: bytes
-            timeout = min(_WAIT_SLICE_SECONDS, max(0.001, deadline - time.monotonic()))
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            raise_if_cancelled()
+    assert process.stdout is not None and process.stderr is not None
+    chunks: dict[int, list[bytes]] = {process.stdout.fileno(): [], process.stderr.fileno(): []}
+    used = 0
+    with selectors.DefaultSelector() as selector:
+        for descriptor in chunks:
+            selector.register(descriptor, selectors.EVENT_READ)
+        while selector.get_map():
+            ready = selector.select(min(_WAIT_SLICE_SECONDS, max(0.001, deadline - time.monotonic())))
+            if not ready:
+                raise_if_cancelled()
             if time.monotonic() >= deadline:
                 return None
-        else:
-            return stdout, stderr
+            for key, _ in ready:
+                data = os.read(key.fd, 65536)
+                if not data:
+                    selector.unregister(key.fd)
+                    continue
+                used += len(data)
+                if used > limit:
+                    raise _OutputBudgetError
+                chunks[key.fd].append(data)
+    stdout, stderr = (b"".join(pieces) for pieces in chunks.values())
+    return stdout, stderr
 
 
 def _close_pipes(process: subprocess.Popen[bytes]) -> None:
@@ -626,8 +886,11 @@ def _run_git_bounded(
     environment: dict[str, str],
     limit: int,
     input_data: bytes | None = None,
+    overflow: list[bool] | None = None,
 ) -> subprocess.CompletedProcess[bytes] | None:
     """작은 청크를 동시에 배수하며 출력 예산(`limit`)·시간을 지킨다. 직접 소유한 자식만 정리한다.
+
+    `overflow`를 주면 실패 원인이 예산 초과일 때 True를 하나 넣는다(다른 실패와 가려야 하는 호출자용).
 
     change 캡처의 git 호출이 이 함수를 지난다(revision 조회는 스레드 없는 `_run_git_process`). 기다림은
     `_WAIT_SLICE_SECONDS`씩 나누고 조각마다 취소 표시를 본다(`raise_if_cancelled`). 그만두거나 시간이 지나면 자식을
@@ -655,7 +918,7 @@ def _run_git_bounded(
             with stream:
                 while data := os.read(stream.fileno(), read_size):
                     with lock:
-                        if failed.is_set() or used + len(data) > limit:
+                        if failed.is_set() or _over_budget(used + len(data), limit, overflow):
                             failed.set()
                             drained.set()
                             return
@@ -709,6 +972,24 @@ def _run_git_bounded(
         return None
     finally:
         _reap(process, started, failed)
+
+
+def _over_budget(total: int, limit: int, overflow: list[bool] | None) -> bool:
+    """읽은 합이 예산을 넘는지 보고, 넘으면 호출자가 준 표시에 남긴다.
+
+    Args:
+        total: 이번 청크까지 읽은 합.
+        limit: 예산.
+        overflow: 초과를 알릴 목록(없으면 남기지 않는다).
+
+    Returns:
+        넘으면 True.
+    """
+    if total <= limit:
+        return False
+    if overflow is not None:
+        overflow.append(True)
+    return True
 
 
 def _reap(process: subprocess.Popen[bytes], readers: list[threading.Thread], failed: threading.Event) -> None:

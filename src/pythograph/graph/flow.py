@@ -358,7 +358,7 @@ class FlowAnalyzer:
         if isinstance(expr, ast.Constant):
             return EMPTY if expr.value is None else opened("not-instance")
         if isinstance(expr, ast.Name):
-            return self.name_flow(scope, expr.id, depth)
+            return self.name_flow(self.resolver.reading_scope(scope, expr), expr.id, depth)
         if isinstance(expr, ast.Attribute):
             return self._attribute_expr_flow(scope, expr, depth)
         if isinstance(expr, ast.Call):

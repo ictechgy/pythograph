@@ -1,8 +1,11 @@
-"""`http-wrappers` v1 선언 읽기와 래퍼 호출 인자 바인딩.
+"""`http-wrappers` 선언(v1·v2) 읽기와 래퍼 호출 인자 바인딩.
 
-정본은 isthmus `docs/HTTP-WRAPPERS.md`다. 선언 파일에는 여러 언어의 래퍼가 함께 있을 수 있고 pythograph는
-`"language": "python"` 항목만 적용한다. 다른 언어 항목도 스키마는 검사한다(모르는 필드는 선언 오류다 — 조용히 무시하면
-낡은 선언이 호출 0건을 내어 "호출 없음"으로 읽힌다).
+정본은 isthmus `docs/HTTP-WRAPPERS.md`다. 선언 파일에는 여러 언어(`swift`·`kotlin`·`dart`·`js`·`go`·`rust`·`python`)의
+래퍼가 함께 있을 수 있고 pythograph는 `"language": "python"` 항목만 적용한다. v2는 선택적 `pathSuffix`를 더한 판이다.
+다른 분석기와 같은 파일을 쓰도록 v2 파일과 다른 언어 항목의 `pathSuffix`는 받아들이되, 파이썬 항목의 `pathSuffix`는
+아직 구현하지 않았으므로 명시적으로 거부한다(`_check_path_suffix`). `version`은 정수 1·2만 받는다(`true`는 1이 아니다).
+다른 언어 항목도 스키마는 검사한다(모르는 필드는 선언 오류다 — 조용히 무시하면 낡은 선언이 호출 0건을 내어 "호출
+없음"으로 읽힌다).
 
 Python `owner` 규칙(pythograph id와 같은 모양):
 
@@ -28,8 +31,8 @@ from pythograph.exchange.methods import HTTP_METHODS
 from pythograph.source.inputs import open_input_file, read_bounded, regular_file_size
 from pythograph.source.text import FORBIDDEN_CHARACTERS
 
-#: 선언 파일 최대 크기(바이트)다.
-MAX_WRAPPERS_BYTES = 4 * 1024 * 1024
+#: 선언 파일 최대 크기(바이트)다. isthmus `docs/HTTP-WRAPPERS.md`의 계약 값(1 MiB)이며 파싱하기 전에 판정한다.
+MAX_WRAPPERS_BYTES = 1024 * 1024
 
 #: 선언 파일의 최대 항목 수다.
 MAX_WRAPPERS = 10_000
@@ -50,8 +53,19 @@ _WRAPPER_FIELDS = frozenset(
     }
 )
 
-#: 계약이 받는 언어다(`python`은 pythograph가 더한다).
-_LANGUAGES = frozenset({"swift", "kotlin", "dart", "js", "python"})
+#: 계약(isthmus `docs/HTTP-WRAPPERS.md`)이 받는 호출 측 언어다. 한 선언 파일을 여러 언어의 생산자가 함께 읽으므로
+#: 다른 언어 항목도 모양만 검사하고 건너뛴다(여기에 없는 언어는 낡은 생산자가 조용히 무시하지 않게 오류다).
+_LANGUAGES = frozenset({"swift", "kotlin", "dart", "js", "go", "rust", "python"})
+
+#: 받는 선언 버전이다. v2는 v1 필드에 선택적 `pathSuffix`만 더한다. pythograph는 파이썬 항목의 `pathSuffix`를 아직
+#: 구현하지 않아 그 항목만 거부하고, 다른 언어의 v2 항목은 모양만 보고 건너뛴다.
+_VERSIONS = (1, 2)
+
+#: 선언 하나의 최대 `pathSuffix` 항목 수다(계약).
+MAX_PATH_SUFFIX = 32
+
+#: `pathSuffix` 인자 항목의 `shape` 값이다(계약).
+_SUFFIX_SHAPES = frozenset({"scalar", "array"})
 
 #: 파이썬 모듈 경로 owner 모양이다.
 _MODULE_OWNER = re.compile(r"[^#\s]+\.py")
@@ -163,7 +177,7 @@ def load_wrappers(path: Path) -> list[WrapperDecl]:
     with open_input_file(path) as handle:
         data = read_bounded(handle, MAX_WRAPPERS_BYTES, regular_file_size(handle))
     if len(data) > MAX_WRAPPERS_BYTES:
-        raise WrapperDeclarationError("the wrappers file is larger than 4 MiB; split or trim it.")
+        raise WrapperDeclarationError("the wrappers file is larger than 1 MiB; split or trim it.")
     try:
         document = json.loads(data.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
@@ -185,21 +199,83 @@ def parse_wrappers(document: object) -> list[WrapperDecl]:
     """
     if not isinstance(document, dict) or set(document) != {"format", "version", "wrappers"}:
         raise WrapperDeclarationError('the wrappers file must have exactly "format", "version", and "wrappers".')
-    if document["format"] != "http-wrappers" or document["version"] != 1:
-        raise WrapperDeclarationError('the wrappers file must declare format "http-wrappers" version 1.')
+    version = document["version"]
+    # JSON `true`는 파이썬에서 `1`과 같다고 비교되므로 정수 타입을 따로 확인한다.
+    if document["format"] != "http-wrappers" or type(version) is not int or version not in _VERSIONS:
+        raise WrapperDeclarationError('the wrappers file must declare format "http-wrappers" version 1 or 2.')
     entries = document["wrappers"]
     if not isinstance(entries, list) or len(entries) > MAX_WRAPPERS:
         raise WrapperDeclarationError(f'"wrappers" must be an array of at most {MAX_WRAPPERS} entries.')
-    declarations = [_parse_entry(position, entry) for position, entry in enumerate(entries)]
+    declarations = [_parse_entry(position, entry, version) for position, entry in enumerate(entries)]
     return [declaration for declaration in declarations if declaration.language == "python"]
 
 
-def _parse_entry(position: int, entry: object) -> WrapperDecl:
+def _check_path_suffix(entry: dict[str, object], language: str, version: int, where: str) -> None:
+    """v2의 선택적 `pathSuffix`를 검사한다.
+
+    v1 파일의 `pathSuffix`는 계약상 선언 오류다. 파이썬 항목의 `pathSuffix`는 아직 구현하지 않았으므로 조용히
+    무시하지 않고 거부한다(무시하면 suffix 없는 틀린 경로가 사실로 나간다). 다른 언어 항목은 그 언어의 생산자가
+    읽으므로 배열 모양과 개수만 본다.
+
+    Args:
+        entry: 항목.
+        language: 항목의 언어.
+        version: 선언 파일 버전.
+        where: 위치 문구.
+
+    Raises:
+        WrapperDeclarationError: v1의 `pathSuffix`, 파이썬 항목의 `pathSuffix`, 모양 위반.
+    """
+    if "pathSuffix" not in entry:
+        return
+    if version < 2:
+        raise WrapperDeclarationError(f"{where} has an unknown field; remove it or update pythograph.")
+    if language == "python":
+        raise WrapperDeclarationError(
+            f"{where}.pathSuffix is not supported for python wrappers yet; declare the wrapper without it."
+        )
+    suffix = entry["pathSuffix"]
+    if not isinstance(suffix, list) or len(suffix) > MAX_PATH_SUFFIX or not all(isinstance(i, dict) for i in suffix):
+        raise WrapperDeclarationError(f"{where}.pathSuffix must be an array of at most {MAX_PATH_SUFFIX} objects.")
+    for position, item in enumerate(suffix):
+        _check_suffix_item(item, f"{where}.pathSuffix[{position}]")
+
+
+def _check_suffix_item(item: dict[str, object], where: str) -> None:
+    """`pathSuffix` 항목 하나의 모양을 계약대로 검사한다.
+
+    항목은 `literal` 하나, 또는 `argument`(기존 index/label 자리)와 `shape`(`scalar`·`array`) 두 필드로만 이뤄진다
+    (isthmus `docs/HTTP-WRAPPERS.md`). 다른 언어 항목이라 적용하지는 않아도, 모양이 틀린 선언을 통과시키면 같은
+    파일을 읽는 생산자마다 판정이 갈린다.
+
+    Args:
+        item: 항목.
+        where: 위치 문구.
+
+    Raises:
+        WrapperDeclarationError: 모양 위반.
+    """
+    if set(item) == {"literal"}:
+        literal = item["literal"]
+        if not isinstance(literal, str) or FORBIDDEN_CHARACTERS.search(literal):
+            raise WrapperDeclarationError(f"{where}.literal must be a string without control characters.")
+        return
+    if set(item) != {"argument", "shape"}:
+        raise WrapperDeclarationError(f'{where} must have only "literal", or "argument" and "shape".')
+    _argument(item["argument"], f"{where}.argument")
+    shape = item["shape"]
+    # 문자열인지 먼저 본다. JSON 배열·객체(`[]`·`{}`)는 해시할 수 없어 집합 검사에서 `TypeError`가 난다.
+    if not isinstance(shape, str) or shape not in _SUFFIX_SHAPES:
+        raise WrapperDeclarationError(f"{where}.shape must be one of {', '.join(sorted(_SUFFIX_SHAPES))}.")
+
+
+def _parse_entry(position: int, entry: object, version: int = 1) -> WrapperDecl:
     """래퍼 항목 하나를 검사한다.
 
     Args:
         position: 항목 순번.
         entry: JSON 값.
+        version: 선언 파일 버전.
 
     Returns:
         선언.
@@ -210,10 +286,11 @@ def _parse_entry(position: int, entry: object) -> WrapperDecl:
     where = f"wrappers[{position}]"
     if not isinstance(entry, dict):
         raise WrapperDeclarationError(f"{where} must be an object.")
-    unknown = sorted(set(entry) - _WRAPPER_FIELDS)
+    unknown = sorted(set(entry) - _WRAPPER_FIELDS - {"pathSuffix"})
     if unknown:
         raise WrapperDeclarationError(f"{where} has an unknown field; remove it or update pythograph.")
     language = _choice(entry, "language", _LANGUAGES, where)
+    _check_path_suffix(entry, language, version, where)
     kind = _choice(entry, "kind", frozenset({"constructor", "function"}), where)
     owner = _text(entry, "owner", where)
     name = _text(entry, "name", where)
@@ -300,11 +377,12 @@ def _argument(value: object, where: str) -> ArgumentSpec:
         raise WrapperDeclarationError(f"{where} must be an object with index and/or label.")
     index = value.get("index")
     label = value.get("label")
-    if index is not None and (not isinstance(index, int) or isinstance(index, bool) or not 0 <= index <= 255):
+    # 적은 필드는 null일 수 없다. `{"index": null}`을 받으면 자리 없는 선언이 되어 모든 호출이 조용히 dynamic이 된다.
+    if "index" in value and (type(index) is not int or not 0 <= index <= 255):
         raise WrapperDeclarationError(f"{where}.index must be an integer from 0 to 255.")
-    if label is not None and (not isinstance(label, str) or not label.isidentifier()):
+    if "label" in value and (not isinstance(label, str) or not label.isidentifier()):
         raise WrapperDeclarationError(f"{where}.label must be an argument name.")
-    return ArgumentSpec(index, label)
+    return ArgumentSpec(index if isinstance(index, int) else None, label if isinstance(label, str) else None)
 
 
 def _verb(value: object, where: str) -> str:

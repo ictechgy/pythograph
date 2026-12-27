@@ -17,6 +17,9 @@ _PERCENT = re.compile(
     r"(?:\.(?P<precision>\*|\d+))?[hlL]?(?P<conversion>[diouxXeEfFgGcrsa]))"
 )
 
+#: 필드 이름에서 속성·첨자 접근이 시작하는 자리(`0.width`의 `.`, `0[0]`의 `[`)다.
+_FIELD_ACCESS = re.compile(r"[.\[]")
+
 
 @dataclass(frozen=True)
 class Field:
@@ -79,11 +82,21 @@ def _stray(template: str) -> bool:
 def format_pieces(template: str) -> list[Piece] | None:
     """`str.format` 템플릿을 조각으로 나눈다.
 
+    위치 번호는 ASCII 10진 숫자만 받는다. 보수적인 정책이다: `str.isdigit`은 위첨자(`²`)에도 참이지만 그 이름은
+    `int()`로 바꿀 수 없고, CPython은 다른 문자 체계의 10진 숫자(`"{٠}".format("abc")`는 `"abc"`)를 위치로 받지만
+    여기서는 그런 이름을 위치로 바꾸지 않고 키워드 이름으로 둔다. 그 이름의 키워드 인자는 없으므로 그 자리는 값을
+    모르는 조각이 되고, 틀린 인자를 끼워 넣는 일은 없다.
+
+    자동 번호(`{}`)와 수동 번호(`{0}`)를 섞은 템플릿은 실행하면 `ValueError`이므로 확정하지 않는다. 번호 상태는 형식
+    지정자 안의 중첩 필드와 함께 센다: `"{0:{}}"`는 섞은 것이고(`ValueError`), `"{:{}}/{}"`의 마지막 `{}`는 세 번째
+    인자다.
+
     Args:
         template: 템플릿 문자열.
 
     Returns:
-        조각 목록, 문법 오류·속성·첨자 접근(`{0.x}`, `{a[0]}`)이 있으면 None.
+        조각 목록, 문법 오류·속성·첨자 접근(`{0.x}`, `{a[0]}`)·자동과 수동 번호 섞임·ASCII가 아닌 십진 숫자
+        번호(`{٠}`)가 있으면 None.
     """
     try:
         parsed = list(string.Formatter().parse(template))
@@ -91,6 +104,7 @@ def format_pieces(template: str) -> list[Piece] | None:
         return None
     pieces: list[Piece] = []
     automatic = 0
+    manual = False
     for literal, name, spec, conversion in parsed:
         pieces.append(literal)
         if name is None:
@@ -101,7 +115,47 @@ def format_pieces(template: str) -> list[Piece] | None:
         if name == "":
             key = automatic
             automatic += 1
+        elif name.isascii() and name.isdigit():
+            key = int(name)
+            manual = True
+        elif name.isdecimal():
+            # CPython은 ASCII가 아닌 십진 숫자(`{٠}`)도 인자 번호로 읽는다. 키워드 이름으로 보지 않고 보류한다.
+            return None
         else:
-            key = int(name) if name.isdigit() else name
+            key = name
+        nested = _nested_numbering(spec or "")
+        if nested is None:
+            return None
+        automatic += nested[0]
+        manual = manual or nested[1]
+        if manual and automatic:
+            return None
         pieces.append(Field(key, not spec and conversion in (None, "s")))
     return pieces
+
+
+def _nested_numbering(spec: str) -> tuple[int, bool] | None:
+    """형식 지정자 안의 중첩 필드(`{0:{width}}`의 `{width}`)가 쓰는 번호를 센다.
+
+    CPython은 필드 이름 다음에 그 지정자의 중첩 필드를 같은 번호 상태로 처리한다. 번호를 정하는 것은 필드 이름의
+    첫 부분뿐이다: `{0.width}`·`{0[0]}`는 수동 번호 `0`이고 `{.real}`·`{[0]}`는 자동 번호다. 그래서 속성·첨자 접근을
+    떼어 낸 뒤에 센다(`"{:{0.width}}"`는 자동과 수동을 섞은 `ValueError`다).
+
+    Args:
+        spec: 형식 지정자.
+
+    Returns:
+        (자동 번호 필드 수, 수동 번호 필드가 있는지), 지정자를 읽지 못하거나 ASCII가 아닌 십진 숫자 번호가 있으면
+        None.
+    """
+    if "{" not in spec:
+        return 0, False
+    try:
+        parsed = list(string.Formatter().parse(spec))
+    except ValueError:
+        return None
+    names = [_FIELD_ACCESS.split(name, maxsplit=1)[0] for _, name, _, _ in parsed if name is not None]
+    if any(name.isdecimal() and not name.isascii() for name in names):
+        # `{٠.real}`의 `٠`처럼 ASCII가 아닌 십진 숫자도 CPython에서는 수동 번호다. 번호 상태를 확정하지 않는다.
+        return None
+    return sum(1 for name in names if name == ""), any(name.isascii() and name.isdigit() for name in names)

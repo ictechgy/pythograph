@@ -353,9 +353,10 @@ def test_class_attributes_follow_the_class_body(make_project: Callable[[dict[str
 
     같은 이름을 묶는 마지막 맨 위 문장이 이긴다(전에는 첫 대입이 이겨 GET만 받는 `Twice`에 거짓 POST를, 기반의 두 번째
     대입을 쓰는 `Child`에서 GET·DELETE를 한계 없이 뺐다). 앞 블록의 묶음은 뒤 맨 위 대입이 덮는다. 마지막 묶음이 블록
-    안·누적 대입·`del`·풀어 쓰기·import이거나 이름을 `global`로 선언했거나 본문이 이름공간을 쓰면 값을 모르므로 `ANY`와
-    한계다. 이름공간을 쓴 기반보다 하위 클래스의 맨 위 대입이 앞서고, 이름공간을 쓴 하위 클래스는 기반의
-    대입을 가릴 수 있다. 메서드 지역 변수·안쪽 클래스는 묶음이 아니다.
+    안·누적 대입·풀어 쓰기·import이거나 이름을 `global`로 선언했거나 본문이 이름공간을 쓰면 값을 모르므로 `ANY`와
+    한계다. 맨 위 `del`로 지운 이름은 클래스 사전에 없으므로 기반(`View`)의 값을 읽는다. 이름공간을 쓴 기반보다 하위
+    클래스의 맨 위 대입이 앞서고, 이름공간을 쓴 하위 클래스는 기반의 대입을 가릴 수 있다. 메서드 지역 변수·안쪽 클래스는
+    묶음이 아니다.
     """
     cases = {
         "Twice": ['http_method_names = ["get", "post"]', 'http_method_names = ["get"]'],
@@ -442,7 +443,7 @@ def test_class_attributes_follow_the_class_body(make_project: Callable[[dict[str
         "/namespacedchild/": {"ANY"},
         "/blocklast/": {"ANY"},
         "/augmented/": {"ANY"},
-        "/deleted/": {"ANY"},
+        "/deleted/": {"GET", "POST", "DELETE"},
         "/unpacked/": {"ANY"},
         "/imported/": {"ANY"},
         "/declared/": {"ANY"},
@@ -971,7 +972,9 @@ def test_drf_router_modes(make_project: Callable[[dict[str, str]], Path]) -> Non
     assert ("ANY", "/req/", False, "site_pkg/views.py#plain") not in rows
     assert facts_for(document, "/p/notes/{}/")[0]["paramConstraints"] == [{"kind": "int", "segment": 2}]
     scopes = [scope.get("templatePrefixes") for scope in document["limitationScopes"]]  # type: ignore[union-attr]
-    assert ["/b/mystery"] in scopes
+    # `DefaultRouter`의 풀지 못한 등록은 형식 접미사 경로(`/b/mystery.json`)도 내므로 범위가 등록 prefix가 아니라 부모
+    # 경로다(`/b/mystery`로 좁히면 접미사 요청이 범위 밖에 놓인다).
+    assert ["/b"] in scopes and ["/b/mystery"] not in scopes
     assert any("options that are not modeled" in text for text in document["limitations"])  # type: ignore[union-attr]
 
 
@@ -1561,7 +1564,9 @@ def test_methods_outside_the_contract_are_not_emitted(make_project: Callable[[di
         "declarations for those methods were not emitted"
     )
     templates = [scope.get("templates") for sentence, scope in scoped_limitations(document) if sentence == message]
-    assert templates == [["/api/notes/flush/"], ["/cache/"], ["/fn/"], ["/only/"], ["/things/{}/"]]
+    # DRF viewset의 `purge` 연결(`/things/{}/`, `/api/notes/flush/`)은 기본 `http_method_names`에 없어 `dispatch`가
+    # 405로 거부하므로 받는 동사가 아니다. Django `View`와 `require_http_methods`는 적은 대로 받는다.
+    assert templates == [["/cache/"], ["/fn/"], ["/only/"]]
 
 
 def test_expansion_cap_uses_the_capped_prefix(make_project: Callable[[dict[str, str]], Path]) -> None:

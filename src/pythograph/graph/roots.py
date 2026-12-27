@@ -8,11 +8,10 @@
 from __future__ import annotations
 
 import contextlib
-import io
 import json
 from functools import partial
 from pathlib import Path
-from typing import TextIO
+from typing import BinaryIO, TextIO, cast
 
 from pythograph.source.cancel import call_interruptibly
 from pythograph.source.inputs import open_input_file, read_bounded
@@ -21,7 +20,8 @@ from pythograph.source.text import FORBIDDEN_CHARACTERS
 #: 계약의 root 상한이다.
 MAX_ROOTS = 10_000
 
-#: `--roots-from` 입력의 최대 크기(바이트·문자)다.
+#: `--roots-from` 입력의 최대 크기(UTF-8 바이트)다. 파일과 표준 입력 모두 디코딩하기 전의 바이트로 잰다(한글 한 자는
+#: 3바이트다. 문자 수로 재면 같은 16 MiB 문구 아래 세 배까지 받는다).
 MAX_ROOTS_INPUT = 16 * 1024 * 1024
 
 
@@ -83,15 +83,17 @@ def _read(argument: str, stdin: TextIO | None) -> str:
         read = partial(_read_stdin, stdin)
     else:
         read = partial(_read_file, argument)
+    unreadable = "--roots-from could not be read as UTF-8 text; pass a readable regular file or pipe, or - for stdin."
     try:
-        text = call_interruptibly(read, "pythograph-roots")
+        data = call_interruptibly(read, "pythograph-roots")
     except (OSError, UnicodeError, ValueError) as error:
-        raise RootsError(
-            "--roots-from could not be read as UTF-8 text; pass a readable regular file or pipe, or - for stdin."
-        ) from error
-    if len(text) > MAX_ROOTS_INPUT:
+        raise RootsError(unreadable) from error
+    if len(data) > MAX_ROOTS_INPUT:
         raise RootsError("--roots-from is larger than 16 MiB; split the roots into several runs.")
-    return text
+    try:
+        return data.decode("utf-8")
+    except UnicodeError as error:
+        raise RootsError(unreadable) from error
 
 
 def _stdin_closed(stdin: TextIO) -> bool:
@@ -112,44 +114,47 @@ def _stdin_closed(stdin: TextIO) -> bool:
         return True
 
 
-def _read_file(argument: str) -> str:
-    """`--roots-from` 파일을 열고 상한 + 1문자까지 읽는다(`_read`가 데몬 스레드에서 부른다).
+def _read_file(argument: str) -> bytes:
+    """`--roots-from` 파일을 열고 상한 + 1바이트까지 읽는다(`_read`가 데몬 스레드에서 부른다).
 
-    상한(16 MiB)만큼 버퍼를 미리 잡지 않도록 조각으로 읽는다(`read_bounded`).
+    상한(16 MiB)만큼 버퍼를 미리 잡지 않도록 조각으로 읽는다(`read_bounded`). 디코딩은 크기를 확인한 `_read`가 한다.
 
     Args:
         argument: 파일 경로.
 
     Returns:
-        텍스트.
+        읽은 바이트.
 
     Raises:
         OSError: 열지 못하거나 일반 파일·파이프가 아닐 때.
-        UnicodeError: UTF-8이 아닐 때.
     """
-    with open_input_file(Path(argument)) as raw, io.TextIOWrapper(raw, encoding="utf-8") as handle:
-        return read_bounded(handle, MAX_ROOTS_INPUT)
+    with open_input_file(Path(argument)) as raw:
+        return read_bounded(raw, MAX_ROOTS_INPUT)
 
 
-def _read_stdin(stdin: TextIO) -> str:
-    """표준 입력을 파일 입력과 같은 엄격한 UTF-8로 읽는다(상한 + 1까지).
+def _read_stdin(stdin: TextIO) -> bytes:
+    """표준 입력을 파일 입력과 같은 바이트 상한으로 읽는다(상한 + 1까지). 디코딩은 `_read`가 엄격한 UTF-8로 한다.
 
     파이썬은 파이프로 받은 표준 입력을 로캘 인코딩(Windows의 ANSI 코드 페이지 등)으로, C·C.UTF-8 로캘과 UTF-8
-    모드에서는 surrogateescape로 연다. 그대로 읽으면 한글 id가 깨지거나 UTF-8이 아닌 바이트가 서러게이트로 지나간다.
-    프로세스 표준 입력은 이 명령이 실제로 읽을 때만 다시 설정한다(다른 명령은 건드리지 않는다). `reconfigure`가 없는
-    대역(`StringIO`)이나 바꿀 수 없는 스트림은 그대로 읽는다(닫힌 스트림은 `_read`가 읽기 전에 거부한다).
+    모드에서는 surrogateescape로 연다. 텍스트 층으로 읽으면 한글 id가 깨지거나 UTF-8이 아닌 바이트가 서러게이트로
+    지나가고, 상한도 바이트가 아니라 문자로 재게 된다. 그래서 프로세스 표준 입력을 이 명령이 실제로 읽을 때만 엄격한
+    UTF-8로 다시 설정하고(다른 명령은 건드리지 않는다) 바이트 층(`buffer`)을 직접 읽는다. 바이트 층이 없는 대역
+    (`StringIO`)은 텍스트를 읽어 UTF-8로 되돌린 바이트로 잰다(닫힌 스트림은 `_read`가 읽기 전에 거부한다).
 
     Args:
         stdin: 표준 입력.
 
     Returns:
-        텍스트.
+        읽은 바이트.
     """
     reconfigure = getattr(stdin, "reconfigure", None)
     if reconfigure is not None:
         with contextlib.suppress(OSError, ValueError):
             reconfigure(encoding="utf-8", errors="strict")
-    return read_bounded(stdin, MAX_ROOTS_INPUT)
+    buffer = getattr(stdin, "buffer", None)
+    if buffer is not None:
+        return read_bounded(cast(BinaryIO, buffer), MAX_ROOTS_INPUT)
+    return read_bounded(stdin, MAX_ROOTS_INPUT).encode("utf-8")
 
 
 def parse_roots_text(text: str) -> list[str]:

@@ -451,7 +451,12 @@ def test_change_capture_and_its_copy_are_cancellation_checkpoints(
     자리 없이 13초 넘게 돌아, Ctrl+C가 12–17초 뒤에야 닿았다(`3d333ff`는 비동기 예외로 0.06초, 5차 리뷰 F4)."""
     (tmp_path / ".git").mkdir()  # 저장소 루트 확인만 지나게 한다(git 읽기는 아래 대역이 한다).
     captured: list[str] = []
-    monkeypatch.setattr(change, "_read_git", lambda _root, *_arguments, **_options: b"a.py\0")
+
+    def read_git(root: Path, *arguments: str, **_options: object) -> bytes:
+        """저장소 루트 질문에는 프로젝트를, 목록 질문에는 파일 하나를 답한다."""
+        return os.fsencode(str(root)) + b"\n" if "--show-toplevel" in arguments else b"a.py\0"
+
+    monkeypatch.setattr(change, "_read_git", read_git)
     monkeypatch.setattr(change, "_capture_row", lambda _root, _commit, _metadata, path, _state: captured.append(path))
     with _cancelled_here(), pytest.raises(KeyboardInterrupt):
         change.capture(tmp_path)

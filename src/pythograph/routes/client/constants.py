@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections import Counter
 
 from pythograph.source.bindings import ModuleBindings
-from pythograph.source.symbols import SymbolTable, uses_namespace
+from pythograph.source.symbols import SymbolTable, ValueSymbol, uses_namespace
 
 #: 읽지 못한 모듈의 묶음 요약이다(아무 이름도 한 번 묶이지 않아 상수가 없다).
 _UNREAD = ModuleBindings(Counter(), frozenset(), frozenset(), frozenset(), Counter())
@@ -56,6 +56,39 @@ class ModuleConstants:
             return False
         bindings, namespace = self._module(path)
         return not namespace and bindings.counts[name] == 1 and name not in bindings.declared_globals
+
+    def proven_symbol(self, symbol: ValueSymbol) -> bool:
+        """모듈 변수 해석 결과가 상수인지 본다: 값의 묶음과 거쳐 온 묶음(`via`)이 모두 다시 쓰이지 않아야 한다.
+
+        `helper.py`의 `from cfg2 import BASE`를 거쳐 읽은 `helper.BASE`는 `cfg2.BASE`에 닿는다. 다른 곳에서
+        `helper.BASE = "…"`를 쓰면 `cfg2.BASE`는 그대로여도 `helper.BASE`를 읽는 쪽은 새 값을 본다. 그래서 값을 가진
+        모듈뿐 아니라 이름이 거친 모듈마다 쓰기를 본다.
+
+        Args:
+            symbol: 모듈 변수 해석 결과.
+
+        Returns:
+            상수면 True.
+        """
+        return self.proven(symbol.path, symbol.name) and all(self._hop_kept(path, name) for path, name in symbol.via)
+
+    def _hop_kept(self, path: str, name: str) -> bool:
+        """경유 모듈의 이름이 그 모듈에 들어온 값 그대로인지 본다.
+
+        `*` import로 들어온 이름은 그 모듈에 묶는 문장이 없으므로(0번) 묶음이 한 번 이하인지만 본다. 속성 쓰기·
+        `global` 선언·이름공간 사전 사용·두 번 이상의 묶음이 있으면 그대로가 아니다.
+
+        Args:
+            path: 경유 모듈 경로.
+            name: 그 모듈에서의 이름.
+
+        Returns:
+            그대로면 True.
+        """
+        if (path, name) in self.module_writes or name in self.untyped_writes:
+            return False
+        bindings, namespace = self._module(path)
+        return not namespace and bindings.counts[name] <= 1 and name not in bindings.declared_globals
 
     def _module(self, path: str) -> tuple[ModuleBindings, bool]:
         """모듈의 묶음 요약과 이름공간 사전 사용 여부를 모은다(캐시).

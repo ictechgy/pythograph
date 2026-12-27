@@ -38,6 +38,7 @@ from pythograph.graph.values import (
     UnknownValue,
     Value,
 )
+from pythograph.source.lexical import COMPREHENSION, LAMBDA
 from pythograph.source.symbols import (
     ExternalSymbol,
     ImportBinding,
@@ -78,6 +79,9 @@ BUILTIN_NAMES = frozenset(
 
 #: 매개변수 이름 수집 대상 인자 필드다.
 _PARAMETER_FIELDS = ("posonlyargs", "args", "kwonlyargs")
+
+#: 감싼 정의의 범위 안에 있지만 자기 이름을 묶는 범위 종류 → 그 이름을 모르는 이유다.
+_INLINE_REASONS = {LAMBDA: "lambda-parameter", COMPREHENSION: "comprehension-variable"}
 
 
 @dataclass(frozen=True)
@@ -130,7 +134,9 @@ class Resolver:
         self.symbols = symbols
         self.linearizer = Linearizer(index, self._base_value)
         self._bindings: dict[str, ScopeBindings] = {}
-        self._memo: dict[tuple[str, int], Value] = {}
+        # (범위 id, 식 id) → (식, 값). 식을 값과 함께 담아, 임시로 파싱한 식(문자열 주석)이 해제된 뒤 같은 id를 받은
+        # 다른 식이 이 값을 가져가지 못하게 한다.
+        self._memo: dict[tuple[str, int], tuple[ast.expr, Value]] = {}
         self._active: set[tuple[str, str]] = set()
         self._annotations: dict[int, tuple[ast.Constant, ast.expr | None]] = {}
         # 다시 쓰기 규칙의 입력(`build.scan_modules`가 넣는다, None이면 모든 모듈을 본다).
@@ -138,6 +144,10 @@ class Resolver:
         self.global_paths: frozenset[str] | None = None
         self.namespace_paths: frozenset[str] | None = None
         self._global_writers: dict[str, set[str]] | None = None
+        self._attribute_writes: dict[str, list[tuple[Definition, ast.expr]]] | None = None
+        self._rewritten: dict[tuple[str, str], bool] = {}
+        # (범위 id, 이름, 별칭 깊이) → 여러 번 묶인 이름의 후보 값(`_candidate_values`).
+        self._candidates: dict[tuple[str, str, int], list[Value] | None] = {}
 
     def _base_value(self, definition: Definition, expr: ast.expr) -> Value:
         """클래스 기반 식을 클래스를 감싼 범위에서 푼다.
@@ -165,12 +175,12 @@ class Resolver:
         """
         key = (scope.id, id(expr))
         cached = self._memo.get(key)
-        if cached is not None:
-            return cached
+        if cached is not None and cached[0] is expr:
+            return cached[1]
         if depth > MAX_VALUE_DEPTH:
             return UnknownValue("depth-limit")
         result = self._compute(scope, expr, depth)
-        self._memo[key] = result
+        self._memo[key] = (expr, result)
         return result
 
     def known_value(self, scope: Definition, expr: ast.expr) -> Value | None:
@@ -186,7 +196,8 @@ class Resolver:
         Returns:
             값, 아직 풀지 않았으면 None.
         """
-        return self._memo.get((scope.id, id(expr)))
+        cached = self._memo.get((scope.id, id(expr)))
+        return cached[1] if cached is not None and cached[0] is expr else None
 
     def _compute(self, scope: Definition, expr: ast.expr, depth: int) -> Value:
         """식 종류별로 값을 계산한다.
@@ -200,7 +211,10 @@ class Resolver:
             값.
         """
         if isinstance(expr, ast.Name):
-            return self.name_value(scope, expr.id, depth + 1)
+            inline = self.inline_binding(scope, expr)
+            if inline is not None:
+                return UnknownValue(inline)
+            return self.name_value(self.reading_scope(scope, expr), expr.id, depth + 1)
         if isinstance(expr, ast.Attribute):
             return self.member_value(scope, self.value(scope, expr.value, depth + 1), expr.attr, depth + 1)
         if isinstance(expr, ast.Call):
@@ -210,6 +224,51 @@ class Resolver:
         if isinstance(expr, ast.Await):
             return UnknownValue("call-result")
         return UnknownValue("dynamic-expression")
+
+    def inline_binding(self, scope: Definition, node: ast.Name) -> str | None:
+        """이름 읽기가 람다 매개변수나 컴프리헨션 변수를 읽는지 본다.
+
+        람다 본문과 컴프리헨션은 감싼 정의의 범위 안에서 방문하지만 자기 이름을 따로 묶는다. 그 이름은 바깥 지역
+        변수·모듈 전역과 철자가 같아도 다른 값이다. 판정은 모듈의 어휘 범위 색인(`source.lexical`)이 한다: 맨 바깥
+        `for`의 반복 대상 식과 람다 기본값은 바깥 범위에서 평가되므로 가려지지 않는다.
+
+        Args:
+            scope: 이름을 담은 정의.
+            node: 이름 노드.
+
+        Returns:
+            가려졌으면 모르는 값의 이유(`lambda-parameter`·`comprehension-variable`), 아니면 None.
+        """
+        owner = scope.module.lexical().owner(node)
+        if owner is None:
+            return None
+        return _INLINE_REASONS.get(owner.kind)
+
+    def reading_scope(self, scope: Definition, node: ast.Name) -> Definition:
+        """이름 읽기를 풀기 시작할 정의를 돌려준다.
+
+        람다 본문과 컴프리헨션은 감싼 정의의 범위 안에서 방문하지만, 클래스 본문 안에 있으면 클래스 이름공간을 보지
+        못한다(파이썬에서 클래스 본문의 이름은 본문 바로 아래 식에서만 보인다). `class C: load = …;
+        rows = [load() for _ in [1]]`의 `load`와 `class C: URL = …; send = lambda: get(URL)`의 `URL`은 모듈 이름이다.
+        그런 읽기는 클래스를 건너뛴 바깥 정의에서 풀기 시작한다. 컴프리헨션의 첫 반복 대상 식처럼 클래스 본문에서
+        바로 평가되는 읽기는 그대로다.
+
+        Args:
+            scope: 이름을 담은 정의.
+            node: 이름 노드(읽기).
+
+        Returns:
+            이름을 찾기 시작할 정의.
+        """
+        if scope.kind != "class":
+            return scope
+        use = scope.module.lexical().use_scope(node)
+        if use is None or use.kind not in (LAMBDA, COMPREHENSION):
+            return scope
+        current = scope
+        while current.kind == "class" and current.parent is not None:
+            current = current.parent
+        return current
 
     def name_value(self, scope: Definition, name: str, depth: int) -> Value:
         """이름을 어휘 범위 규칙대로 푼다.
@@ -236,6 +295,205 @@ class Resolver:
             first = False
             current = current.parent
         return UnknownValue("unresolved-name")
+
+    def binding_candidates(self, scope: Definition, node: ast.Name, depth: int = 0) -> list[Value] | None:
+        """이름이 그 범위에서 둘 이상의 서로 다른 묶음을 가지면 묶음마다의 값을 돌려준다.
+
+        값 해석은 여러 번 묶인 이름을 모르는 값으로 두거나(지역, 프로젝트 대상이 섞인 전역) 외부 값끼리면 이름
+        해석기가 고른 하나를 쓴다(`_rebound_module_name`). 어느 외부 함수인지가 사실을 바꾸는 소비자(HTTP 클라이언트의
+        `get`·`post`)는 이 후보들로 다시 판정한다.
+
+        한 번만 묶인 이름이 다른 이름의 별칭이면(`send = go`) 그 이름의 후보를 그대로 물려받는다. 별칭을 하나 거쳤다고
+        `go`의 여러 묶음 가운데 이름 해석기가 고른 하나가 확정되지는 않는다.
+
+        Args:
+            scope: 이름을 쓰는 범위.
+            node: 이름 노드.
+            depth: 별칭을 따라간 깊이.
+
+        Returns:
+            묶음별 값 목록, 한 번만 묶였거나 람다·컴프리헨션 이름이면 None.
+        """
+        if self.inline_binding(scope, node) is not None:
+            return None
+        current: Definition | None = self.reading_scope(scope, node)
+        first = True
+        while current is not None and current.kind != "module":
+            if first or current.kind != "class":
+                bindings = self.bindings(current)
+                if node.id in bindings.globals:
+                    break
+                if node.id in bindings.names and node.id not in bindings.nonlocals:
+                    return self._alias_candidates(current, node.id, bindings.names[node.id], depth)
+            first = False
+            current = current.parent
+        module = self.index.definitions.get(symbol_id(scope.path, MODULE_NAME))
+        if module is None:
+            return None
+        found = self._alias_candidates(module, node.id, self.bindings(module).names.get(node.id, []), depth)
+        return self._with_rewrite(found, self._module_name_rewritten(module.path, node.id))
+
+    def _alias_candidates(
+        self, scope: Definition, name: str, bindings: list[Binding], depth: int
+    ) -> list[Value] | None:
+        """묶음 목록의 후보 값을 구한다. 유일한 묶음이 이름 별칭이면 그 이름의 후보를 따라간다.
+
+        Args:
+            scope: 묶음이 있는 범위.
+            name: 묶인 이름.
+            bindings: 묶음 목록.
+            depth: 별칭을 따라간 깊이.
+
+        Returns:
+            값 목록, 후보가 하나뿐이면 None.
+        """
+        found = self._candidate_values(scope, name, bindings, depth)
+        if found is not None:
+            return found
+        distinct = distinct_bindings(bindings)
+        if len(distinct) != 1:
+            return None
+        return self._followed_candidates(scope, distinct[0], depth)
+
+    def _followed_candidates(self, scope: Definition, binding: Binding, depth: int) -> list[Value] | None:
+        """묶음 하나가 이름 별칭(`send = go`)이나 import면 그것이 가리키는 이름의 후보를 따라간다.
+
+        Args:
+            scope: 묶음이 있는 범위.
+            binding: 묶음.
+            depth: 별칭을 따라간 깊이.
+
+        Returns:
+            값 목록, 가리키는 이름의 후보가 하나뿐이거나 따라갈 수 없는 묶음이면 None.
+        """
+        if depth >= MAX_VALUE_DEPTH:
+            return None
+        if binding.kind == "assign" and isinstance(binding.value, (ast.Name, ast.Attribute)):
+            return self.callee_candidates(scope, binding.value, depth + 1)
+        if binding.kind == "import" and binding.binding is not None:
+            return self._route_candidates(self.symbols.resolve_binding(binding.binding), depth + 1)
+        return None
+
+    @staticmethod
+    def _with_rewrite(found: list[Value] | None, rewritten: bool) -> list[Value] | None:
+        """후보를 모은 이름을 다른 곳에서 다시 쓰면(`helper.go = local`) 모르는 값을 후보에 더한다.
+
+        속성 쓰기가 어느 호출보다 먼저 실행되는지는 증명하지 않는다. 후보가 모두 HTTP 함수여도 실제로 불리는 것은
+        덮어쓴 값일 수 있으므로, 소비자가 후보만 보고 호출을 사실로 내지 않게 한다.
+
+        Args:
+            found: 후보 값 목록 또는 None.
+            rewritten: 그 이름을 모듈 본문 밖에서 다시 쓰는지.
+
+        Returns:
+            다시 쓰면 모르는 값을 더한 목록, 아니면 그대로.
+        """
+        if found is None or not rewritten:
+            return found
+        return _distinct_values([*found, UnknownValue("rebound-global")])
+
+    def _route_candidates(self, symbol: Symbol | None, depth: int) -> list[Value] | None:
+        """import로 닿은 이름이 거쳐 온 모듈 가운데 그 이름을 여러 대상으로 묶은 곳이 있으면 그 후보를 돌려준다.
+
+        `helper.py`가 `from requests import get as go` 뒤 `if False: from requests import post as go`를 두면
+        `from helper import go`로 가져온 쪽에서도 `go`는 두 후보다. 가져온 모듈에서 한 번만 묶였다고 이름 해석기가 고른
+        하나가 확정되지는 않는다. 쓰는 쪽에 가까운 묶음부터 본다.
+
+        Args:
+            symbol: import 묶음의 해석 결과.
+            depth: 별칭을 따라간 깊이.
+
+        Returns:
+            값 목록, 거친 묶음이 모두 대상 하나면 None.
+        """
+        route = list(getattr(symbol, "via", ()))
+        if isinstance(symbol, ValueSymbol):
+            route.append((symbol.path, symbol.name))
+        rewritten = False
+        for path, name in route:
+            module = self.index.definitions.get(symbol_id(path, MODULE_NAME))
+            if module is None:
+                continue
+            # 후보를 찾은 경유지와 그보다 쓰는 쪽에 가까운 경유지의 이름을 다시 쓰면 후보가 아닌 값이 불릴 수 있다.
+            rewritten = rewritten or self._module_name_rewritten(path, name)
+            bindings = self.bindings(module).names.get(name, [])
+            found = self._candidate_values(module, name, bindings, depth)
+            if found is not None:
+                return self._with_rewrite(found, rewritten)
+            distinct = distinct_bindings(bindings)
+            if len(distinct) == 1 and distinct[0].kind == "assign" and depth < MAX_VALUE_DEPTH:
+                value = distinct[0].value
+                if isinstance(value, (ast.Name, ast.Attribute)):
+                    return self._with_rewrite(self.callee_candidates(module, value, depth + 1), rewritten)
+        return None
+
+    def callee_candidates(self, scope: Definition, expr: ast.expr, depth: int = 0) -> list[Value] | None:
+        """이름·속성 사슬(`go`, `helper.go`, `pkg.helper.go`)이 가리킬 수 있는 값이 둘 이상이면 그 후보를 돌려준다.
+
+        뿌리 이름의 후보(`binding_candidates`)에 속성을 차례로 적용하고, 수신자가 모듈 하나로 풀리면 그 모듈에서 속성
+        이름의 후보를 본다(`import helper` 뒤 `helper.go`).
+
+        Args:
+            scope: 식을 쓰는 범위.
+            expr: 이름 또는 속성 식.
+            depth: 별칭을 따라간 깊이.
+
+        Returns:
+            값 목록, 후보가 하나뿐이거나 이름·속성 사슬이 아니면 None.
+        """
+        if isinstance(expr, ast.Name):
+            return self.binding_candidates(scope, expr, depth)
+        if not isinstance(expr, ast.Attribute):
+            return None
+        base = self.callee_candidates(scope, expr.value, depth)
+        if base is not None:
+            return _distinct_values([self.member_value(scope, value, expr.attr, 0) for value in base])
+        receiver = self.value(scope, expr.value)
+        module = (
+            self.index.definitions.get(symbol_id(receiver.path, MODULE_NAME))
+            if isinstance(receiver, ModuleValue)
+            else None
+        )
+        if module is None:
+            return None
+        found = self._alias_candidates(module, expr.attr, self.bindings(module).names.get(expr.attr, []), depth + 1)
+        return self._with_rewrite(found, self._module_name_rewritten(module.path, expr.attr))
+
+    def _candidate_values(
+        self, scope: Definition, name: str, bindings: list[Binding], depth: int = 0
+    ) -> list[Value] | None:
+        """묶음 목록이 둘 이상이면 묶음마다 값을 풀고, 묶음이 가리키는 이름도 여러 후보면 그 후보를 모두 합친다.
+
+        `from helper import go` 뒤 `if False: from requests import post as go`에서 첫 묶음은 `helper.go`의 후보
+        (`get`·`post`)를 모두 물려받는다. 묶음마다 이름 해석기가 고른 값 하나만 쓰면, `helper`의 마지막 묶음(`post`)과
+        두 번째 묶음(`post`)이 같아 보여 실제로 불리는 `get`이 후보에서 사라진다.
+
+        같은 값은 한 번만 담고(처음 나온 순서), 같은 범위·이름·깊이의 계산은 한 번만 한다. `if c: a2, b2 = a1, b1` /
+        `else: a2, b2 = b1, a1` 같은 단계를 k번 거치면 마지막 이름에서 앞 단계 이름으로 가는 길이 2^k개다. 길마다 다시
+        계산하고 후보를 복제하면 서로 다른 대상이 둘뿐이어도 목록과 시간이 단계 수의 지수로 는다.
+
+        Args:
+            scope: 묶음이 있는 범위.
+            name: 묶인 이름.
+            bindings: 그 범위에서 `name`의 묶음 목록.
+            depth: 별칭을 따라간 깊이.
+
+        Returns:
+            중복 없는 값 목록, 서로 다른 묶음이 둘 미만이면 None. 호출자는 돌려받은 목록을 바꾸지 않는다.
+        """
+        key = (scope.id, name, depth)
+        if key in self._candidates:
+            return self._candidates[key]
+        distinct = distinct_bindings(bindings)
+        values: list[Value] | None = None
+        if len(distinct) >= 2:
+            values = []
+            for binding in distinct:
+                nested = self._followed_candidates(scope, binding, depth)
+                values.extend(nested if nested is not None else [self._single_binding(scope, binding, 0)])
+            values = _distinct_values(values)
+        self._candidates[key] = values
+        return values
 
     def _binding_value(self, scope: Definition, name: str, bindings: list[Binding], depth: int) -> Value:
         """지역 묶음의 값을 푼다. 두 번 이상 묶였으면 모른다.
@@ -425,6 +683,11 @@ class Resolver:
             rebound = self._rebound_module_name(path, name, depth + 1)
             if rebound is not None:
                 return rebound
+            # 경유지의 이름을 다른 곳에서 다시 쓰면(`helper.target = other`, 그 모듈 함수의 `global target` 대입)
+            # 그 이름을 거친 읽기는 원래 정의에 닿지 않을 수 있다. 정의를 가진 모듈의 쓰기만 보면 재수출을 한 번
+            # 거친 것만으로 원래 대상이 되살아난다.
+            if self._module_name_rewritten(path, name):
+                return UnknownValue("rebound-global")
         return None
 
     def symbol_value(self, symbol: Symbol | None, depth: int, origin: str | None = None) -> Value:
@@ -443,7 +706,11 @@ class Resolver:
             return rebound
         if isinstance(symbol, ProjectSymbol):
             definition = self.index.by_node.get(symbol.node)
-            return _definition_value(definition) if definition else UnknownValue("excluded-source")
+            if definition is None:
+                return UnknownValue("excluded-source")
+            if self.definition_rebound(definition):
+                return UnknownValue("rebound-global")
+            return _definition_value(definition)
         if isinstance(symbol, ModuleSymbol):
             return ModuleValue(symbol.path, symbol.dotted)
         if isinstance(symbol, ExternalSymbol):
@@ -579,6 +846,104 @@ class Resolver:
             self._global_writers = table
         return self._global_writers
 
+    def definition_rebound(self, definition: Definition) -> bool:
+        """모듈 수준 함수·클래스 이름을 다른 곳에서 다시 묶는지 본다.
+
+        `def target` 뒤에 어느 함수가 `global target; target = other`로 다시 묶거나, 프로젝트 어디서든 그 모듈의
+        속성으로 쓰면(`mod.target = other`, 리터럴 `setattr(mod, "target", other)`) 이름이 가리키는 대상은 그 정의가
+        아닐 수 있다. 수신자가 그 모듈로 풀리는 쓰기만 센다. 타입 모르는 수신자의 같은 이름 쓰기(`request.user = …`)는
+        데이터 속성이 대부분이라 정의 이름을 가리지 않는 것으로 본다(대입 값 전역은 `_unwritten_global`이 넓게 본다).
+
+        Args:
+            definition: 함수·클래스 정의.
+
+        Returns:
+            다시 묶으면 True.
+        """
+        parent = definition.parent
+        name = _node_name(definition.node)
+        if parent is None or parent.kind != "module" or not name:
+            return False
+        return self._module_name_rewritten(parent.path, name)
+
+    def _module_name_rewritten(self, path: str, name: str) -> bool:
+        """모듈 수준 이름을 모듈 본문 밖에서 다시 쓰는지 본다(`global` 대입, 그 모듈로 풀리는 수신자의 속성 쓰기).
+
+        정의한 모듈의 이름(`definition_rebound`)과 그 정의에 닿기까지 거친 import 묶음(`_rebound_route`)이 같은
+        판정을 쓴다.
+
+        Args:
+            path: 모듈 경로.
+            name: 이름.
+
+        Returns:
+            다시 쓰면 True.
+        """
+        key = (symbol_id(path, MODULE_NAME), name)
+        cached = self._rewritten.get(key)
+        if cached is None:
+            # 판정 중 다시 들어오면(수신자 식이 이 이름을 거친다) 추측하지 않고 다시 묶인 것으로 둔다.
+            self._rewritten[key] = True
+            cached = name in self._global_writer_names().get(path, set()) or any(
+                isinstance(receiver, ModuleValue) and receiver.path == path for receiver in self._write_receivers(name)
+            )
+            self._rewritten[key] = cached
+        return cached
+
+    def method_rebound(self, receiver: Definition, name: str) -> bool:
+        """수신자 클래스의 메서드 이름을 속성 쓰기로 다시 묶는지 본다.
+
+        `Gate.call = other`·`setattr(Gate, "call", other)`(클래스 속성 덮어쓰기)나 `self.call = other`·
+        `gate.call = other`(인스턴스 속성이 메서드를 가린다)가 수신자와 상속으로 이어진 프로젝트 클래스에 있으면
+        `gate.call()`의 대상은 그 메서드 정의가 아닐 수 있다. property setter를 거치는 쓰기는 호출자가 뺀다.
+
+        Args:
+            receiver: 수신자의 정적 클래스.
+            name: 메서드 이름.
+
+        Returns:
+            다시 묶으면 True.
+        """
+        key = (receiver.id, name)
+        cached = self._rewritten.get(key)
+        if cached is None:
+            self._rewritten[key] = True
+            cached = any(
+                isinstance(value, (ClassValue, InstanceValue)) and self._related(receiver, value.definition)
+                for value in self._write_receivers(name)
+            )
+            self._rewritten[key] = cached
+        return cached
+
+    def _related(self, first: Definition, second: Definition) -> bool:
+        """두 프로젝트 클래스가 같거나 상속으로 이어졌는지 본다(한쪽 객체가 다른 쪽 타입일 수 있다).
+
+        Args:
+            first: 클래스 정의.
+            second: 클래스 정의.
+
+        Returns:
+            그렇다면 True.
+        """
+        if first is second:
+            return True
+        return any(entry.definition is second for entry in self.linearizer.mro(first)) or any(
+            entry.definition is first for entry in self.linearizer.mro(second)
+        )
+
+    def _write_receivers(self, name: str) -> list[Value]:
+        """그 이름을 속성으로 쓰는 모든 자리의 수신자 값을 푼다.
+
+        Args:
+            name: 속성 이름.
+
+        Returns:
+            수신자 값 목록(쓰기가 없으면 빈 목록).
+        """
+        if self._attribute_writes is None:
+            self._attribute_writes = _collect_attribute_writes(self.index)
+        return [self.value(scope, receiver) for scope, receiver in self._attribute_writes.get(name, ())]
+
     def _is_descriptor(self, definition: Definition) -> bool:
         """프로젝트 클래스가 `__get__`을 정의(또는 물려받음)하는지 본다(클래스 속성 읽기가 그 반환 값이 된다).
 
@@ -635,6 +1000,9 @@ class Resolver:
         if member.kind == "method" and member.definition is not None and member.definition.parent is not None:
             decorators = self.index.class_members(member.definition.parent).decorators.get(member.name, set())
             is_property = bool(decorators & {"property", "cached_property"})
+            described = bool(decorators & {"property", "cached_property", "setter", "getter"})
+            if super_owner is None and not described and self.method_rebound(base.definition, member.name):
+                return UnknownValue("rebound-attribute")
             return MethodValue(base.definition, member.definition, base.exact, super_owner is not None, is_property)
         if member.kind == "class" and member.definition is not None:
             return ClassValue(member.definition)
@@ -750,8 +1118,89 @@ class Resolver:
         cached = self._bindings.get(scope.id)
         if cached is None:
             cached = collect_bindings(self.index, scope)
+            _add_nonlocal_writes(scope, cached)
             self._bindings[scope.id] = cached
         return cached
+
+
+def _collect_attribute_writes(index: DefinitionIndex) -> dict[str, list[tuple[Definition, ast.expr]]]:
+    """프로젝트의 속성 쓰기(`x.name = …`, `del x.name`, 리터럴 `setattr`·`delattr`)를 이름별로 모은다.
+
+    Args:
+        index: 선언 색인.
+
+    Returns:
+        속성 이름 → (쓰기를 담은 정의, 수신자 식) 목록(정의 id 순, 소스 순).
+    """
+    writes: dict[str, list[tuple[Definition, ast.expr]]] = {}
+    for definition in sorted(index.definitions.values(), key=lambda item: item.id):
+        pending: list[ast.AST] = list(reversed(body_statements(definition)))
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            written = _written_attribute(node)
+            if written is not None:
+                writes.setdefault(written[1], []).append((definition, written[0]))
+            pending.extend(reversed(list(ast.iter_child_nodes(node))))
+    return writes
+
+
+def _written_attribute(node: ast.AST) -> tuple[ast.expr, str] | None:
+    """노드가 속성 쓰기면 (수신자 식, 속성 이름)을 돌려준다.
+
+    Args:
+        node: 구문 노드.
+
+    Returns:
+        (수신자, 이름), 속성 쓰기가 아니면 None.
+    """
+    if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        return node.value, node.attr
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("setattr", "delattr"):
+        name = node.args[1] if len(node.args) >= 2 else None
+        if isinstance(name, ast.Constant) and isinstance(name.value, str):
+            return node.args[0], name.value
+    return None
+
+
+def _add_nonlocal_writes(scope: Definition, bindings: ScopeBindings) -> None:
+    """안쪽 함수가 `nonlocal`로 다시 묶는 이름에 모르는 묶음을 하나 더한다.
+
+    `def outer(): repo = Sql(); def reset(): nonlocal repo; repo = Mem()`의 `repo`는 `outer`에서 한 번만 대입되지만
+    `reset`을 부른 뒤에는 다른 값이다. 호출 순서를 증명하지 않으므로 안쪽 쓰기가 있으면 그 이름은 두 번 묶인 이름과
+    같이 값을 모른다(`rebound-local`). 읽기만 하는 클로저는 묶음을 더하지 않는다.
+
+    Args:
+        scope: 함수·클래스 정의.
+        bindings: 그 범위의 묶음(고친다).
+    """
+    if scope.kind not in ("function", "method"):
+        return
+    lexical = scope.module.lexical()
+    for node in body_nodes(scope):
+        inner = lexical.scope_of(node)
+        if inner is None:
+            continue
+        for name, items in inner.bound.items():
+            if name in bindings.names and any(item.site is None for item in items):
+                bindings.names[name].append(Binding("opaque", reason="rebound-local"))
+
+
+def _distinct_values(values: list[Value]) -> list[Value]:
+    """같은 값을 한 번만 남긴다(처음 나온 순서 유지).
+
+    Args:
+        values: 후보 값 목록.
+
+    Returns:
+        중복을 뺀 새 목록.
+    """
+    unique: list[Value] = []
+    for value in values:
+        if value not in unique:
+            unique.append(value)
+    return unique
 
 
 def distinct_bindings(bindings: list[Binding]) -> list[Binding]:

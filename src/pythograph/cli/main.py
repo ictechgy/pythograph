@@ -96,7 +96,8 @@ Options:
                              default in manage.py, wsgi.py, or asgi.py)
   --dispatch specificity     (server) Declare specificity dispatch for a Django project and omit
                              order (an approximation for consumers without registration-order support)
-  --wrappers <file>          (client) isthmus http-wrappers v1 declarations; "python" entries apply
+  --wrappers <file>          (client) isthmus http-wrappers v1 or v2 declarations (at most 1 MiB);
+                             "python" entries apply
   --generated-at <timestamp> Fixed generatedAt (YYYY-MM-DDTHH:MM:SS.sssZ) for byte-identical output
   --format json              Output format (json is the only format)
 
@@ -508,7 +509,7 @@ def _wrappers(argument: str | None) -> list[WrapperDecl]:
         파이썬 래퍼 선언.
 
     Raises:
-        UsageError: 선언 오류(4 MiB 초과 포함).
+        UsageError: 선언 오류(1 MiB 초과 포함).
         InputError: 읽지 못하거나 일반 파일·파이프가 아닐 때.
     """
     if argument is None:
@@ -519,7 +520,7 @@ def _wrappers(argument: str | None) -> list[WrapperDecl]:
         raise UsageError(f"invalid --wrappers declaration: {error}") from error
     except OSError as error:
         raise InputError(
-            "--wrappers does not name a readable regular file or pipe; pass an http-wrappers v1 JSON file."
+            "--wrappers does not name a readable regular file or pipe; pass an http-wrappers v1 or v2 JSON file."
         ) from error
 
 
