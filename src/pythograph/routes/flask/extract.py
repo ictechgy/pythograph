@@ -94,6 +94,9 @@ _MOCK_MODULES = ("mock", "unittest.mock")
 #: 내장 이름이다. 프로젝트가 다시 묶지 않은 `staticmethod`·`property` 같은 장식자는 프로젝트 밖 이름이다.
 _BUILTIN_NAMES = frozenset(dir(builtins))
 
+#: 속성을 이름으로 쓰거나 지우는 내장 함수 이름이다.
+_ATTRIBUTE_SETTERS = frozenset({"setattr", "delattr"})
+
 #: 규칙을 등록하는 앱·블루프린트 메서드 이름이다(`_sweep`이 처리하지 못한 사용을 센다).
 _REGISTRATION_METHODS = frozenset({"route", "add_url_rule", *_SHORTCUTS})
 
@@ -1052,6 +1055,7 @@ class _Registrar:
         self.ambiguous: set[tuple[str, str]] = set()
         # 지금 걷는 문장을 둘러싼 조건 블록(if·try·반복·match) 깊이다. 0보다 크면 설정 쓰기를 확정하지 않는다.
         self.conditional = 0
+        self._setter_shadows: frozenset[str] | None = None
         # 처리한(사실로 냈거나 센) 등록 메서드 속성 식의 id다. `_sweep`이 그 밖의 등록 사용을 센다.
         self.handled: set[int] = set()
         # 모듈 안 함수 정의(어휘적 점 경로 → 정의들)다. `view_func=이름` 등록마다 구문 트리 전체를 걷지 않도록 처음
@@ -1884,18 +1888,71 @@ class _Registrar:
             scope: 함수 점 경로.
             loops: 반복 변수 바인딩.
 
+        내장 `setattr`·`delattr`임을 증명했을 때만 쓴 값을 믿는다. 모듈이 같은 이름을 정의·import·대입하면
+        (`def setattr(*args): pass`) 그 호출은 내장 함수가 아닐 수 있다. 사용자 함수가 받은 객체에 무엇을 하는지
+        따라가지 않으므로 그 설정은 값을 모르는 쓰기다(내장이 실행됐다고도, 아무 일도 없었다고도 확정하지 않는다).
+
         Returns:
-            `setattr`·`delattr` 호출이면 True.
+            `setattr`·`delattr` 모양의 호출이면 True.
         """
-        func = call.func
-        if not isinstance(func, ast.Name) or func.id not in ("setattr", "delattr") or len(call.args) < 2:
+        setter = self._setter(call.func)
+        if setter is None or len(call.args) < 2:
             return False
+        kind, builtin = setter
         name = self.collector.evaluator.string(self.path, call.args[1])
-        value = call.args[2] if func.id == "setattr" and len(call.args) == 3 and name is not None else None
+        stores = builtin and kind == "setattr" and len(call.args) == 3 and name is not None
+        value = call.args[2] if stores else None
         names = [name] if name is not None else [*_MAP_FLAGS, "url_prefix", "url_map"]
         for attribute in names:
             self._setting_write(ast.Attribute(call.args[0], attribute, ast.Store()), value, scope, loops)
         return True
+
+    def _setter(self, func: ast.expr) -> tuple[str, bool] | None:
+        """피호출 식이 `setattr`·`delattr` 모양이면 (이름, 내장 함수임을 증명했는지)를 돌려준다.
+
+        맨 이름은 이 모듈 어디에서도(모듈 수준, 함수 매개변수·지역 이름, star import) 같은 이름을 묶지 않아야
+        내장이다. `builtins.setattr(...)`처럼 `builtins` 모듈의 속성으로 풀리면 가려질 수 없다.
+
+        Args:
+            func: 피호출 식.
+
+        Returns:
+            (이름, 내장이면 True), 그런 모양이 아니면 None.
+        """
+        if isinstance(func, ast.Name) and func.id in _ATTRIBUTE_SETTERS:
+            return func.id, func.id not in self._shadowed_setters()
+        if isinstance(func, ast.Attribute) and func.attr in _ATTRIBUTE_SETTERS:
+            resolved = self.collector.symbols.resolve_expr(self.path, func)
+            if is_external(resolved, f"builtins.{func.attr}"):
+                return func.attr, True
+        return None
+
+    def _shadowed_setters(self) -> frozenset[str]:
+        """이 모듈이 다시 묶는 `setattr`·`delattr` 이름을 모은다(모듈마다 한 번).
+
+        어느 범위의 묶음이든 센다(정의, 매개변수, 대입, import 별칭, 모듈 수준 이름 해석). 다른 범위의 묶음까지 세는
+        넓은 판정이지만, 가려졌다고 잘못 보면 그 쓰기의 값을 모른다고 할 뿐이다.
+
+        Returns:
+            다시 묶는 이름 집합.
+        """
+        if self._setter_shadows is None:
+            index = self.collector.symbols.index(self.path)
+            found = {name for name in _ATTRIBUTE_SETTERS if self.collector.symbols.resolve_name(self.path, name)}
+            for node in ast.walk(index.module.tree) if index is not None else ():
+                if isinstance(node, _DEFINITIONS):
+                    found.add(node.name)
+                elif isinstance(node, ast.arg):
+                    found.add(node.arg)
+                elif isinstance(node, ast.alias):
+                    # star import는 무엇을 들여오는지 여기서 따지지 않는다(두 이름 모두 가려졌을 수 있다).
+                    found.update(_ATTRIBUTE_SETTERS if node.name == "*" else {node.asname or node.name.split(".")[0]})
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    found.add(node.id)
+                elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                    found.update(node.names)
+            self._setter_shadows = frozenset(found & _ATTRIBUTE_SETTERS)
+        return self._setter_shadows
 
     def _converter(self, owner: _Object, key: ast.expr | None, value: ast.expr, scope: str) -> None:
         """사용자 변환기 등록을 쓴 자리·순서와 함께 기록한다.
