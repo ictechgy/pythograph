@@ -385,7 +385,7 @@ class _Context:
         )
         if info is None:
             return ViewResolution((Handler("ANY", None, "unresolved-view"),), True)
-        return viewset_resolution(info, binding.mapping, class_method_names(info))
+        return viewset_resolution(info, binding.mapping, class_method_names(info, self.symbols))
 
     def _shapes(self, pieces: tuple[Piece, ...]) -> list[RouteShape]:
         """경로 조각을 정규 템플릿 판정으로 바꾼다.

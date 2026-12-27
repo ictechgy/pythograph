@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 
+from pythograph.routes.class_writes import changed_outside_body
 from pythograph.routes.classes import ClassInfo, analyze_class, attribute_literal
 from pythograph.source.evaluate import Evaluator
 from pythograph.source.symbols import (
@@ -27,6 +28,9 @@ from pythograph.source.symbols import (
     SymbolTable,
     is_external,
 )
+
+#: 허용 동사를 정하지 못했을 때의 사유 문구다.
+_NAMES_UNKNOWN = "http_method_names is not a literal list or is changed outside the class body"
 
 #: Django `View.http_method_names`와 DRF `APIView.http_method_names`의 기본값이다.
 DEFAULT_HTTP_METHOD_NAMES = ("get", "post", "put", "patch", "delete", "head", "options", "trace")
@@ -184,7 +188,7 @@ class ViewResolver:
             return self._manual_viewset(info, path, call)
         names = self._method_names(info, path, call)
         if names is None:
-            return _unknown("http_method_names is not a literal list")
+            return _unknown(_NAMES_UNKNOWN)
         bound = _bound_members(info, names)
         resolved = tuple(
             _class_handler(info, member, verb.upper())
@@ -211,7 +215,7 @@ class ViewResolver:
                 return self.evaluator.string_list(path, keyword.value)
         if any(keyword.arg is None for keyword in call.keywords):
             return None  # `as_view(**options)`에 `http_method_names`가 들어 있을 수 있다.
-        return class_method_names(info)
+        return class_method_names(info, self.symbols)
 
     def _manual_viewset(self, info: ClassInfo, path: str, call: ast.Call) -> ViewResolution:
         """`ViewSet.as_view({"get": "list"})`처럼 직접 연결한 viewset을 푼다.
@@ -266,15 +270,22 @@ def _bound_members(info: ClassInfo, names: list[str]) -> list[tuple[str, str]]:
     return bound
 
 
-def class_method_names(info: ClassInfo) -> list[str] | None:
+def class_method_names(info: ClassInfo, symbols: SymbolTable) -> list[str] | None:
     """클래스 속성 `http_method_names`를 읽는다(사슬에서 처음 묶은 클래스의 값).
+
+    본문의 리터럴은 본문 밖에서 그 값을 바꾸지 않을 때만 최종 값이다. 모듈·함수 수준의
+    `Custom.http_method_names.remove("post")`·`Custom.http_method_names = […]`, 메서드 안의
+    `self.http_method_names = […]`가 있으면 읽지 않는다(`class_writes`).
 
     Args:
         info: 클래스 분석 결과.
+        symbols: 이름 해석기(본문 밖 쓰기를 프로젝트 전체에서 찾는다).
 
     Returns:
-        소문자 동사 목록, 리터럴 목록이 아니거나 본문이 값을 바꿀 수 있으면 None.
+        소문자 동사 목록, 리터럴 목록이 아니거나 본문 안팎에서 값을 바꿀 수 있으면 None.
     """
+    if changed_outside_body(symbols, info, "http_method_names"):
+        return None
     value = attribute_literal(info, "http_method_names")
     if value is None:
         return list(DEFAULT_HTTP_METHOD_NAMES)
@@ -316,7 +327,10 @@ def viewset_resolution(
 
     연결은 `ViewSetMixin.as_view`가 실제로 묶는 모양으로 먼저 채운다: `get`을 연결하고 `head`를 연결하지 않았으면
     `head`도 같은 action이고(`actions["head"] = actions["get"]`), 프로젝트 클래스가 직접 정의한 `options`는 연결에
-    없어도 `dispatch`가 부른다. 그 다음 허용 동사로 거르고, 남은 것에 GET이 있을 때만 HEAD를 줄인다(`head-as-get`).
+    없어도 `dispatch`가 부른다. 연결이 덮지 않은 허용 동사도 클래스가 그 이름의 메서드를 갖고 있으면 `dispatch`의
+    `getattr(self, request.method.lower())`가 그 메서드를 부른다(`list`와 `post`만 구현한 viewset을
+    `as_view({"get": "list"})`로 연결해도 POST는 200이다). `as_view`는 `View.setup`을 부르지 않으므로 `get` 메서드가
+    HEAD를 대신 받지는 않는다. 그 다음 허용 동사로 거르고, 남은 것에 GET이 있을 때만 HEAD를 줄인다(`head-as-get`).
     GET이 걸러졌거나 HEAD만 연결한 action은 GET으로 대신 맞출 수 없으므로 HEAD를 남긴다. 사전의 키 순서와 무관하다.
 
     Args:
@@ -328,12 +342,15 @@ def viewset_resolution(
         해석 결과.
     """
     if allowed is None:
-        return _unknown("http_method_names is not a literal list")
+        return _unknown(_NAMES_UNKNOWN)
     bound = dict(mapping)
     if "get" in bound:
         bound.setdefault("head", bound["get"])
     if defines_method(info, "options"):
         bound.setdefault("options", "options")
+    for verb in allowed:
+        if verb != "options" and verb in info.names:
+            bound.setdefault(verb, verb)
     kept = {method: action for method, action in bound.items() if method in allowed}
     handlers = tuple(
         _class_handler(info, action, method.upper())
