@@ -95,7 +95,8 @@ def format_pieces(template: str) -> list[Piece] | None:
         template: 템플릿 문자열.
 
     Returns:
-        조각 목록, 문법 오류·속성·첨자 접근(`{0.x}`, `{a[0]}`)·자동과 수동 번호 섞임이 있으면 None.
+        조각 목록, 문법 오류·속성·첨자 접근(`{0.x}`, `{a[0]}`)·자동과 수동 번호 섞임·ASCII가 아닌 십진 숫자
+        번호(`{٠}`)가 있으면 None.
     """
     try:
         parsed = list(string.Formatter().parse(template))
@@ -117,6 +118,9 @@ def format_pieces(template: str) -> list[Piece] | None:
         elif name.isascii() and name.isdigit():
             key = int(name)
             manual = True
+        elif name.isdecimal():
+            # CPython은 ASCII가 아닌 십진 숫자(`{٠}`)도 인자 번호로 읽는다. 키워드 이름으로 보지 않고 보류한다.
+            return None
         else:
             key = name
         nested = _nested_numbering(spec or "")
@@ -141,7 +145,8 @@ def _nested_numbering(spec: str) -> tuple[int, bool] | None:
         spec: 형식 지정자.
 
     Returns:
-        (자동 번호 필드 수, 수동 번호 필드가 있는지), 지정자를 읽지 못하면 None.
+        (자동 번호 필드 수, 수동 번호 필드가 있는지), 지정자를 읽지 못하거나 ASCII가 아닌 십진 숫자 번호가 있으면
+        None.
     """
     if "{" not in spec:
         return 0, False
@@ -150,4 +155,7 @@ def _nested_numbering(spec: str) -> tuple[int, bool] | None:
     except ValueError:
         return None
     names = [_FIELD_ACCESS.split(name, maxsplit=1)[0] for _, name, _, _ in parsed if name is not None]
+    if any(name.isdecimal() and not name.isascii() for name in names):
+        # `{٠.real}`의 `٠`처럼 ASCII가 아닌 십진 숫자도 CPython에서는 수동 번호다. 번호 상태를 확정하지 않는다.
+        return None
     return sum(1 for name in names if name == ""), any(name.isascii() and name.isdigit() for name in names)

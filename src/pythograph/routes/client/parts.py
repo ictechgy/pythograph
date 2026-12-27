@@ -101,14 +101,110 @@ def collect_attribute_writes(resolver: Resolver) -> AttributeWrites:
         색인.
     """
     writes = AttributeWrites()
-    for definition in sorted(resolver.index.definitions.values(), key=lambda item: item.id):
+    receivers: _ReceiverWrites = {}
+    definitions = sorted(resolver.index.definitions.values(), key=lambda item: item.id)
+    for definition in definitions:
         raise_if_cancelled()  # 정의마다 Ctrl+C로 멈출 수 있는 자리(`source.cancel`).
         for node in own_nodes(definition):
             target = _written_attribute(node)
             if target is not None:
                 raise_if_cancelled()  # 큰 모듈 본문도 속성 쓰기마다 멈출 수 있다(해석이 비싸다).
-                _record_write(resolver, definition, target[0], target[1], writes)
+                _record_write(resolver, definition, target[0], target[1], writes, receivers)
+    if receivers:
+        _record_unbound_uses(resolver, definitions, receivers, writes)
     return writes
+
+
+#: 메서드 이름 → (메서드 정의, 첫 매개변수에 쓴 속성 이름) 목록이다. 그 메서드를 클래스로 직접 꺼내 쓰면
+#: (`Setup.change(helper)`) 첫 매개변수는 수신자가 아니라 호출자가 넘긴 값이다.
+_ReceiverWrites = dict[str, list[tuple[Definition, str]]]
+
+
+def _record_unbound_uses(
+    resolver: Resolver, definitions: list[Definition], receivers: _ReceiverWrites, writes: AttributeWrites
+) -> None:
+    """첫 매개변수에 속성을 쓰는 보통 메서드를 클래스에서 직접 꺼낸 자리를 찾아, 넘긴 첫 인자를 수신자로 기록한다.
+
+    `class Setup: def change(cfg): cfg.BASE = …`는 `Setup().change()`면 `cfg`가 인스턴스지만 `Setup.change(helper)`면
+    모듈 `helper`다(묶이지 않은 함수라 인자 0이 매개변수 0이다). `@classmethod`는 클래스로 불러도 첫 매개변수가
+    클래스이므로 해당하지 않는다. 부르지 않고 꺼내기만 한 자리(`f = Setup.change`)는 무엇을 넘길지 모른다.
+
+    Args:
+        resolver: 값 해석기.
+        definitions: 프로젝트 정의(정렬된 순서).
+        receivers: 메서드 이름 → 첫 매개변수 쓰기.
+        writes: 채울 색인.
+    """
+    for definition in definitions:
+        raise_if_cancelled()
+        called: set[int] = set()
+        for node in own_nodes(definition):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in receivers:
+                called.add(id(node.func))
+                _record_unbound_use(resolver, definition, node.func, node, receivers, writes)
+            elif (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, ast.Load)
+                and node.attr in receivers
+                and id(node) not in called
+            ):
+                _record_unbound_use(resolver, definition, node, None, receivers, writes)
+
+
+def _record_unbound_use(
+    resolver: Resolver,
+    scope: Definition,
+    access: ast.Attribute,
+    call: ast.Call | None,
+    receivers: _ReceiverWrites,
+    writes: AttributeWrites,
+) -> None:
+    """`Cls.method` 접근 하나를 본다. 수신자가 프로젝트 클래스이고 그 계층의 메서드가 첫 매개변수에 쓰면 기록한다.
+
+    Args:
+        resolver: 값 해석기.
+        scope: 접근을 담은 범위.
+        access: `Cls.method` 속성 식.
+        call: 그 속성을 바로 부른 호출식(꺼내기만 했으면 None).
+        receivers: 메서드 이름 → 첫 매개변수 쓰기.
+        writes: 채울 색인.
+    """
+    owner = resolver.value(scope, access.value)
+    if not isinstance(owner, ClassValue):
+        return
+    related = {item.id for item in related_classes(resolver, owner.definition, exact=False)}
+    names = [
+        name for method, name in receivers[access.attr] if method.parent is not None and method.parent.id in related
+    ]
+    if not names:
+        return
+    passed = _first_argument(call, receivers[access.attr][0][0]) if call is not None else None
+    value = resolver.value(scope, passed) if passed is not None else None
+    if isinstance(value, (ClassValue, InstanceValue)) and value.definition.id in related:
+        return  # `Base.__init__(self)`처럼 그 계층의 객체를 넘기면 메서드 안 `self.X = …`와 같은 쓰기다.
+    for name in names:
+        if isinstance(value, ModuleValue):
+            writes.module.add((value.path, name))
+        elif isinstance(value, (ClassValue, InstanceValue)):
+            writes.typed.add((value.definition.id, name))
+        else:
+            writes.untyped.add(name)
+
+
+def _first_argument(call: ast.Call, method: Definition) -> ast.expr | None:
+    """묶이지 않은 메서드 호출이 첫 매개변수에 넘기는 식을 찾는다.
+
+    Args:
+        call: `Cls.method(...)` 호출식.
+        method: 그 이름의 메서드 정의(첫 매개변수 이름을 읽는다).
+
+    Returns:
+        첫 위치 인자 또는 첫 매개변수 이름의 키워드 인자, 풀기(`*args`·`**kwargs`)에 가려 알 수 없으면 None.
+    """
+    if call.args:
+        return None if isinstance(call.args[0], ast.Starred) else call.args[0]
+    first = _first_parameter(method)
+    return next((keyword.value for keyword in call.keywords if first is not None and keyword.arg == first), None)
 
 
 def _written_attribute(node: ast.AST) -> tuple[ast.expr, str] | None:
@@ -130,13 +226,19 @@ def _written_attribute(node: ast.AST) -> tuple[ast.expr, str] | None:
 
 
 def _record_write(
-    resolver: Resolver, scope: Definition, receiver: ast.expr, name: str, writes: AttributeWrites
+    resolver: Resolver,
+    scope: Definition,
+    receiver: ast.expr,
+    name: str,
+    writes: AttributeWrites,
+    receivers: _ReceiverWrites,
 ) -> None:
     """바깥 대입 하나를 기록한다.
 
     메서드 자신의 첫 매개변수(`self`·`cls`) 대입은 클래스 대입 수집(`self_assignments`)이 따로 보므로 뺀다. 이름만으로
     빼지 않는다 — 모듈 함수의 `self` 매개변수나 메서드 안 중첩 함수의 `self`(바깥 메서드의 수신자) 대입은 그 수집이 보지
-    못하므로 여기서 기록해야 한다.
+    못하므로 여기서 기록해야 한다. `@staticmethod`의 첫 매개변수는 수신자가 아니라 보통 인자라 빼지 않는다. 뺀 쓰기는
+    `receivers`에 남겨, 그 메서드를 클래스로 직접 부르는 자리(`Setup.change(helper)`)가 있는지 따로 본다.
 
     Args:
         resolver: 값 해석기.
@@ -144,8 +246,11 @@ def _record_write(
         receiver: 수신자 식.
         name: 속성 이름.
         writes: 채울 색인.
+        receivers: 메서드 이름 → 첫 매개변수 쓰기(채운다).
     """
-    if isinstance(receiver, ast.Name) and receiver.id == _first_parameter(scope):
+    if isinstance(receiver, ast.Name) and receiver.id == _first_parameter(scope) and not _is_static(resolver, scope):
+        if not _binds_class(resolver, scope):
+            receivers.setdefault(_method_name(scope), []).append((scope, name))
         return
     value = resolver.value(scope, receiver)
     if isinstance(value, (ClassValue, InstanceValue)):
@@ -154,6 +259,61 @@ def _record_write(
         writes.module.add((value.path, name))
     else:
         writes.untyped.add(name)
+
+
+def _method_name(scope: Definition) -> str:
+    """메서드 정의의 이름을 돌려준다.
+
+    Args:
+        scope: 메서드 범위.
+
+    Returns:
+        이름(함수 정의가 아니면 빈 문자열).
+    """
+    node = scope.node
+    return node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else ""
+
+
+def _method_decorators(resolver: Resolver, scope: Definition) -> set[str]:
+    """메서드의 종류 장식자 이름(`staticmethod`·`classmethod` 등)을 돌려준다.
+
+    Args:
+        resolver: 값 해석기.
+        scope: 메서드 범위.
+
+    Returns:
+        장식자 이름 집합(메서드가 아니면 빈 집합).
+    """
+    if scope.kind != "method" or scope.parent is None:
+        return set()
+    return resolver.index.class_members(scope.parent).decorators.get(_method_name(scope), set())
+
+
+def _is_static(resolver: Resolver, scope: Definition) -> bool:
+    """메서드가 `@staticmethod`인지 본다(첫 매개변수가 수신자가 아니다).
+
+    Args:
+        resolver: 값 해석기.
+        scope: 메서드 범위.
+
+    Returns:
+        정적 메서드면 True.
+    """
+    return "staticmethod" in _method_decorators(resolver, scope)
+
+
+def _binds_class(resolver: Resolver, scope: Definition) -> bool:
+    """클래스로 불러도 첫 매개변수가 클래스로 묶이는 메서드인지 본다(`@classmethod`, 암묵적 클래스 메서드).
+
+    Args:
+        resolver: 값 해석기.
+        scope: 메서드 범위.
+
+    Returns:
+        그렇다면 True.
+    """
+    implicit = _method_name(scope) in ("__init_subclass__", "__class_getitem__")
+    return implicit or "classmethod" in _method_decorators(resolver, scope)
 
 
 def _first_parameter(scope: Definition) -> str | None:

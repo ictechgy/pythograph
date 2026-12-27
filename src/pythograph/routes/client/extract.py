@@ -143,12 +143,15 @@ class _BuiltRequest:
         scope: 생성 호출식이 있는 범위. 인자 식은 `urlopen`을 부른 범위가 아니라 이 범위에서 푼다.
         url_known: 생성 뒤 URL이 바뀌지 않는다고 증명했는지.
         method_known: 생성 뒤 동사가 바뀌지 않는다고 증명했는지.
+        data_kept: 같은 객체를 `data`와 함께 보내는 호출이 없는지. `OpenerDirector.open(req, data)`는 `data`가 None이
+            아니면 `req.data = data`를 쓰므로, 그런 호출이 하나라도 있으면 `data` 없이 보내는 호출의 동사를 모른다.
     """
 
     call: ast.Call
     scope: Definition
     url_known: bool = True
     method_known: bool = True
+    data_kept: bool = True
 
 
 def extract_client_calls(project: Project, options: ClientOptions) -> ClientExtraction:
@@ -518,7 +521,8 @@ class _Scanner:
             self._emit(scope, call, method, url, parts)
             return
         self.counters.requests_built[id(request.call)] = True
-        if not (request.url_known and request.method_known):
+        method = None if data_unknown else self._urllib_method(request, data)
+        if not (request.url_known and request.method_known) or (method is None and not request.data_kept):
             self.counters.mutated_requests += 1
         url_expr, _ = _argument_state(request.call, 0, "url")
         built: tuple[Part, ...] = (Value(),)
@@ -526,11 +530,11 @@ class _Scanner:
         if url_expr is not None and request.url_known:
             built = self.builder.parts(request.scope, url_expr)
             url = self._url(request.scope, url_expr, built, kind)
-        method = None if data_unknown else self._urllib_method(request, data)
         self._emit(scope, call, method, url, built)
 
-    def _request_uses(self, owner: Definition, name: str) -> tuple[bool, bool]:
-        """`Request` 객체에 묶인 지역 이름이 생성 뒤에 어떻게 쓰이는지 보고 (URL을 아는지, 동사를 아는지)를 돌려준다.
+    def _request_uses(self, owner: Definition, name: str) -> tuple[bool, bool, bool]:
+        """`Request` 객체에 묶인 지역 이름이 생성 뒤에 어떻게 쓰이는지 보고 (URL을 아는지, 동사를 아는지, 보내는 호출이
+        `data`를 쓰지 않는지)를 돌려준다.
 
         이름을 대입한 정의의 본문 전체(중첩 정의 포함 — 클로저가 바꿀 수 있다)에서 그 이름의 읽기를 모두 본다:
 
@@ -538,6 +542,9 @@ class _Scanner:
           호출(`add_header` 등)은 그대로 둔다. 보내는 호출인지는 호출 식의 철자가 아니라 풀린 대상으로 정한다
           (`_sends_request`). 사용자 함수 `def open(r): r.method = "POST"`는 이름이 같아도 보내는 호출이 아니고,
           `from urllib.request import urlopen as send`의 `send(req)`는 이름이 달라도 보내는 호출이다.
+        - 보내는 호출이 None이 아닌(또는 모르는) `data`를 함께 넘기면(`urlopen(req, data=b"X")`,
+          `opener.open(req, b"X")`) urllib가 `req.data`에 그 값을 쓴다. 그 호출 자신은 넘긴 `data`로 동사가 정해지지만,
+          같은 객체를 `data` 없이 보내는 다른 호출은 앞뒤를 증명하지 않으므로 동사를 모른다(세 번째 값이 False).
         - `req.method`·`req.data`·`req.get_method` 대입은 동사를, 그 밖의 속성 대입(`req.full_url = …`)과 다른 메서드
           호출(`set_proxy`)은 URL과 동사를 모르게 한다.
         - 그 밖의 읽기(다른 함수 인자, 별칭 대입, 반환, `setattr`)는 객체가 어디서 바뀌는지 따라가지 않으므로 둘 다
@@ -548,9 +555,9 @@ class _Scanner:
             name: 이름.
 
         Returns:
-            (URL을 아는지, 동사를 아는지).
+            (URL을 아는지, 동사를 아는지, `data`와 함께 보내는 호출이 없는지).
         """
-        url_known = method_known = True
+        url_known = method_known = data_kept = True
         accounted: set[int] = set()
         called: set[int] = set()
         scoped = self._scoped_nodes(owner)
@@ -560,7 +567,10 @@ class _Scanner:
             called.add(id(node.func))
             if self._sends_request(scope, node):
                 sent = [*node.args[:1], *(item.value for item in node.keywords if item.arg in ("url", "fullurl"))]
-                accounted.update(id(item) for item in sent if isinstance(item, ast.Name) and item.id == name)
+                named = [item for item in sent if isinstance(item, ast.Name) and item.id == name]
+                accounted.update(id(item) for item in named)
+                if named and _passes_data(node):
+                    data_kept = False
         for node, _ in scoped:
             if not (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == name):
                 continue
@@ -575,8 +585,8 @@ class _Scanner:
         for node, _ in scoped:
             escaped = isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)
             if escaped and id(node) not in accounted:
-                return False, False
-        return url_known, method_known
+                return False, False, data_kept
+        return url_known, method_known, data_kept
 
     def _scoped_nodes(self, owner: Definition) -> list[tuple[ast.AST, Definition]]:
         """정의 본문의 모든 노드를 그 노드를 평가하는 정의와 함께 돌려준다.
@@ -707,8 +717,8 @@ class _Scanner:
         if not (isinstance(callee, ExternalValue) and callee.dotted == "urllib.request.Request"):
             return None
         if isinstance(target, ast.Name):
-            url_known, method_known = self._request_uses(owner, target.id)
-            return _BuiltRequest(call, owner, url_known, method_known)
+            url_known, method_known, data_kept = self._request_uses(owner, target.id)
+            return _BuiltRequest(call, owner, url_known, method_known, data_kept)
         return _BuiltRequest(call, owner)
 
     def _urllib_method(self, request: _BuiltRequest, data: ast.expr | None) -> str | None:
@@ -730,6 +740,9 @@ class _Scanner:
             return self._method_value(request.scope, method, "urllib")
         if data is not None and not (isinstance(data, ast.Constant) and data.value is None):
             return _method_from_data(data)
+        if not request.data_kept:
+            # 같은 객체를 `data`와 함께 보낸 다른 호출이 `req.data`를 바꿨을 수 있다(앞뒤는 증명하지 않는다).
+            return None
         own_data, own_unknown = _argument_state(request.call, 1, "data")
         return None if own_unknown else _method_from_data(own_data)
 
@@ -1089,6 +1102,19 @@ def _argument(call: ast.Call, position: int, keyword: str) -> ast.expr | None:
     if any(isinstance(argument, ast.Starred) for argument in call.args[: position + 1]):
         return None
     return call.args[position] if position < len(call.args) else None
+
+
+def _passes_data(call: ast.Call) -> bool:
+    """urllib의 보내는 호출(`urlopen`·`OpenerDirector.open`)이 None이 아닐 수 있는 `data`를 넘기는지 본다.
+
+    Args:
+        call: 보내는 호출식.
+
+    Returns:
+        둘째 위치 인자나 `data=`가 None 리터럴이 아니거나, 풀기 인자에 들어 있을 수 있으면 True.
+    """
+    data, unknown = _argument_state(call, 1, "data")
+    return unknown or (data is not None and not (isinstance(data, ast.Constant) and data.value is None))
 
 
 def _argument_state(call: ast.Call, position: int, keyword: str) -> tuple[ast.expr | None, bool]:

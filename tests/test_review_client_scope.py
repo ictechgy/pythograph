@@ -89,9 +89,13 @@ def direct_edges(project: Path) -> set[tuple[str, str, str]]:
 
 
 def test_format_rejects_non_ascii_digits_and_mixed_numbering() -> None:
-    """`str.format`은 ASCII 숫자만 위치 인덱스로 보고 자동·수동 번호를 섞으면 실패한다(`int()` 크래시 방지)."""
+    """`str.format`은 십진 숫자만 위치 인덱스로 보고 자동·수동 번호를 섞으면 실패한다(`int()` 크래시 방지).
+
+    위 첨자 `²`는 십진 숫자가 아니라 키워드 이름이다. 아랍-인도 숫자 `٣`은 CPython이 인자 번호 3으로 읽으므로
+    (`"/{٣}/x".format("a", "b", "c", "d") == "/d/x"`) 키워드 이름으로 풀지 않고 보류한다.
+    """
     assert format_pieces("/{²}") is not None
-    assert format_pieces("/{٣}/x") is not None
+    assert format_pieces("/{٣}/x") is None
     assert format_pieces("/{}/{0}") is None
     assert format_pieces("/{0}/{}") is None
     assert format_pieces("/{0}/{1}") is not None

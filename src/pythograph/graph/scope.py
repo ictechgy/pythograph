@@ -328,7 +328,8 @@ class Resolver:
         module = self.index.definitions.get(symbol_id(scope.path, MODULE_NAME))
         if module is None:
             return None
-        return self._alias_candidates(module, self.bindings(module).names.get(node.id, []), depth)
+        found = self._alias_candidates(module, self.bindings(module).names.get(node.id, []), depth)
+        return self._with_rewrite(found, self._module_name_rewritten(module.path, node.id))
 
     def _alias_candidates(self, scope: Definition, bindings: list[Binding], depth: int) -> list[Value] | None:
         """묶음 목록의 후보 값을 구한다. 유일한 묶음이 이름 별칭이면 그 이름의 후보를 따라간다.
@@ -341,18 +342,50 @@ class Resolver:
         Returns:
             값 목록, 후보가 하나뿐이면 None.
         """
-        found = self._candidate_values(scope, bindings)
+        found = self._candidate_values(scope, bindings, depth)
         if found is not None:
             return found
         distinct = distinct_bindings(bindings)
-        if len(distinct) != 1 or depth >= MAX_VALUE_DEPTH:
+        if len(distinct) != 1:
             return None
-        only = distinct[0]
-        if only.kind == "assign" and isinstance(only.value, (ast.Name, ast.Attribute)):
-            return self.callee_candidates(scope, only.value, depth + 1)
-        if only.kind == "import" and only.binding is not None:
-            return self._route_candidates(self.symbols.resolve_binding(only.binding), depth + 1)
+        return self._followed_candidates(scope, distinct[0], depth)
+
+    def _followed_candidates(self, scope: Definition, binding: Binding, depth: int) -> list[Value] | None:
+        """묶음 하나가 이름 별칭(`send = go`)이나 import면 그것이 가리키는 이름의 후보를 따라간다.
+
+        Args:
+            scope: 묶음이 있는 범위.
+            binding: 묶음.
+            depth: 별칭을 따라간 깊이.
+
+        Returns:
+            값 목록, 가리키는 이름의 후보가 하나뿐이거나 따라갈 수 없는 묶음이면 None.
+        """
+        if depth >= MAX_VALUE_DEPTH:
+            return None
+        if binding.kind == "assign" and isinstance(binding.value, (ast.Name, ast.Attribute)):
+            return self.callee_candidates(scope, binding.value, depth + 1)
+        if binding.kind == "import" and binding.binding is not None:
+            return self._route_candidates(self.symbols.resolve_binding(binding.binding), depth + 1)
         return None
+
+    @staticmethod
+    def _with_rewrite(found: list[Value] | None, rewritten: bool) -> list[Value] | None:
+        """후보를 모은 이름을 다른 곳에서 다시 쓰면(`helper.go = local`) 모르는 값을 후보에 더한다.
+
+        속성 쓰기가 어느 호출보다 먼저 실행되는지는 증명하지 않는다. 후보가 모두 HTTP 함수여도 실제로 불리는 것은
+        덮어쓴 값일 수 있으므로, 소비자가 후보만 보고 호출을 사실로 내지 않게 한다.
+
+        Args:
+            found: 후보 값 목록 또는 None.
+            rewritten: 그 이름을 모듈 본문 밖에서 다시 쓰는지.
+
+        Returns:
+            다시 쓰면 모르는 값을 더한 목록, 아니면 그대로.
+        """
+        if found is None or not rewritten:
+            return found
+        return [*found, UnknownValue("rebound-global")]
 
     def _route_candidates(self, symbol: Symbol | None, depth: int) -> list[Value] | None:
         """import로 닿은 이름이 거쳐 온 모듈 가운데 그 이름을 여러 대상으로 묶은 곳이 있으면 그 후보를 돌려준다.
@@ -371,19 +404,22 @@ class Resolver:
         route = list(getattr(symbol, "via", ()))
         if isinstance(symbol, ValueSymbol):
             route.append((symbol.path, symbol.name))
+        rewritten = False
         for path, name in route:
             module = self.index.definitions.get(symbol_id(path, MODULE_NAME))
             if module is None:
                 continue
+            # 후보를 찾은 경유지와 그보다 쓰는 쪽에 가까운 경유지의 이름을 다시 쓰면 후보가 아닌 값이 불릴 수 있다.
+            rewritten = rewritten or self._module_name_rewritten(path, name)
             bindings = self.bindings(module).names.get(name, [])
-            found = self._candidate_values(module, bindings)
+            found = self._candidate_values(module, bindings, depth)
             if found is not None:
-                return found
+                return self._with_rewrite(found, rewritten)
             distinct = distinct_bindings(bindings)
             if len(distinct) == 1 and distinct[0].kind == "assign" and depth < MAX_VALUE_DEPTH:
                 value = distinct[0].value
                 if isinstance(value, (ast.Name, ast.Attribute)):
-                    return self.callee_candidates(module, value, depth + 1)
+                    return self._with_rewrite(self.callee_candidates(module, value, depth + 1), rewritten)
         return None
 
     def callee_candidates(self, scope: Definition, expr: ast.expr, depth: int = 0) -> list[Value] | None:
@@ -415,14 +451,20 @@ class Resolver:
         )
         if module is None:
             return None
-        return self._alias_candidates(module, self.bindings(module).names.get(expr.attr, []), depth + 1)
+        found = self._alias_candidates(module, self.bindings(module).names.get(expr.attr, []), depth + 1)
+        return self._with_rewrite(found, self._module_name_rewritten(module.path, expr.attr))
 
-    def _candidate_values(self, scope: Definition, bindings: list[Binding]) -> list[Value] | None:
-        """묶음 목록이 둘 이상이면 묶음마다 값을 푼다.
+    def _candidate_values(self, scope: Definition, bindings: list[Binding], depth: int = 0) -> list[Value] | None:
+        """묶음 목록이 둘 이상이면 묶음마다 값을 풀고, 묶음이 가리키는 이름도 여러 후보면 그 후보를 모두 합친다.
+
+        `from helper import go` 뒤 `if False: from requests import post as go`에서 첫 묶음은 `helper.go`의 후보
+        (`get`·`post`)를 모두 물려받는다. 묶음마다 이름 해석기가 고른 값 하나만 쓰면, `helper`의 마지막 묶음(`post`)과
+        두 번째 묶음(`post`)이 같아 보여 실제로 불리는 `get`이 후보에서 사라진다.
 
         Args:
             scope: 묶음이 있는 범위.
             bindings: 묶음 목록.
+            depth: 별칭을 따라간 깊이.
 
         Returns:
             값 목록, 서로 다른 묶음이 둘 미만이면 None.
@@ -430,7 +472,11 @@ class Resolver:
         distinct = distinct_bindings(bindings)
         if len(distinct) < 2:
             return None
-        return [self._single_binding(scope, binding, 0) for binding in distinct]
+        values: list[Value] = []
+        for binding in distinct:
+            nested = self._followed_candidates(scope, binding, depth)
+            values.extend(nested if nested is not None else [self._single_binding(scope, binding, 0)])
+        return values
 
     def _binding_value(self, scope: Definition, name: str, bindings: list[Binding], depth: int) -> Value:
         """지역 묶음의 값을 푼다. 두 번 이상 묶였으면 모른다.
