@@ -13,11 +13,12 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 from pythograph.routes.classes import ClassInfo, analyze_class, class_attribute, instance_may_set
 from pythograph.routes.model import Location
-from pythograph.source.evaluate import Evaluator
+from pythograph.source.evaluate import UNKNOWN, Evaluator
 from pythograph.source.symbols import (
     ExternalSymbol,
     ModuleSymbol,
@@ -29,6 +30,8 @@ from pythograph.source.symbols import (
 
 #: include를 따라가는 최대 중첩 깊이다.
 MAX_INCLUDE_DEPTH = 32
+# `urlpatterns *= n`으로 되풀이해 둘 항목 수의 상한. 넘으면 항목 수를 모르는 목록으로 둔다.
+_MAX_REPEATED_ENTRIES = 256
 
 
 @dataclass(frozen=True)
@@ -114,6 +117,8 @@ class Include:
 
 #: URL 패턴 트리 항목이다.
 Entry = Endpoint | Opaque | Include
+#: 이 모듈에서 이름으로 부를 수 있는 함수 정의다(이름에 바로 묶은 람다 포함).
+_Function = ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda
 
 #: include 대상 해석 결과다: (하위 패턴 목록, 그 대상이 가리키는 살아 있는 목록 객체 또는 None).
 _Included = tuple[list[Entry], list[object] | None]
@@ -386,7 +391,7 @@ class _ModuleInterpreter:
         self._foreign: dict[int, list[object]] = {}
         self._cloned = False
         self._late: list[tuple[list[object], Opaque]] = []
-        self._functions: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] | None = None
+        self._functions: dict[str, list[_Function]] | None = None
 
     def run(self, statements: list[ast.stmt], conditional: bool) -> None:
         """문장 목록을 순서대로 해석한다.
@@ -496,8 +501,10 @@ class _ModuleInterpreter:
         """누적 대입을 연산자에 따라 해석한다.
 
         `+=`만 항목을 더한다. `urlpatterns *= 0`은 같은 목록 객체를 비우고(별칭과 `include`가 문 목록에도 보인다),
-        `*= 1` 이상은 같은 패턴을 되풀이할 뿐이다. 횟수를 모르는 `*=`와 그 밖의 연산자는 항목을 뺄 수 있으므로 기존
-        항목을 확정하지 않는다.
+        `*= n`(n ≥ 2)은 같은 목록에 항목을 n번 되풀이해 둔다. 되풀이한 개수를 지켜야 뒤의 `pop()`·`del urlpatterns[0]`이
+        남기는 항목이 맞는다(`[path("old/", v)] * 2`에서 하나를 빼도 `/old/`는 남는다). 횟수를 모르거나 되풀이한
+        항목 수가 상한(`_MAX_REPEATED_ENTRIES`)을 넘는 `*=`와 그 밖의 연산자는 항목 수를 모르므로 기존 항목을 확정하지
+        않는다(그 뒤의 `pop()`·`del`도 한계를 남긴다).
 
         Args:
             statement: 누적 대입 문장.
@@ -521,7 +528,10 @@ class _ModuleInterpreter:
             if count <= 0:
                 patterns.clear()
                 self._late_change(patterns, statement)
-            return
+                return
+            if len(patterns) * count <= _MAX_REPEATED_ENTRIES:
+                patterns.extend(list(patterns) * (count - 1))
+                return
         self._poison(root.id, statement, True)
 
     def finish(self) -> None:
@@ -746,23 +756,35 @@ class _ModuleInterpreter:
           항목을 조건부로 내린다. 이 모듈의 함수면 그 매개변수를 더하기만 하는지 본문에서 확인한다.
         - 추적하는 이름에 건 모르는 메서드 호출(`router.registry.extend(…)`, `urlpatterns.pop()`).
         - 이 모듈의 함수 호출이면 그 함수 본문이 읽는 전역 이름(`def setup(): router.register(…)` 뒤 `setup()`).
+        - 모르는 함수에 넘긴 이 모듈의 함수 이름(`atexit.register(peek)`). 받은 쪽이 그 함수를 부를 수 있다.
+
+        식을 실행해도 평가되지 않는 자리는 보지 않는다(`_evaluated_nodes`): 이름에 바로 묶은 람다의 본문
+        (`lazy = lambda: inspect_urls(r.urls)`는 `lazy()`를 부를 때 실행된다), 정적으로 거짓인 `DEBUG and …`의 뒤쪽.
+        평가되는지 모르는 자리(`cond and inspect_urls(r.urls)`)의 `r.urls`는 조건부 읽기다. 무조건 읽기로 굳히면 그
+        뒤의 `r.trailing_slash = ""`가 무시되어 `/x`가 `/x/`로 나온다.
 
         Args:
             node: 식.
             conditional: 조건문 안인지.
         """
-        self._read_routers(node, conditional)
-        for call in ast.walk(node):
+        evaluated = _evaluated_nodes(node, self._static_truth)
+        certainty = {id(item): certain for item, certain in evaluated}
+        self._read_routers(evaluated, conditional)
+        for call, certain in evaluated:
             if not isinstance(call, ast.Call) or self._known_call(call):
                 continue
             for position, argument in enumerate([*call.args, *(keyword.value for keyword in call.keywords)]):
                 for inner in _passed_objects(argument):
+                    if id(inner) not in certainty:
+                        continue
                     if isinstance(inner, ast.Name):
                         self._poison(inner.id, call, self._argument_may_remove(call, position))
+                        for function in self._functions_named(inner.id):
+                            self._poison_function_body(function, call)
                         continue
                     # `reset(r.urls)`는 라우터가 기억한 목록 객체 자체를 넘긴다. 받은 쪽의 `xs.clear()`는 다음
                     # `r.urls`에도 보인다.
-                    live = self._live_list(inner, conditional)
+                    live = self._live_list(inner, conditional or not certain or not certainty[id(inner)])
                     if live is not None:
                         self._poison_list(live, call, self._argument_may_remove(call, position))
             root: ast.expr = call.func
@@ -801,32 +823,66 @@ class _ModuleInterpreter:
             "rest_framework.routers.SimpleRouter",
         )
 
-    def _read_routers(self, node: ast.expr, conditional: bool) -> None:
+    def _read_routers(self, evaluated: list[tuple[ast.AST, bool]], conditional: bool) -> None:
         """식이 실행하면서 읽는 이 모듈 라우터의 `urls`를 기억시킨다.
 
         DRF `BaseRouter.urls`는 어떤 쓰임이든 처음 읽을 때 `_urls`를 만든다. `n = len(r.urls)`도 기억을 만들므로 그
-        뒤의 `r.trailing_slash = ""`는 다음 `r.urls`에 보이지 않는다. 조건식의 가지·단락 평가·람다 본문처럼 실행되는지
-        모르는 자리의 읽기는 조건부 읽기다.
+        뒤의 `r.trailing_slash = ""`는 다음 `r.urls`에 보이지 않는다. 조건식의 가지·단락 평가·인자로 넘긴 람다의
+        본문처럼 실행되는지 모르는 자리의 읽기는 조건부 읽기다.
 
         Args:
-            node: 식.
+            evaluated: 식을 실행할 때 평가되는 노드와 확실성(`_evaluated_nodes`).
             conditional: 조건문 안인지.
         """
-        for attribute, certain in _evaluated_attributes(node):
+        for attribute, certain in evaluated:
+            if not isinstance(attribute, ast.Attribute):
+                continue
             if attribute.attr == "urls" and isinstance(attribute.value, ast.Name):
                 router = self.namespace.get(attribute.value.id)
                 if isinstance(router, RouterState):
                     self._router_cache(router, attribute, conditional or not certain)
 
-    def _local_functions(self, call: ast.Call) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
-        """호출이 실행할 수 있는 이 모듈의 함수 정의를 이름으로 찾는다.
+    def _static_truth(self, node: ast.expr) -> bool | None:
+        """단락 평가·조건식의 피연산자가 정적으로 참인지 거짓인지 본다.
 
-        모듈 맨 위뿐 아니라 `if`·`try` 블록과 클래스 안의 정의도 모은다(`Helper.reset()`, `if DEBUG: def reset(): …`).
-        클래스 이름을 부르면 그 클래스의 `__init__`·`__new__`가 돈다. 이름만 맞추므로 같은 이름의 다른 정의도
-        들어온다(더 넓게 의심하는 쪽이다).
+        상수와 정적 값으로 증명된 이름(`DEBUG = False`), 그 `not`만 판정한다. 그 밖은 모른다.
+
+        Args:
+            node: 피연산자 식.
+
+        Returns:
+            참·거짓, 모르면 None.
+        """
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            inner = self._static_truth(node.operand)
+            return None if inner is None else not inner
+        if not isinstance(node, (ast.Name, ast.Constant)):
+            return None
+        value = self.reader.evaluator.value(self.path, node)
+        return None if value is UNKNOWN else bool(value)
+
+    def _local_functions(self, call: ast.Call) -> list[_Function]:
+        """호출이 실행할 수 있는 이 모듈의 함수 정의를 이름으로 찾는다.
 
         Args:
             call: 호출 식.
+
+        Returns:
+            함수 정의 목록(이 모듈에 그런 이름의 정의가 없으면 빈 목록).
+        """
+        func = call.func
+        name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)
+        return self._functions_named(name) if name is not None else []
+
+    def _functions_named(self, name: str) -> list[_Function]:
+        """이 모듈에서 그 이름으로 부를 수 있는 함수 정의를 찾는다.
+
+        모듈 맨 위뿐 아니라 `if`·`try` 블록과 클래스 안의 정의도 모은다(`Helper.reset()`, `if DEBUG: def reset(): …`).
+        클래스 이름을 부르면 그 클래스의 `__init__`·`__new__`가 돈다. 이름에 바로 묶은 람다(`lazy = lambda: …`)도
+        함수다. 이름만 맞추므로 같은 이름의 다른 정의도 들어온다(더 넓게 의심하는 쪽이다).
+
+        Args:
+            name: 이름.
 
         Returns:
             함수 정의 목록(이 모듈에 그런 이름의 정의가 없으면 빈 목록).
@@ -844,9 +900,10 @@ class _ModuleInterpreter:
                         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
                         and item.name in ("__init__", "__new__")
                     )
-        func = call.func
-        name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)
-        return self._functions.get(name, []) if name is not None else []
+                else:
+                    for bound, function in _named_lambdas(node):
+                        self._functions.setdefault(bound, []).append(function)
+        return self._functions.get(name, [])
 
     def _argument_may_remove(self, call: ast.Call, position: int) -> bool:
         """호출이 인자로 받은 목록의 기존 항목을 빼거나 바꿀 수 있는지 본다.
@@ -865,7 +922,7 @@ class _ModuleInterpreter:
         if len(functions) != 1 or any(isinstance(argument, ast.Starred) for argument in call.args):
             return True
         function = functions[0]
-        if function.name in ("__init__", "__new__"):
+        if not isinstance(function, ast.Lambda) and function.name in ("__init__", "__new__"):
             return True
         positional = [*function.args.posonlyargs, *function.args.args]
         if position < len(call.args):
@@ -943,9 +1000,18 @@ class _ModuleInterpreter:
             node: 위치 노드.
         """
         for function in self._local_functions(call):
-            for used in sorted({item.id for item in ast.walk(function) if isinstance(item, ast.Name)}):
-                if isinstance(self.namespace.get(used), (list, RouterState)):
-                    self._poison(used, node, self._may_remove(function, used))
+            self._poison_function_body(function, node)
+
+    def _poison_function_body(self, function: _Function, node: ast.AST) -> None:
+        """함수 본문이 읽는 이름 가운데 추적하는 목록·라우터를 모르는 상태로 바꾼다.
+
+        Args:
+            function: 실행될 수 있는 함수 정의(람다 포함).
+            node: 위치 노드.
+        """
+        for used in sorted({item.id for item in ast.walk(function) if isinstance(item, ast.Name)}):
+            if isinstance(self.namespace.get(used), (list, RouterState)):
+                self._poison(used, node, self._may_remove(function, used))
 
     def _transformed(self, name: str, node: ast.expr, value: object, conditional: bool) -> object:
         """알 수 없는 호출로 목록을 바꾸면(`urlpatterns = helper(urlpatterns)`) 기존 항목과 불투명 항목을 남긴다.
@@ -2052,33 +2118,43 @@ def _passed_objects(argument: ast.expr) -> list[ast.Name | ast.Attribute]:
     return found
 
 
-def _evaluated_attributes(node: ast.expr) -> list[tuple[ast.Attribute, bool]]:
-    """식을 실행할 때 평가되는 속성 접근을 (노드, 반드시 평가되는지)로 모은다.
+def _evaluated_nodes(node: ast.expr, truth: Callable[[ast.expr], bool | None]) -> list[tuple[ast.AST, bool]]:
+    """식을 실행할 때 평가되는 하위 노드를 (노드, 반드시 평가되는지)로 모은다.
 
     조건식의 가지, 단락 평가의 둘째 이후 피연산자, 연쇄 비교의 셋째 이후 피연산자(`0 > 1 > len(r.urls)`는 앞 비교가
-    거짓이면 `len(r.urls)`를 평가하지 않는다), 내포식의 첫 iterable 밖 부분은 평가되는지 모른다. 람다 본문은 정의할
-    때 평가되지 않으므로 보지 않는다(기본값만 본다).
+    거짓이면 `len(r.urls)`를 평가하지 않는다), 내포식의 첫 iterable 밖 부분은 평가되는지 모른다. 앞 피연산자가 정적으로
+    판정되면(`DEBUG = False` 뒤의 `DEBUG and inspect_urls(r.urls)`) 평가되지 않는 쪽은 아예 넣지 않는다.
+
+    람다 본문은 정의할 때 평가되지 않는다(기본값만 평가된다). 식 자체가 람다면(`lazy = lambda: …`) 본문을 넣지
+    않는다. 그 이름을 부르는 자리에서 따로 본다(`_functions_named`). 다른 식 안에 든 람다
+    (`sorted(xs, key=lambda x: len(r.urls))`)는 받은 쪽이 부를 수 있으므로 본문을 평가되는지 모르는 자리로 넣는다.
 
     Args:
         node: 식.
+        truth: 피연산자가 정적으로 참·거짓인지 알려 주는 함수(모르면 None).
 
     Returns:
-        (속성 노드, 반드시 평가되면 True) 목록.
+        (노드, 반드시 평가되면 True) 목록.
     """
-    found: list[tuple[ast.Attribute, bool]] = []
+    found: list[tuple[ast.AST, bool]] = []
     pending: list[tuple[ast.AST, bool]] = [(node, True)]
     while pending:
         current, certain = pending.pop()
-        if isinstance(current, ast.Attribute):
-            found.append((current, certain))
+        found.append((current, certain))
         if isinstance(current, ast.Lambda):
             defaults = [*current.args.defaults, *(item for item in current.args.kw_defaults if item is not None)]
             pending.extend((item, certain) for item in defaults)
+            if current is not node:
+                pending.append((current.body, False))
         elif isinstance(current, ast.IfExp):
-            pending.extend([(current.test, certain), (current.body, False), (current.orelse, False)])
+            verdict = truth(current.test)
+            pending.append((current.test, certain))
+            if verdict is not False:
+                pending.append((current.body, certain and verdict is True))
+            if verdict is not True:
+                pending.append((current.orelse, certain and verdict is False))
         elif isinstance(current, ast.BoolOp):
-            pending.append((current.values[0], certain))
-            pending.extend((item, False) for item in current.values[1:])
+            pending.extend(_short_circuit(current, certain, truth))
         elif isinstance(current, ast.Compare):
             pending.extend([(current.left, certain), (current.comparators[0], certain)])
             pending.extend((item, False) for item in current.comparators[1:])
@@ -2094,6 +2170,50 @@ def _evaluated_attributes(node: ast.expr) -> list[tuple[ast.Attribute, bool]]:
         else:
             pending.extend((child, certain) for child in ast.iter_child_nodes(current))
     return found
+
+
+def _short_circuit(
+    node: ast.BoolOp, certain: bool, truth: Callable[[ast.expr], bool | None]
+) -> list[tuple[ast.AST, bool]]:
+    """`and`·`or`의 피연산자 가운데 평가될 수 있는 것을 (노드, 반드시 평가되는지)로 돌려준다.
+
+    첫 피연산자는 언제나 평가된다. 앞 피연산자가 단락을 정적으로 확정하면(`False and …`, `True or …`) 뒤는 평가되지
+    않고, 정적으로 통과하면(`True and …`) 다음 피연산자도 같은 확실성으로 평가된다. 모르면 뒤는 평가되는지 모른다.
+
+    Args:
+        node: 불 연산 식.
+        certain: 이 식이 반드시 평가되는지.
+        truth: 피연산자가 정적으로 참·거짓인지 알려 주는 함수(모르면 None).
+
+    Returns:
+        (피연산자, 반드시 평가되면 True) 목록.
+    """
+    reached: list[tuple[ast.AST, bool]] = []
+    stops_on = isinstance(node.op, ast.Or)
+    for operand in node.values:
+        reached.append((operand, certain))
+        verdict = truth(operand)
+        if verdict is stops_on:
+            break
+        if verdict is None:
+            certain = False
+    return reached
+
+
+def _named_lambdas(node: ast.AST) -> list[tuple[str, ast.Lambda]]:
+    """문장·식이 람다를 이름에 바로 묶으면 (이름, 람다)를 돌려준다(`lazy = lambda: …`, `lazy: F = lambda: …`,
+    `(lazy := lambda: …)`).
+
+    Args:
+        node: AST 노드.
+
+    Returns:
+        (이름, 람다) 목록(그런 묶음이 아니면 빈 목록).
+    """
+    if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) or not isinstance(node.value, ast.Lambda):
+        return []
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    return [(target.id, node.value) for target in targets if isinstance(target, ast.Name)]
 
 
 def _mark_conditional(entries: list[Entry] | list[object]) -> list[Entry]:

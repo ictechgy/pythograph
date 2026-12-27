@@ -184,7 +184,8 @@ class _ArgumentFlow:
 
     `narrow(Custom)`이 `def narrow(Other)`의 `Other`에 `Custom`을 넘기면 `Other.http_method_names`의 변경은
     `Custom`의 변경이다. 함수가 호출 말고 다른 식으로 쓰이거나(값으로 넘기기), 인자를 프로젝트 클래스로 풀지 못하면
-    무엇을 넘기는지 모른다.
+    무엇을 넘기는지 모른다. 호출 지점은 철자가 아니라 풀린 함수로 찾는다: `from hooks import narrow as restrict`의
+    `restrict(Custom)`도 그 함수의 호출이다.
     """
 
     def __init__(self, symbols: SymbolTable) -> None:
@@ -196,6 +197,8 @@ class _ArgumentFlow:
         self.symbols = symbols
         self._parents: dict[str, dict[int, ast.AST]] = {}
         self._found: dict[tuple[int, str], list[ProjectSymbol] | None] = {}
+        # `from x import A as B`의 A → {B}다(테스트 경로 제외). 처음 쓸 때 프로젝트 전체에서 한 번 모은다.
+        self._renames: dict[str, set[str]] | None = None
 
     def parents(self, path: str, tree: ast.AST) -> dict[int, ast.AST]:
         """모듈의 부모 표를 돌려준다(모듈마다 한 번 만든다).
@@ -220,9 +223,13 @@ class _ArgumentFlow:
             module: 그 범위의 부모 노드(모듈 수준 함수인지 본다).
 
         Returns:
-            클래스 목록(호출이 없으면 빈 목록), 넘기는 값을 모두 풀지 못하면 None.
+            클래스 목록, 넘기는 값을 모두 풀지 못했거나 호출 지점을 하나도 찾지 못했으면 None.
         """
         if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) or not isinstance(module, ast.Module):
+            return None
+        if function.decorator_list or _binds_locally(function, parameter):
+            # 장식한 함수는 장식자가 돌려준 객체가 불린다(프레임워크가 부르는 수신자 등). 본문이 매개변수를 다시
+            # 묶으면 수신자는 넘긴 클래스가 아닐 수 있다.
             return None
         key = (id(function), parameter)
         if key not in self._found:
@@ -238,22 +245,24 @@ class _ArgumentFlow:
             parameter: 매개변수 이름.
 
         Returns:
-            클래스 목록, 하나라도 풀지 못하면 None.
+            클래스 목록, 하나라도 풀지 못했거나 호출 지점이 없으면 None. 호출 지점을 찾지 못한 함수도 프로젝트 밖
+            코드·점 경로 문자열 설정·동적 조회로 불릴 수 있으므로, 영향받는 클래스가 없다고 확정하지 않는다.
         """
         positional = [item.arg for item in (*function.args.posonlyargs, *function.args.args)]
         position = positional.index(parameter) if parameter in positional else None
         keyword = parameter if parameter not in [item.arg for item in function.args.posonlyargs] else None
         if parameter in (getattr(function.args.vararg, "arg", None), getattr(function.args.kwarg, "arg", None)):
             return None
+        spellings = self._spellings(function.name)
         found: list[ProjectSymbol] = []
         for path in self.symbols.project.python_files():
             text = None if is_test_path(path) else self.symbols.project.read_text(path)
-            index = self.symbols.index(path) if text is not None and function.name in text else None
+            index = self.symbols.index(path) if text is not None and any(name in text for name in spellings) else None
             if index is None:
                 continue
             parents = self.parents(path, index.module.tree)
             for node in ast.walk(index.module.tree):
-                if not self._refers(path, node, function, parents):
+                if not self._refers(path, node, function, spellings):
                     continue
                 call = parents.get(id(node))
                 if not (isinstance(call, ast.Call) and call.func is node):
@@ -262,22 +271,62 @@ class _ArgumentFlow:
                 if passed is None:
                     return None
                 found.append(passed)
-        return found
+        return found or None
 
-    def _refers(self, path: str, node: ast.AST, function: ast.AST, parents: dict[int, ast.AST]) -> bool:
-        """노드가 그 함수를 가리키는 이름·속성 읽기인지 본다.
+    def _spellings(self, name: str) -> frozenset[str]:
+        """함수를 가리킬 수 있는 이름 철자를 모은다(정의 이름과 import 별칭 사슬).
+
+        `from site_pkg.hooks import narrow as restrict`는 같은 함수를 `restrict`로 부르고, 그 이름을 다시
+        `from … import restrict as again`으로 가져올 수도 있다. 철자는 훑을 자리를 줄이는 거름일 뿐이고, 그 함수인지는
+        `_refers`가 이름 해석으로 정한다.
+
+        Args:
+            name: 함수 정의 이름.
+
+        Returns:
+            철자 집합.
+        """
+        if self._renames is None:
+            self._renames = self._import_renames()
+        names = {name}
+        pending = [name]
+        while pending:
+            for alias in self._renames.get(pending.pop(), ()):
+                if alias not in names:
+                    names.add(alias)
+                    pending.append(alias)
+        return frozenset(names)
+
+    def _import_renames(self) -> dict[str, set[str]]:
+        """프로젝트(테스트 경로 제외)의 `from … import A as B`를 A → {B}로 모은다.
+
+        Returns:
+            가져온 이름 → 별칭 집합.
+        """
+        renames: dict[str, set[str]] = {}
+        for path in self.symbols.project.python_files():
+            text = None if is_test_path(path) else self.symbols.project.read_text(path)
+            index = self.symbols.index(path) if text is not None and " as " in text else None
+            for node in ast.walk(index.module.tree) if index is not None else ():
+                for alias in node.names if isinstance(node, ast.ImportFrom) else ():
+                    if alias.asname is not None and alias.asname != alias.name:
+                        renames.setdefault(alias.name, set()).add(alias.asname)
+        return renames
+
+    def _refers(self, path: str, node: ast.AST, function: ast.AST, spellings: frozenset[str]) -> bool:
+        """노드가 그 함수를 가리키는 이름·속성 읽기인지 본다(철자가 아니라 풀린 심볼로 정한다).
 
         Args:
             path: 모듈 경로.
             node: 구문 노드.
             function: 함수 정의.
-            parents: 부모 표.
+            spellings: 그 함수를 가리킬 수 있는 이름 철자(`_spellings`).
 
         Returns:
             가리키면 True.
         """
         name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
-        if name != getattr(function, "name", None) or not isinstance(getattr(node, "ctx", None), ast.Load):
+        if name not in spellings or not isinstance(getattr(node, "ctx", None), ast.Load):
             return False
         assert isinstance(node, (ast.Name, ast.Attribute))
         resolved = self.symbols.resolve_expr(path, node)
@@ -504,7 +553,7 @@ class _Scanner:
             first: 둘러싼 메서드의 첫 매개변수 이름.
 
         Returns:
-            프로젝트 클래스 목록(매개변수에 아무것도 넘기지 않으면 빈 목록), 풀지 못하면 None.
+            프로젝트 클래스 목록, 풀지 못하면 None.
         """
         root = value
         while isinstance(root, ast.Attribute):

@@ -557,6 +557,25 @@ def strip_leading_dynamic_prefix(pieces: tuple[Piece, ...]) -> tuple[tuple[Piece
     return pieces, False
 
 
+def _distinct(entries: tuple[Entry, ...]) -> Iterator[Entry]:
+    """한 목록 안에서 같은 항목 객체를 처음 한 번만 낸다.
+
+    `urlpatterns *= 2`는 같은 패턴 객체를 목록에 되풀이해 둔다. Django는 먼저 맞는 패턴을 쓰므로 뒤의 같은 객체는
+    닿지 않는다. 되풀이한 만큼 같은 사실·한계를 거듭 내지 않는다.
+
+    Args:
+        entries: 항목 목록.
+
+    Yields:
+        처음 나온 항목.
+    """
+    seen: set[int] = set()
+    for entry in entries:
+        if id(entry) not in seen:
+            seen.add(id(entry))
+            yield entry
+
+
 def _flatten(
     entries: tuple[Entry, ...], pieces: tuple[Piece, ...], conditional: bool, budget: _FlattenBudget
 ) -> Iterator[_Flat]:
@@ -565,7 +584,8 @@ def _flatten(
     같은 모듈을 여러 경로로 include하면(다이아몬드) 걷는 걸음 수가 include 깊이의 지수로 늘 수 있다. 같은 하위 목록을
     두 번째부터 펴는 동안 지난 걸음은 낸 항목뿐 아니라 다시 들어간 include까지 예산(`_FlattenBudget`)에서 빼고, 예산이
     떨어지면 멈춘다(호출자가 한계를 낸다). 낸 항목만 세면 말단이 빈 목록인 다이아몬드는 아무것도 내지 않으면서 2^깊이
-    걸음을 걷는다. 재귀 대신 명시적 스택을 써 깊은 include에서도 스택이 넘치지 않는다.
+    걸음을 걷는다. 재귀 대신 명시적 스택을 써 깊은 include에서도 스택이 넘치지 않는다. 한 목록에 같은 항목 객체가
+    여러 번 들어 있으면(`urlpatterns *= 2`) 한 번만 편다(`_distinct`).
 
     Args:
         entries: 항목 목록.
@@ -576,7 +596,9 @@ def _flatten(
     Yields:
         편 항목.
     """
-    pending: list[tuple[Iterator[Entry], tuple[Piece, ...], bool, bool]] = [(iter(entries), pieces, conditional, False)]
+    pending: list[tuple[Iterator[Entry], tuple[Piece, ...], bool, bool]] = [
+        (_distinct(entries), pieces, conditional, False)
+    ]
     while pending:
         iterator, prefix, outer, repeated = pending[-1]
         entry = next(iterator, None)
@@ -589,7 +611,7 @@ def _flatten(
             again = repeated or budget.seen_before(entry)
             if again and not budget.spend():
                 return
-            pending.append((iter(entry.children), (*prefix, entry.piece), is_conditional, again))
+            pending.append((_distinct(entry.children), (*prefix, entry.piece), is_conditional, again))
             continue
         if repeated and not budget.spend():
             return
