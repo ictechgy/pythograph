@@ -422,10 +422,7 @@ class _ModuleInterpreter:
                 self._write_target(statement.target, statement.value, statement, conditional)
         elif isinstance(statement, ast.AugAssign):
             self._escapes(statement.value, conditional)
-            if isinstance(statement.target, ast.Name):
-                self._augment(statement.target.id, statement.value, conditional)
-            else:
-                self._write_target(statement.target, None, statement, conditional)
+            self._augmented(statement, conditional)
         elif isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
             self._call_statement(statement.value, conditional)
         elif isinstance(statement, ast.Expr):
@@ -450,11 +447,82 @@ class _ModuleInterpreter:
         elif isinstance(statement, ast.Delete):
             for target in statement.targets:
                 self._write_target(target, None, statement, conditional)
+        elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            self._definition(statement, conditional)
         else:
-            # `assert r.urls`, 장식자·기본값처럼 문장을 실행하면서 평가하는 식도 읽기와 호출을 일으킨다.
+            # `assert r.urls`처럼 문장을 실행하면서 평가하는 식도 읽기와 호출을 일으킨다.
             for child in ast.iter_child_nodes(statement):
                 if isinstance(child, ast.expr):
                     self._escapes(child, conditional)
+
+    def _definition(self, statement: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, conditional: bool) -> None:
+        """`def`·`class` 문장을 실행할 때 평가되는 식을 반영한다.
+
+        장식자, 매개변수 기본값(`def f(a=r.urls): …`), 클래스의 기반·키워드는 정의 문장을 실행하는 그 자리에서
+        평가된다. `r.urls`를 기본값으로 읽으면 그때 라우터가 목록을 기억한다. 주석은 평가 시점이 설정에 따라 다르고
+        (`from __future__ import annotations`, 3.14의 지연 평가) 클래스 본문은 자기 이름공간에서 실행되므로, 둘의 읽기와
+        호출은 실행 여부를 모르는 것으로 본다(이 모듈 이름을 다시 묶는 문장으로 해석하지 않는다). 함수 본문은 호출할
+        때 실행된다(`_poison_function_globals`).
+
+        Args:
+            statement: 정의 문장.
+            conditional: 조건문 안인지.
+        """
+        eager: list[ast.expr] = list(statement.decorator_list)
+        lazy: list[ast.AST] = []
+        if isinstance(statement, ast.ClassDef):
+            eager.extend([*statement.bases, *(keyword.value for keyword in statement.keywords)])
+            lazy.extend(statement.body)
+        else:
+            arguments = statement.args
+            eager.extend([*arguments.defaults, *(item for item in arguments.kw_defaults if item is not None)])
+            named = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]
+            lazy.extend(item.annotation for item in named if item is not None and item.annotation is not None)
+            if statement.returns is not None:
+                lazy.append(statement.returns)
+        for expression in eager:
+            self._escapes(expression, conditional)
+        pending = lazy
+        while pending:
+            current = pending.pop()
+            if isinstance(current, ast.expr):
+                self._escapes(current, True)
+            elif not isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                pending.extend(ast.iter_child_nodes(current))
+            else:
+                self._definition(current, True)
+
+    def _augmented(self, statement: ast.AugAssign, conditional: bool) -> None:
+        """누적 대입을 연산자에 따라 해석한다.
+
+        `+=`만 항목을 더한다. `urlpatterns *= 0`은 같은 목록 객체를 비우고(별칭과 `include`가 문 목록에도 보인다),
+        `*= 1` 이상은 같은 패턴을 되풀이할 뿐이다. 횟수를 모르는 `*=`와 그 밖의 연산자는 항목을 뺄 수 있으므로 기존
+        항목을 확정하지 않는다.
+
+        Args:
+            statement: 누적 대입 문장.
+            conditional: 조건문 안인지.
+        """
+        target = statement.target
+        if isinstance(statement.op, ast.Add):
+            if isinstance(target, ast.Name):
+                self._augment(target.id, statement.value, conditional)
+            else:
+                self._write_target(target, None, statement, conditional)
+            return
+        root: ast.expr = target
+        while isinstance(root, (ast.Attribute, ast.Subscript, ast.Starred)):
+            root = root.value
+        if not isinstance(root, ast.Name):
+            return
+        patterns = self.namespace.get(root.id) if root is target else None
+        count = self.reader.evaluator.value(self.path, statement.value) if isinstance(statement.op, ast.Mult) else None
+        if isinstance(patterns, list) and isinstance(count, int) and not conditional:
+            if count <= 0:
+                patterns.clear()
+                self._late_change(patterns, statement)
+            return
+        self._poison(root.id, statement, True)
 
     def finish(self) -> None:
         """모듈 해석이 끝난 뒤, include한 뒤에 바뀐 목록을 include 자리에 다시 싣는다.
@@ -688,9 +756,15 @@ class _ModuleInterpreter:
             if not isinstance(call, ast.Call) or self._known_call(call):
                 continue
             for position, argument in enumerate([*call.args, *(keyword.value for keyword in call.keywords)]):
-                inner = argument.value if isinstance(argument, ast.Starred) else argument
-                if isinstance(inner, ast.Name):
-                    self._poison(inner.id, call, self._argument_may_remove(call, position))
+                for inner in _passed_objects(argument):
+                    if isinstance(inner, ast.Name):
+                        self._poison(inner.id, call, self._argument_may_remove(call, position))
+                        continue
+                    # `reset(r.urls)`는 라우터가 기억한 목록 객체 자체를 넘긴다. 받은 쪽의 `xs.clear()`는 다음
+                    # `r.urls`에도 보인다.
+                    live = self._live_list(inner, conditional)
+                    if live is not None:
+                        self._poison_list(live, call, self._argument_may_remove(call, position))
             root: ast.expr = call.func
             while isinstance(root, (ast.Attribute, ast.Subscript)):
                 root = root.value
@@ -1950,10 +2024,39 @@ def _concatenates(value: ast.expr, name: str) -> bool:
     return False
 
 
+def _passed_objects(argument: ast.expr) -> list[ast.Name | ast.Attribute]:
+    """호출 인자 식이 객체 그대로 넘길 수 있는 이름·`<x>.urls` 속성 식을 모은다.
+
+    `helper(urlpatterns)`·`reset(r.urls)`뿐 아니라 `reset(*lists)`, `reset(r.urls or [])`,
+    `reset(a if c else b)`, `reset(x := urlpatterns)`도 같은 객체를 넘긴다. 복사하는 식(`list(p)`, `[*p]`)은 새
+    객체라 넣지 않는다.
+
+    Args:
+        argument: 인자 식.
+
+    Returns:
+        이름·속성 식 목록.
+    """
+    found: list[ast.Name | ast.Attribute] = []
+    pending: list[ast.expr] = [argument]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, ast.Name) or (isinstance(current, ast.Attribute) and current.attr == "urls"):
+            found.append(current)
+        elif isinstance(current, (ast.Starred, ast.NamedExpr)):
+            pending.append(current.value)
+        elif isinstance(current, ast.BoolOp):
+            pending.extend(current.values)
+        elif isinstance(current, ast.IfExp):
+            pending.extend([current.body, current.orelse])
+    return found
+
+
 def _evaluated_attributes(node: ast.expr) -> list[tuple[ast.Attribute, bool]]:
     """식을 실행할 때 평가되는 속성 접근을 (노드, 반드시 평가되는지)로 모은다.
 
-    조건식의 가지, 단락 평가의 둘째 이후 피연산자, 내포식의 첫 iterable 밖 부분은 평가되는지 모른다. 람다 본문은 정의할
+    조건식의 가지, 단락 평가의 둘째 이후 피연산자, 연쇄 비교의 셋째 이후 피연산자(`0 > 1 > len(r.urls)`는 앞 비교가
+    거짓이면 `len(r.urls)`를 평가하지 않는다), 내포식의 첫 iterable 밖 부분은 평가되는지 모른다. 람다 본문은 정의할
     때 평가되지 않으므로 보지 않는다(기본값만 본다).
 
     Args:
@@ -1976,6 +2079,9 @@ def _evaluated_attributes(node: ast.expr) -> list[tuple[ast.Attribute, bool]]:
         elif isinstance(current, ast.BoolOp):
             pending.append((current.values[0], certain))
             pending.extend((item, False) for item in current.values[1:])
+        elif isinstance(current, ast.Compare):
+            pending.extend([(current.left, certain), (current.comparators[0], certain)])
+            pending.extend((item, False) for item in current.comparators[1:])
         elif isinstance(current, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             first = current.generators[0].iter
             pending.append((first, certain))

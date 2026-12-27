@@ -80,12 +80,241 @@ def outside_writes(symbols: SymbolTable, name: str) -> OutsideWrites:
     scans = _SCANS.setdefault(symbols, {})
     if name not in scans:
         found = scans[name] = OutsideWrites()
+        flow = _ArgumentFlow(symbols)
         for path in symbols.project.python_files():
             text = None if is_test_path(path) else symbols.project.read_text(path)
             index = symbols.index(path) if text is not None and name in text else None
             if index is not None:
-                _Scanner(symbols, path, name, found).scan(index.module.tree)
+                _Scanner(symbols, path, name, found, flow).scan(index.module.tree)
     return scans[name]
+
+
+#: 함수 범위를 여는 노드다(매개변수와 지역 이름이 모듈 수준 이름을 가린다).
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+#: 반복 변수가 자기 범위를 갖는 내포 식이다.
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _parent_map(tree: ast.AST) -> dict[int, ast.AST]:
+    """구문 트리의 (자식 정체 → 부모) 표를 만든다.
+
+    Args:
+        tree: 구문 트리.
+
+    Returns:
+        부모 표.
+    """
+    parents: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+    return parents
+
+
+def _parameters(function: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> list[str]:
+    """함수의 모든 매개변수 이름을 돌려준다.
+
+    Args:
+        function: 함수 정의나 람다.
+
+    Returns:
+        이름 목록(`*args`·`**kwargs` 포함).
+    """
+    arguments = function.args
+    named = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
+    return [item.arg for item in (*named, arguments.vararg, arguments.kwarg) if item is not None]
+
+
+def _binds_locally(function: ast.AST, name: str) -> bool:
+    """함수가 이름을 지역으로 묶는지 본다(대입·반복 변수·import·중첩 정의). `global` 선언이 있으면 지역이 아니다.
+
+    중첩 함수 안의 묶음까지 세는 넓은 판정이다. 지역으로 잘못 보면 수신자를 풀지 못한 쓰기가 될 뿐이다.
+
+    Args:
+        function: 함수 정의나 람다.
+        name: 이름.
+
+    Returns:
+        지역으로 묶으면 True.
+    """
+    bound = False
+    for node in ast.walk(function):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return False
+        if node is function:
+            continue
+        stored = isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del))
+        defined = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name
+        imported = isinstance(node, ast.alias) and (node.asname or node.name.split(".")[0]) == name
+        bound = bound or stored or defined or imported
+    return bound
+
+
+def _local_owner(node: ast.AST, name: str, parents: dict[int, ast.AST]) -> ast.AST | None:
+    """이름을 쓰는 자리에서 그 이름을 모듈 수준이 아니라 지역으로 묶는 가장 안쪽 범위를 찾는다.
+
+    `def narrow(Other): Other.http_method_names.remove("post")`의 `Other`는 매개변수이지 모듈의 클래스 `Other`가
+    아니다. 내포 식의 반복 변수(`for Other in classes`)도 같다.
+
+    Args:
+        node: 이름을 쓰는 노드.
+        name: 이름.
+        parents: 부모 표.
+
+    Returns:
+        이름을 묶는 함수·람다·내포 식, 모듈 수준 이름이면 None.
+    """
+    current = parents.get(id(node))
+    while current is not None:
+        if isinstance(current, _FUNCTIONS) and (name in _parameters(current) or _binds_locally(current, name)):
+            return current
+        if isinstance(current, _COMPREHENSIONS) and any(
+            isinstance(target, ast.Name) and target.id == name
+            for generator in current.generators
+            for target in ast.walk(generator.target)
+        ):
+            return current
+        current = parents.get(id(current))
+    return None
+
+
+class _ArgumentFlow:
+    """모듈 수준 함수의 매개변수에 호출 지점이 넘기는 프로젝트 클래스를 찾는다.
+
+    `narrow(Custom)`이 `def narrow(Other)`의 `Other`에 `Custom`을 넘기면 `Other.http_method_names`의 변경은
+    `Custom`의 변경이다. 함수가 호출 말고 다른 식으로 쓰이거나(값으로 넘기기), 인자를 프로젝트 클래스로 풀지 못하면
+    무엇을 넘기는지 모른다.
+    """
+
+    def __init__(self, symbols: SymbolTable) -> None:
+        """흐름 찾기를 만든다.
+
+        Args:
+            symbols: 이름 해석기.
+        """
+        self.symbols = symbols
+        self._parents: dict[str, dict[int, ast.AST]] = {}
+        self._found: dict[tuple[int, str], list[ProjectSymbol] | None] = {}
+
+    def parents(self, path: str, tree: ast.AST) -> dict[int, ast.AST]:
+        """모듈의 부모 표를 돌려준다(모듈마다 한 번 만든다).
+
+        Args:
+            path: 모듈 경로.
+            tree: 모듈 구문 트리.
+
+        Returns:
+            부모 표.
+        """
+        if path not in self._parents:
+            self._parents[path] = _parent_map(tree)
+        return self._parents[path]
+
+    def classes(self, function: ast.AST, parameter: str, module: ast.AST | None) -> list[ProjectSymbol] | None:
+        """매개변수에 넘기는 프로젝트 클래스를 모은다.
+
+        Args:
+            function: 매개변수를 가진 범위(함수 정의여야 따라간다).
+            parameter: 매개변수 이름.
+            module: 그 범위의 부모 노드(모듈 수준 함수인지 본다).
+
+        Returns:
+            클래스 목록(호출이 없으면 빈 목록), 넘기는 값을 모두 풀지 못하면 None.
+        """
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) or not isinstance(module, ast.Module):
+            return None
+        key = (id(function), parameter)
+        if key not in self._found:
+            self._found[key] = None  # 재귀 호출로 다시 들어오면 모르는 것으로 둔다.
+            self._found[key] = self._collect(function, parameter)
+        return self._found[key]
+
+    def _collect(self, function: ast.FunctionDef | ast.AsyncFunctionDef, parameter: str) -> list[ProjectSymbol] | None:
+        """프로젝트 전체에서 함수의 쓰임을 찾아 매개변수에 넘긴 클래스를 모은다.
+
+        Args:
+            function: 모듈 수준 함수 정의.
+            parameter: 매개변수 이름.
+
+        Returns:
+            클래스 목록, 하나라도 풀지 못하면 None.
+        """
+        positional = [item.arg for item in (*function.args.posonlyargs, *function.args.args)]
+        position = positional.index(parameter) if parameter in positional else None
+        keyword = parameter if parameter not in [item.arg for item in function.args.posonlyargs] else None
+        if parameter in (getattr(function.args.vararg, "arg", None), getattr(function.args.kwarg, "arg", None)):
+            return None
+        found: list[ProjectSymbol] = []
+        for path in self.symbols.project.python_files():
+            text = None if is_test_path(path) else self.symbols.project.read_text(path)
+            index = self.symbols.index(path) if text is not None and function.name in text else None
+            if index is None:
+                continue
+            parents = self.parents(path, index.module.tree)
+            for node in ast.walk(index.module.tree):
+                if not self._refers(path, node, function, parents):
+                    continue
+                call = parents.get(id(node))
+                if not (isinstance(call, ast.Call) and call.func is node):
+                    return None
+                passed = self._passed(path, call, position, keyword, parents)
+                if passed is None:
+                    return None
+                found.append(passed)
+        return found
+
+    def _refers(self, path: str, node: ast.AST, function: ast.AST, parents: dict[int, ast.AST]) -> bool:
+        """노드가 그 함수를 가리키는 이름·속성 읽기인지 본다.
+
+        Args:
+            path: 모듈 경로.
+            node: 구문 노드.
+            function: 함수 정의.
+            parents: 부모 표.
+
+        Returns:
+            가리키면 True.
+        """
+        name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
+        if name != getattr(function, "name", None) or not isinstance(getattr(node, "ctx", None), ast.Load):
+            return False
+        assert isinstance(node, (ast.Name, ast.Attribute))
+        resolved = self.symbols.resolve_expr(path, node)
+        return isinstance(resolved, ProjectSymbol) and resolved.node is function
+
+    def _passed(
+        self, path: str, call: ast.Call, position: int | None, keyword: str | None, parents: dict[int, ast.AST]
+    ) -> ProjectSymbol | None:
+        """호출이 매개변수 자리에 넘기는 프로젝트 클래스를 푼다.
+
+        Args:
+            path: 호출이 있는 모듈 경로.
+            call: 호출 식.
+            position: 매개변수의 위치(키워드 전용이면 None).
+            keyword: 매개변수의 키워드 이름(위치 전용이면 None).
+            parents: 부모 표.
+
+        Returns:
+            프로젝트 클래스, 풀기 인자·지역 이름·클래스가 아닌 값이면 None.
+        """
+        argument: ast.expr | None = None
+        if position is not None and position < len(call.args):
+            if any(isinstance(item, ast.Starred) for item in call.args[: position + 1]):
+                return None
+            argument = call.args[position]
+        elif keyword is not None:
+            argument = next((item.value for item in call.keywords if item.arg == keyword), None)
+        if not isinstance(argument, (ast.Name, ast.Attribute)):
+            return None
+        root: ast.expr = argument
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if not isinstance(root, ast.Name) or _local_owner(root, root.id, parents) is not None:
+            return None
+        resolved = self.symbols.resolve_expr(path, argument)
+        named = isinstance(resolved, ProjectSymbol) and isinstance(resolved.node, ast.ClassDef)
+        return resolved if named and isinstance(resolved, ProjectSymbol) else None
 
 
 def changed_outside_body(symbols: SymbolTable, info: ClassInfo, name: str, wild: bool = True) -> bool:
@@ -110,7 +339,7 @@ def changed_outside_body(symbols: SymbolTable, info: ClassInfo, name: str, wild:
 class _Scanner:
     """모듈 하나에서 `<수신자>.<속성>` 접근을 분류해 요약에 더한다."""
 
-    def __init__(self, symbols: SymbolTable, path: str, name: str, found: OutsideWrites) -> None:
+    def __init__(self, symbols: SymbolTable, path: str, name: str, found: OutsideWrites, flow: _ArgumentFlow) -> None:
         """스캐너를 만든다.
 
         Args:
@@ -118,11 +347,13 @@ class _Scanner:
             path: 모듈 경로.
             name: 속성 이름.
             found: 채울 요약.
+            flow: 함수 매개변수에 넘기는 클래스를 찾는 도우미.
         """
         self.symbols = symbols
         self.path = path
         self.name = name
         self.found = found
+        self.flow = flow
         self.parents: dict[int, ast.AST] = {}
 
     def scan(self, tree: ast.Module) -> None:
@@ -131,9 +362,7 @@ class _Scanner:
         Args:
             tree: 모듈 구문 트리.
         """
-        for node in ast.walk(tree):
-            for child in ast.iter_child_nodes(node):
-                self.parents[id(child)] = node
+        self.parents = self.flow.parents(self.path, tree)
         pending: list[tuple[ast.AST, ast.ClassDef | None, str | None]] = [(tree, None, None)]
         while pending:
             node, owner, first = pending.pop()
@@ -235,10 +464,20 @@ class _Scanner:
         """
         if use == "read":
             return
-        symbol = self._receiver(receiver, owner, first)
-        if symbol is None:
+        symbols = self._receivers(receiver, owner, first)
+        if symbols is None:
             self.found.wild = True
             return
+        for symbol in symbols:
+            self._record_class(symbol, use)
+
+    def _record_class(self, symbol: ProjectSymbol, use: str) -> None:
+        """수신자로 푼 클래스 하나의 쓰기·제자리 변경을 요약에 더한다.
+
+        Args:
+            symbol: 수신자 클래스.
+            use: 쓰임 분류(`assign` 또는 `mutate`).
+        """
         assert isinstance(symbol.node, ast.ClassDef)
         self.found.add(symbol.node)
         if use != "mutate":
@@ -252,11 +491,38 @@ class _Scanner:
                     return
         self.found.wild = True
 
+    def _receivers(self, value: ast.expr, owner: ast.ClassDef | None, first: str | None) -> list[ProjectSymbol] | None:
+        """수신자 식이 가리킬 수 있는 프로젝트 클래스를 모두 푼다.
+
+        수신자가 모듈 수준 함수의 매개변수면(`def narrow(Other): Other.http_method_names.remove("post")`) 철자가 같은
+        모듈의 클래스 `Other`가 아니라 호출 지점이 넘기는 클래스들이다(`narrow(Custom)`). 지역 이름·내포 식의 반복
+        변수, 넘기는 값을 풀지 못한 매개변수는 무엇을 가리키는지 모른다.
+
+        Args:
+            value: 수신자 식.
+            owner: 둘러싼 클래스.
+            first: 둘러싼 메서드의 첫 매개변수 이름.
+
+        Returns:
+            프로젝트 클래스 목록(매개변수에 아무것도 넘기지 않으면 빈 목록), 풀지 못하면 None.
+        """
+        root = value
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if isinstance(root, ast.Name) and not (owner is not None and root.id == first):
+            scope = _local_owner(root, root.id, self.parents)
+            if scope is not None:
+                if value is root and isinstance(scope, _FUNCTIONS) and root.id in _parameters(scope):
+                    return self.flow.classes(scope, root.id, self.parents.get(id(scope)))
+                return None
+        symbol = self._receiver(value, owner, first)
+        return None if symbol is None else [symbol]
+
     def _receiver(self, value: ast.expr, owner: ast.ClassDef | None, first: str | None) -> ProjectSymbol | None:
         """수신자 식이 가리키는 프로젝트 클래스를 푼다.
 
         클래스 이름(`Custom`, `views.Custom`), 메서드의 첫 매개변수(`self`·`cls`), 그 클래스(`type(self)`,
-        `self.__class__`)를 받는다.
+        `self.__class__`)를 받는다. 지역 이름이 가린 철자는 `_receivers`가 먼저 가린다.
 
         Args:
             value: 수신자 식.

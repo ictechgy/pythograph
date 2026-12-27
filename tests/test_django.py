@@ -353,9 +353,10 @@ def test_class_attributes_follow_the_class_body(make_project: Callable[[dict[str
 
     같은 이름을 묶는 마지막 맨 위 문장이 이긴다(전에는 첫 대입이 이겨 GET만 받는 `Twice`에 거짓 POST를, 기반의 두 번째
     대입을 쓰는 `Child`에서 GET·DELETE를 한계 없이 뺐다). 앞 블록의 묶음은 뒤 맨 위 대입이 덮는다. 마지막 묶음이 블록
-    안·누적 대입·`del`·풀어 쓰기·import이거나 이름을 `global`로 선언했거나 본문이 이름공간을 쓰면 값을 모르므로 `ANY`와
-    한계다. 이름공간을 쓴 기반보다 하위 클래스의 맨 위 대입이 앞서고, 이름공간을 쓴 하위 클래스는 기반의
-    대입을 가릴 수 있다. 메서드 지역 변수·안쪽 클래스는 묶음이 아니다.
+    안·누적 대입·풀어 쓰기·import이거나 이름을 `global`로 선언했거나 본문이 이름공간을 쓰면 값을 모르므로 `ANY`와
+    한계다. 맨 위 `del`로 지운 이름은 클래스 사전에 없으므로 기반(`View`)의 값을 읽는다. 이름공간을 쓴 기반보다 하위
+    클래스의 맨 위 대입이 앞서고, 이름공간을 쓴 하위 클래스는 기반의 대입을 가릴 수 있다. 메서드 지역 변수·안쪽 클래스는
+    묶음이 아니다.
     """
     cases = {
         "Twice": ['http_method_names = ["get", "post"]', 'http_method_names = ["get"]'],
@@ -442,7 +443,7 @@ def test_class_attributes_follow_the_class_body(make_project: Callable[[dict[str
         "/namespacedchild/": {"ANY"},
         "/blocklast/": {"ANY"},
         "/augmented/": {"ANY"},
-        "/deleted/": {"ANY"},
+        "/deleted/": {"GET", "POST", "DELETE"},
         "/unpacked/": {"ANY"},
         "/imported/": {"ANY"},
         "/declared/": {"ANY"},

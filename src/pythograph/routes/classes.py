@@ -740,8 +740,12 @@ def _add_project(symbols: SymbolTable, info: ClassInfo, symbol: ProjectSymbol, s
     node = symbol.node
     assert isinstance(node, ast.ClassDef)
     final = _final_functions(node)
+    deleted = _deleted_names(node)
     for statement in node.body:
         if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if statement.name in deleted:
+                # 본문 끝에서 `del post`로 지운 메서드는 이 클래스의 사전에 없다(기반 클래스의 같은 이름만 남는다).
+                continue
             info.names.add(statement.name)
             # 클래스 사전에 남는 정의만 action이다: 사슬의 앞 클래스가 같은 이름을 묶었거나(일반 메서드·새 action·대입)
             # 같은 본문의 뒤 문장이 다시 묶었으면 이 정의는 속성 조회에 보이지 않는다.
@@ -751,12 +755,56 @@ def _add_project(symbols: SymbolTable, info: ClassInfo, symbol: ProjectSymbol, s
                     info.actions.append(action)
             _merge_mapping(symbols, info, symbol, statement)
         for name, _ in _class_assignments(statement):
-            info.names.add(name)
-    values = class_body_values(node)
+            if name not in deleted:
+                info.names.add(name)
+    values = {name: value for name, value in class_body_values(node).items() if name not in deleted}
     if NAMESPACE_WRITES not in info.attributes:
         for name, value in values.items():
             info.attributes.setdefault(name, (symbol.path, None if shadowed else value))
     info.bound.update(values)
+
+
+def _deleted_names(node: ast.ClassDef) -> frozenset[str]:
+    """클래스 본문이 끝났을 때 맨 위 `del 이름`으로 지워져 클래스 사전에 없는 이름을 구한다.
+
+    본문 맨 위 문장은 차례로 모두 실행된다. 이름을 건드리는 마지막 맨 위 문장이 조건 없는 `del`이면 그 이름은 이
+    클래스의 사전에 없고 속성 조회는 MRO의 다음 클래스로 넘어간다. 블록 안의 `del`(실행 여부를 모른다)과 `del` 뒤에
+    다시 묶은 이름은 지운 것으로 보지 않는다.
+
+    Args:
+        node: 클래스 정의.
+
+    Returns:
+        지워진 이름 집합.
+    """
+    deleted: set[str] = set()
+    for statement in node.body:
+        if isinstance(statement, ast.Delete):
+            deleted.update(_deleted_targets(statement.targets))
+            continue
+        bound = {name for name, _ in _class_assignments(statement)} | statement_irregular_names(statement)
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(statement.name)
+        deleted -= bound
+    return frozenset(deleted)
+
+
+def _deleted_targets(targets: list[ast.expr]) -> set[str]:
+    """`del` 문장의 대상에서 이름을 모은다(`del a, (b, c)`).
+
+    Args:
+        targets: 대상 식 목록.
+
+    Returns:
+        이름 집합(속성·첨자 대상은 이름을 지우지 않는다).
+    """
+    names: set[str] = set()
+    for target in targets:
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            names |= _deleted_targets(target.elts)
+    return names
 
 
 def _final_functions(node: ast.ClassDef) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
