@@ -97,6 +97,9 @@ _BUILTIN_NAMES = frozenset(dir(builtins))
 
 #: 속성을 이름으로 쓰거나 지우는 내장 함수 이름이다.
 _ATTRIBUTE_SETTERS = frozenset({"setattr", "delattr"})
+#: 타입 매개변수 노드의 클래스 이름이다(3.12 이상의 `def f[T]()`·`class C[*Ts]`·`type X[**P] = …`). 이름을 문자열로
+#: 담는다.
+_TYPE_PARAMETERS = frozenset({"TypeVar", "ParamSpec", "TypeVarTuple"})
 
 #: 규칙을 등록하는 앱·블루프린트 메서드 이름이다(`_sweep`이 처리하지 못한 사용을 센다).
 _REGISTRATION_METHODS = frozenset({"route", "add_url_rule", *_SHORTCUTS})
@@ -1927,19 +1930,23 @@ class _Registrar:
             (이름, 내장이면 True), 그런 모양이 아니면 None.
         """
         counts = self._binding_counts()
-        if isinstance(func, ast.Name) and func.id in _ATTRIBUTE_SETTERS:
-            return func.id, func.id not in counts and "*" not in counts
         root = func
         while isinstance(root, ast.Attribute):
             root = root.value
         named = func.attr if isinstance(func, ast.Attribute) else None
         if not isinstance(root, ast.Name) or (named is None and func is not root):
             return None
+        index = self.collector.symbols.index(self.path)
+        # 이름공간 사전을 쓰는 모듈(`globals()["put"] = noop`)이나 `global`로 선언한 이름은 묶은 자리 수로 증명하지
+        # 못한다.
+        steady = "*" not in counts and not (index is not None and index.rebound(root.id))
+        if func is root and root.id in _ATTRIBUTE_SETTERS:
+            return root.id, steady and root.id not in counts
         resolved = self._resolve(func, scope)
         module_level = self.collector.symbols.resolve_expr(self.path, func)
         for kind in sorted(_ATTRIBUTE_SETTERS):
             if is_external(resolved, f"builtins.{kind}"):
-                return kind, counts.get(root.id) == 1 and "*" not in counts
+                return kind, steady and counts.get(root.id) == 1
             if is_external(module_level, f"builtins.{kind}"):
                 # 모듈 수준에서는 내장 함수의 별칭이지만 이 범위에서는 매개변수·지역 이름이 가린다.
                 return kind, False
@@ -1948,9 +1955,10 @@ class _Registrar:
     def _binding_counts(self) -> dict[str, int]:
         """이 모듈이 이름을 묶는 자리 수를 이름별로 센다(모듈마다 한 번). star import는 `"*"`로 센다.
 
-        어느 범위의 묶음이든 센다(정의, 매개변수, 대입·삭제, import 별칭, `global`·`nonlocal`). 다른 범위의 묶음까지
-        세는 넓은 판정이지만, 가려졌다고 잘못 보면 그 쓰기의 값을 모른다고 할 뿐이다. 모듈 수준 이름으로 풀리는
-        `setattr`·`delattr`(다른 모듈의 star import가 들여온 것 등)도 묶인 것으로 센다.
+        어느 범위의 묶음이든 센다(`_bound_names`: 정의, 매개변수, 대입·삭제, import 별칭, `global`·`nonlocal`, 예외
+        이름, `match` 패턴 캡처, 타입 매개변수). 다른 범위의 묶음까지 세는 넓은 판정이지만, 가려졌다고 잘못 보면 그
+        쓰기의 값을 모른다고 할 뿐이다. 모듈 수준 이름으로 풀리는 `setattr`·`delattr`(다른 모듈의 star import가 들여온
+        것 등)도 묶인 것으로 센다.
 
         Returns:
             이름 → 묶는 자리 수.
@@ -1961,16 +1969,7 @@ class _Registrar:
                 name for name in sorted(_ATTRIBUTE_SETTERS) if self.collector.symbols.resolve_name(self.path, name)
             ]
             for node in ast.walk(index.module.tree) if index is not None else ():
-                if isinstance(node, _DEFINITIONS):
-                    found.append(node.name)
-                elif isinstance(node, ast.arg):
-                    found.append(node.arg)
-                elif isinstance(node, ast.alias):
-                    found.append(node.asname or node.name.split(".")[0])
-                elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-                    found.append(node.id)
-                elif isinstance(node, (ast.Global, ast.Nonlocal)):
-                    found.extend(node.names)
+                found.extend(_bound_names(node))
             self._bindings = dict(Counter(found))
         return self._bindings
 
@@ -2447,6 +2446,38 @@ def _last_name(node: ast.expr) -> str | None:
     if isinstance(node, ast.Attribute):
         return node.attr
     return None
+
+
+def _bound_names(node: ast.AST) -> list[str]:
+    """구문 노드 하나가 묶거나 지우는 이름을 돌려준다.
+
+    이름을 `ast.Name(Store)`로 두지 않고 문자열로 담는 노드도 센다: 함수·클래스 정의, 매개변수, import 별칭,
+    `global`·`nonlocal`, 예외 이름(`except E as name`), `match` 패턴 캡처(`case {"k": name}`, `case [*name]`,
+    `case {**name}`), 타입 매개변수(`def f[T]()`). `Name(Store)`만 세면 `case {"handler": put}`가 `put`을 다시 묶는 것을
+    놓친다.
+
+    Args:
+        node: 구문 노드.
+
+    Returns:
+        이름 목록(묶지 않는 노드면 빈 목록).
+    """
+    if isinstance(node, ast.Name):
+        return [node.id] if isinstance(node.ctx, (ast.Store, ast.Del)) else []
+    if isinstance(node, ast.arg):
+        return [node.arg]
+    if isinstance(node, ast.alias):
+        return [node.asname or node.name.split(".")[0]]
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return list(node.names)
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest else []
+    if isinstance(node, (*_DEFINITIONS, ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) or (
+        type(node).__name__ in _TYPE_PARAMETERS
+    ):
+        name = getattr(node, "name", None)
+        return [name] if isinstance(name, str) else []
+    return []
 
 
 def _block_targets(statement: ast.stmt) -> list[ast.expr]:
