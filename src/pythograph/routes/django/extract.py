@@ -558,10 +558,10 @@ def strip_leading_dynamic_prefix(pieces: tuple[Piece, ...]) -> tuple[tuple[Piece
 
 
 def _distinct(entries: tuple[Entry, ...]) -> Iterator[Entry]:
-    """한 목록 안에서 같은 항목 객체를 처음 한 번만 낸다.
+    """한 목록 안에서 내용이 같은 항목을 처음 한 번만 낸다.
 
-    `urlpatterns *= 2`는 같은 패턴 객체를 목록에 되풀이해 둔다. Django는 먼저 맞는 패턴을 쓰므로 뒤의 같은 객체는
-    닿지 않는다. 되풀이한 만큼 같은 사실·한계를 거듭 내지 않는다.
+    `urlpatterns *= 2`는 같은 패턴을 목록에 되풀이해 둔다(자리마다 다른 객체, `urlconf._repeated`). Django는 먼저 맞는
+    패턴을 쓰므로 뒤의 같은 패턴은 닿지 않는다. 되풀이한 만큼 같은 사실·한계를 거듭 내지 않는다.
 
     Args:
         entries: 항목 목록.
@@ -569,11 +569,32 @@ def _distinct(entries: tuple[Entry, ...]) -> Iterator[Entry]:
     Yields:
         처음 나온 항목.
     """
-    seen: set[int] = set()
+    seen: set[object] = set()
     for entry in entries:
-        if id(entry) not in seen:
-            seen.add(id(entry))
+        key = _entry_key(entry)
+        if key not in seen:
+            seen.add(key)
             yield entry
+
+
+def _entry_key(entry: Entry) -> object:
+    """항목이 같은 패턴인지 가리는 열쇠를 만든다.
+
+    같은 선언에서 나온 사본(`dataclasses.replace`)은 뷰 식·DRF 연결·하위 목록 객체를 함께 쓴다. 그 객체들의 정체와
+    조각·위치·조건부 여부가 같으면 같은 패턴이다. 하위 목록을 값으로 비교하지 않는다(다이아몬드 include에서 비교가
+    깊이의 지수로 는다).
+
+    Args:
+        entry: 항목.
+
+    Returns:
+        해시할 수 있는 열쇠.
+    """
+    if isinstance(entry, Endpoint):
+        return ("endpoint", entry.piece, entry.module, id(entry.view), entry.location, entry.conditional, id(entry.drf))
+    if isinstance(entry, Include):
+        return ("include", entry.piece, id(entry.children), entry.conditional)
+    return entry
 
 
 def _flatten(

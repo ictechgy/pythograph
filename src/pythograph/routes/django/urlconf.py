@@ -392,6 +392,8 @@ class _ModuleInterpreter:
         self._cloned = False
         self._late: list[tuple[list[object], Opaque]] = []
         self._functions: dict[str, list[_Function]] | None = None
+        # 다른 코드에 넘겨 언제든 불릴 수 있는 함수가 항목을 뺄 수 있는 목록 이름 → 넘긴 자리(`_poison_function_body`).
+        self._volatile: dict[str, ast.AST] = {}
 
     def run(self, statements: list[ast.stmt], conditional: bool) -> None:
         """문장 목록을 순서대로 해석한다.
@@ -502,7 +504,9 @@ class _ModuleInterpreter:
 
         `+=`만 항목을 더한다. `urlpatterns *= 0`은 같은 목록 객체를 비우고(별칭과 `include`가 문 목록에도 보인다),
         `*= n`(n ≥ 2)은 같은 목록에 항목을 n번 되풀이해 둔다. 되풀이한 개수를 지켜야 뒤의 `pop()`·`del urlpatterns[0]`이
-        남기는 항목이 맞는다(`[path("old/", v)] * 2`에서 하나를 빼도 `/old/`는 남는다). 횟수를 모르거나 되풀이한
+        남기는 항목이 맞는다(`[path("old/", v)] * 2`에서 하나를 빼도 `/old/`는 남는다). 되풀이한 항목은 자리마다 다른
+        객체로 둔다(`_repeated`). 같은 객체를 두 번 담으면 정체로 항목을 세는 조건부 병합(`_assign`)이 `[e, e]`와
+        `[e]`를 같은 목록으로 본다. 횟수를 모르거나 되풀이한
         항목 수가 상한(`_MAX_REPEATED_ENTRIES`)을 넘는 `*=`와 그 밖의 연산자는 항목 수를 모르므로 기존 항목을 확정하지
         않는다(그 뒤의 `pop()`·`del`도 한계를 남긴다).
 
@@ -530,7 +534,9 @@ class _ModuleInterpreter:
                 self._late_change(patterns, statement)
                 return
             if len(patterns) * count <= _MAX_REPEATED_ENTRIES:
-                patterns.extend(list(patterns) * (count - 1))
+                original = list(patterns)
+                for _ in range(count - 1):
+                    patterns.extend(_repeated(entry) for entry in original)
                 return
         self._poison(root.id, statement, True)
 
@@ -543,6 +549,14 @@ class _ModuleInterpreter:
         `format_suffix_patterns`가 include를 변환해 복제한 모듈은 복제본의 하위 패턴을 다시 만들 수 없으므로 모듈 패턴
         전체 범위의 불투명 항목도 남긴다.
         """
+        for name, node in self._volatile.items():
+            # 넘긴 함수는 넘긴 뒤에 더한 항목도 뺄 수 있다(`atexit.register(reset)` 뒤의 `urlpatterns += […]`).
+            value = self.namespace.get(name)
+            settled = isinstance(value, list) and any(
+                isinstance(entry, (Endpoint, Include)) and not entry.conditional for entry in value
+            )
+            if isinstance(value, list) and settled:
+                self._poison_list(value, node, True)
         changed = {id(target) for target, _ in self._late}
         if not changed:
             return
@@ -756,7 +770,8 @@ class _ModuleInterpreter:
           항목을 조건부로 내린다. 이 모듈의 함수면 그 매개변수를 더하기만 하는지 본문에서 확인한다.
         - 추적하는 이름에 건 모르는 메서드 호출(`router.registry.extend(…)`, `urlpatterns.pop()`).
         - 이 모듈의 함수 호출이면 그 함수 본문이 읽는 전역 이름(`def setup(): router.register(…)` 뒤 `setup()`).
-        - 모르는 함수에 넘긴 이 모듈의 함수 이름(`atexit.register(peek)`). 받은 쪽이 그 함수를 부를 수 있다.
+        - 모르는 함수에 넘긴 이 모듈의 함수(`atexit.register(peek)`, `run_all([lazy])`, 그 자리의 람다). 받은 쪽이 그
+          함수를 언제든 부를 수 있다(`_poison_passed_functions`).
 
         식을 실행해도 평가되지 않는 자리는 보지 않는다(`_evaluated_nodes`): 이름에 바로 묶은 람다의 본문
         (`lazy = lambda: inspect_urls(r.urls)`는 `lazy()`를 부를 때 실행된다), 정적으로 거짓인 `DEBUG and …`의 뒤쪽.
@@ -779,14 +794,13 @@ class _ModuleInterpreter:
                         continue
                     if isinstance(inner, ast.Name):
                         self._poison(inner.id, call, self._argument_may_remove(call, position))
-                        for function in self._functions_named(inner.id):
-                            self._poison_function_body(function, call)
                         continue
                     # `reset(r.urls)`는 라우터가 기억한 목록 객체 자체를 넘긴다. 받은 쪽의 `xs.clear()`는 다음
                     # `r.urls`에도 보인다.
                     live = self._live_list(inner, conditional or not certain or not certainty[id(inner)])
                     if live is not None:
                         self._poison_list(live, call, self._argument_may_remove(call, position))
+                self._poison_passed_functions(argument, call)
             root: ast.expr = call.func
             while isinstance(root, (ast.Attribute, ast.Subscript)):
                 root = root.value
@@ -862,7 +876,10 @@ class _ModuleInterpreter:
         return None if value is UNKNOWN else bool(value)
 
     def _local_functions(self, call: ast.Call) -> list[_Function]:
-        """호출이 실행할 수 있는 이 모듈의 함수 정의를 이름으로 찾는다.
+        """호출이 실행할 수 있는 이 모듈의 함수 정의를 피호출 식의 이름으로 찾는다.
+
+        맨 이름(`reset()`, 별칭 `run()`), 속성 이름(`Helper.reset()`, `holder.cb()`), 뿌리 이름(`fns[0]()`,
+        `holder.cb()`, `table["reset"]()`)을 모두 본다.
 
         Args:
             call: 호출 식.
@@ -871,8 +888,16 @@ class _ModuleInterpreter:
             함수 정의 목록(이 모듈에 그런 이름의 정의가 없으면 빈 목록).
         """
         func = call.func
-        name = func.id if isinstance(func, ast.Name) else (func.attr if isinstance(func, ast.Attribute) else None)
-        return self._functions_named(name) if name is not None else []
+        names = [func.attr] if isinstance(func, ast.Attribute) else []
+        root: ast.expr = func
+        while isinstance(root, (ast.Attribute, ast.Subscript, ast.Call)):
+            root = root.func if isinstance(root, ast.Call) else root.value
+        if isinstance(root, ast.Name):
+            names.append(root.id)
+        found: list[_Function] = []
+        for name in names:
+            found.extend(item for item in self._functions_named(name) if all(item is not known for known in found))
+        return found
 
     def _functions_named(self, name: str) -> list[_Function]:
         """이 모듈에서 그 이름으로 부를 수 있는 함수 정의를 찾는다.
@@ -880,6 +905,11 @@ class _ModuleInterpreter:
         모듈 맨 위뿐 아니라 `if`·`try` 블록과 클래스 안의 정의도 모은다(`Helper.reset()`, `if DEBUG: def reset(): …`).
         클래스 이름을 부르면 그 클래스의 `__init__`·`__new__`가 돈다. 이름에 바로 묶은 람다(`lazy = lambda: …`)도
         함수다. 이름만 맞추므로 같은 이름의 다른 정의도 들어온다(더 넓게 의심하는 쪽이다).
+
+        함수를 다른 이름에 담으면 그 이름으로도 부를 수 있다. `probe = lazy` 뒤의 `probe()`, `fns = [lazy]` 뒤의
+        `fns[0]()`, `holder.cb = lazy` 뒤의 `holder.cb()`, `fns.append(lazy)`, `for f in fns: f()`가 모두 `lazy`의
+        본문을 실행한다. 값 식에 이름이 나오면 대상 이름이 그 이름의 함수를 물려받는 것으로 보고(문장 순서는 보지
+        않는다) 더 늘지 않을 때까지 되풀이한다(`_alias_pairs`).
 
         Args:
             name: 이름.
@@ -889,12 +919,13 @@ class _ModuleInterpreter:
         """
         if self._functions is None:
             index = self.reader.symbols.index(self.path)
-            self._functions = {}
-            for node in ast.walk(index.module.tree) if index is not None else []:
+            functions: dict[str, list[_Function]] = {}
+            tree = index.module.tree if index is not None else None
+            for node in ast.walk(tree) if tree is not None else []:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    self._functions.setdefault(node.name, []).append(node)
+                    functions.setdefault(node.name, []).append(node)
                 elif isinstance(node, ast.ClassDef):
-                    self._functions.setdefault(node.name, []).extend(
+                    functions.setdefault(node.name, []).extend(
                         item
                         for item in node.body
                         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -902,8 +933,28 @@ class _ModuleInterpreter:
                     )
                 else:
                     for bound, function in _named_lambdas(node):
-                        self._functions.setdefault(bound, []).append(function)
+                        functions.setdefault(bound, []).append(function)
+            if tree is not None and functions:
+                _spread_aliases(functions, _alias_pairs(tree))
+            self._functions = functions
         return self._functions.get(name, [])
+
+    def _poison_passed_functions(self, argument: ast.expr, call: ast.Call) -> None:
+        """모르는 함수에 넘긴 인자 안의 이 모듈 함수·람다가 닿는 목록·라우터를 모르는 상태로 바꾼다.
+
+        인자 식 어디에 있든 본다(`run_all([lazy])`, `partial(reset)`, `register(key=lambda: urlpatterns.clear())`).
+        받은 쪽은 그 함수를 지금 부를 수도, 나중에 부를 수도 있다(`lasting`).
+
+        Args:
+            argument: 인자 식.
+            call: 호출 식(위치용).
+        """
+        for inner in ast.walk(argument):
+            if isinstance(inner, ast.Lambda):
+                self._poison_function_body(inner, call, True)
+            elif isinstance(inner, ast.Name):
+                for function in self._functions_named(inner.id):
+                    self._poison_function_body(function, call, True)
 
     def _argument_may_remove(self, call: ast.Call, position: int) -> bool:
         """호출이 인자로 받은 목록의 기존 항목을 빼거나 바꿀 수 있는지 본다.
@@ -1002,16 +1053,33 @@ class _ModuleInterpreter:
         for function in self._local_functions(call):
             self._poison_function_body(function, node)
 
-    def _poison_function_body(self, function: _Function, node: ast.AST) -> None:
+    def _poison_function_body(self, function: _Function, node: ast.AST, lasting: bool = False) -> None:
         """함수 본문이 읽는 이름 가운데 추적하는 목록·라우터를 모르는 상태로 바꾼다.
+
+        본문에 나오는 이름이 이 모듈의 다른 함수면 그 본문도 실행될 수 있으므로 따라간다(`def a(): b()`,
+        `g = lambda: lazy()`).
 
         Args:
             function: 실행될 수 있는 함수 정의(람다 포함).
             node: 위치 노드.
+            lasting: 다른 코드에 넘겨 나중에도 불릴 수 있는지. 그러면 항목을 뺄 수 있는 목록 이름을 적어 두고 모듈이
+                끝날 때 그 뒤에 더한 항목도 조건부로 내린다(`finish`).
         """
-        for used in sorted({item.id for item in ast.walk(function) if isinstance(item, ast.Name)}):
-            if isinstance(self.namespace.get(used), (list, RouterState)):
-                self._poison(used, node, self._may_remove(function, used))
+        seen: set[int] = set()
+        pending: list[_Function] = [function]
+        while pending:
+            current = pending.pop()
+            if id(current) in seen:
+                continue
+            seen.add(id(current))
+            for used in sorted({item.id for item in ast.walk(current) if isinstance(item, ast.Name)}):
+                value = self.namespace.get(used)
+                if isinstance(value, (list, RouterState)):
+                    removes = self._may_remove(current, used)
+                    self._poison(used, node, removes)
+                    if lasting and removes and isinstance(value, list):
+                        self._volatile.setdefault(used, node)
+                pending.extend(self._functions_named(used))
 
     def _transformed(self, name: str, node: ast.expr, value: object, conditional: bool) -> object:
         """알 수 없는 호출로 목록을 바꾸면(`urlpatterns = helper(urlpatterns)`) 기존 항목과 불투명 항목을 남긴다.
@@ -1042,8 +1110,10 @@ class _ModuleInterpreter:
 
         `if DEBUG: urlpatterns = [debug] + urlpatterns`: 새 목록에도 든 기존 항목은 조건과 무관하게 남으므로 그대로
         두고 새로 더한 항목만 조건부로 덧붙인다. `if cond: urlpatterns = [path("new/", v)]`: 새 목록에 없는 기존 항목은
-        조건이 참이면 사라지므로 조건부로 내린다(남기면 404인 경로가 정적 사실이 된다). 목록이 아닌 값으로 바꾸면 기존
-        항목을 모두 조건부로 내리고 불투명 항목을 더한다.
+        조건이 참이면 사라지므로 조건부로 내린다(남기면 404인 경로가 정적 사실이 된다). `if cond: urlpatterns =
+        urlpatterns[:1]`처럼 길이가 달라지면 빠진 자리의 항목이 조건부라, 뒤의 `pop()`은 꼬리의 조건부 항목을 지나 처음
+        만나는 항목도 조건부로 내린다(`_pop`). 남은 항목의 순서나 횟수까지 다르면 기존 항목을 모두 조건부로 내린다.
+        목록이 아닌 값으로 바꾸면 기존 항목을 모두 조건부로 내리고 불투명 항목을 더한다.
 
         Args:
             name: 이름.
@@ -1061,7 +1131,14 @@ class _ModuleInterpreter:
             kept = {id(entry) for entry in value}
             known = {id(entry) for entry in existing}
             added = _mark_conditional([entry for entry in value if id(entry) not in known])
-            existing[:] = [entry if id(entry) in kept else _conditional_item(entry) for entry in existing] + added
+            carried = [id(entry) for entry in value if id(entry) in known]
+            survivors = [id(entry) for entry in existing if id(entry) in kept]
+            if carried == survivors:
+                existing[:] = [entry if id(entry) in kept else _conditional_item(entry) for entry in existing] + added
+            else:
+                # 남은 항목의 순서나 횟수가 두 가지에서 다르다(`urlpatterns[::-1]`, 같은 항목을 거듭 담은 목록). 어느
+                # 자리에 무엇이 있는지 모르므로 뒤의 `pop()`·`del urlpatterns[i]`가 무엇을 빼는지도 모른다.
+                existing[:] = [_conditional_item(entry) for entry in existing] + added
         else:
             existing[:] = _mark_conditional(existing)
             existing.append(self._opaque("{count} URL pattern lists are rebound under a condition", node, True))
@@ -1159,6 +1236,11 @@ class _ModuleInterpreter:
             added = [
                 self._opaque("{count} URL pattern lists are changed by a call that is not modeled", call, conditional)
             ]
+            # 모르는 호출의 결과를 담은 이름도 목록일 수 있다고 본다(`holder = Holder()`). 그 이름의 메서드 호출은
+            # 담아 둔 함수를 부를 수 있다(`holder.cb = lambda: len(r.urls)` 뒤의 `holder.cb()`).
+            self._poison_function_globals(call, call)
+            for argument in [*call.args, *(keyword.value for keyword in call.keywords)]:
+                self._poison_passed_functions(argument, call)
         target.extend(_mark_conditional(added) if conditional else added)
         self._late_change(target, call)
 
@@ -2056,6 +2138,21 @@ def _entries_of(items: list[object]) -> list[Entry]:
     return [item for item in items if isinstance(item, (Endpoint, Include, Opaque))]
 
 
+def _repeated(item: object) -> object:
+    """`urlpatterns *= n`이 되풀이해 담는 항목의 사본을 만든다(패턴 항목이 아니면 그대로 둔다).
+
+    내용이 같은 다른 객체다. 목록의 자리마다 객체가 달라야 정체로 항목을 세는 판정이 되풀이한 횟수를 지킨다. 펼 때는
+    내용이 같은 항목을 한 번만 낸다(`extract._distinct`).
+
+    Args:
+        item: 목록에 든 값.
+
+    Returns:
+        사본.
+    """
+    return replace(item) if isinstance(item, (Endpoint, Include, Opaque)) else item
+
+
 def _conditional_item(item: object) -> object:
     """목록 항목 하나를 조건부로 표시한다(패턴 항목이 아니면 그대로 둔다).
 
@@ -2200,20 +2297,102 @@ def _short_circuit(
     return reached
 
 
+def _alias_pairs(tree: ast.Module) -> list[tuple[set[str], set[str]]]:
+    """모듈에서 값을 이름에 담는 자리마다 (받는 이름들, 값 식에 나오는 이름들)을 모은다.
+
+    대입·주석 대입·누적 대입·바다코끼리(`probe = lazy`, `fns = [lazy]`, `holder.cb = lazy`, `a, b = lazy, other`),
+    반복 변수(`for f in fns`, 컴프리헨션), `with … as`, 메서드 호출의 수신자(`fns.append(lazy)`,
+    `table.setdefault("k", lazy)`)를 본다. 받는 쪽은 대상 식에 나오는 이름과 속성 이름이다(`holder.cb`는 `holder`와
+    `cb`). 함수를 값으로 옮기는 길을 넓게 잡는 판정이다(실제로 옮기는지는 따지지 않는다).
+
+    Args:
+        tree: 모듈 AST.
+
+    Returns:
+        (받는 이름 집합, 값 식의 이름 집합) 목록.
+    """
+    pairs: list[tuple[set[str], set[str]]] = []
+    for node in ast.walk(tree):
+        targets: list[ast.expr] = []
+        values: list[ast.expr] = []
+        if isinstance(node, ast.Assign):
+            targets, values = list(node.targets), [node.value]
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and node.value is not None:
+            targets, values = [node.target], [node.value]
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            targets, values = [node.target], [node.iter]
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            targets, values = [node.optional_vars], [node.context_expr]
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            targets = [node.func.value]
+            values = [*node.args, *(keyword.value for keyword in node.keywords)]
+        bound = _target_names(targets)
+        loaded = {item.id for value in values for item in ast.walk(value) if isinstance(item, ast.Name)}
+        if bound and loaded:
+            pairs.append((bound, loaded))
+    return pairs
+
+
+def _spread_aliases(functions: dict[str, list[_Function]], pairs: list[tuple[set[str], set[str]]]) -> None:
+    """함수를 담을 수 있는 이름마다 그 함수 정의를 더한다(더 늘지 않을 때까지).
+
+    Args:
+        functions: 이름 → 함수 정의 목록(제자리에서 늘린다).
+        pairs: (받는 이름 집합, 값 식의 이름 집합) 목록(`_alias_pairs`).
+    """
+    changed = True
+    while changed:
+        changed = False
+        for bound, loaded in pairs:
+            carried = [function for name in sorted(loaded) for function in functions.get(name, [])]
+            if not carried:
+                continue
+            for name in sorted(bound):
+                known = functions.setdefault(name, [])
+                for function in carried:
+                    if all(function is not item for item in known):
+                        known.append(function)
+                        changed = True
+
+
 def _named_lambdas(node: ast.AST) -> list[tuple[str, ast.Lambda]]:
-    """문장·식이 람다를 이름에 바로 묶으면 (이름, 람다)를 돌려준다(`lazy = lambda: …`, `lazy: F = lambda: …`,
-    `(lazy := lambda: …)`).
+    """문장·식이 람다를 바로 대입하면 그 람다를 부를 수 있는 이름마다 (이름, 람다)를 돌려준다.
+
+    `lazy = lambda: …`, `lazy: F = lambda: …`, `(lazy := lambda: …)`의 `lazy`, `holder.cb = lambda: …`의 `holder`와
+    `cb`, `table["k"] = lambda: …`의 `table`이다. 이렇게 바로 대입한 람다의 본문은 정의할 때 보지 않으므로
+    (`_evaluated_nodes`) 대상이 이름이 아니어도 빠뜨리지 않는다.
 
     Args:
         node: AST 노드.
 
     Returns:
-        (이름, 람다) 목록(그런 묶음이 아니면 빈 목록).
+        (이름, 람다) 목록(그런 대입이 아니면 빈 목록).
     """
-    if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) or not isinstance(node.value, ast.Lambda):
+    if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+        return []
+    if not isinstance(node.value, ast.Lambda):
         return []
     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-    return [(target.id, node.value) for target in targets if isinstance(target, ast.Name)]
+    return [(name, node.value) for name in sorted(_target_names(targets))]
+
+
+def _target_names(targets: list[ast.expr]) -> set[str]:
+    """대입 대상 식에 나오는 이름과 속성 이름을 모은다(`holder.cb`는 `holder`와 `cb`, `fns[0]`은 `fns`).
+
+    Args:
+        targets: 대상 식 목록.
+
+    Returns:
+        이름 집합.
+    """
+    names: set[str] = set()
+    for target in targets:
+        for item in ast.walk(target):
+            if isinstance(item, ast.Name):
+                names.add(item.id)
+            elif isinstance(item, ast.Attribute):
+                names.add(item.attr)
+    return names
 
 
 def _mark_conditional(entries: list[Entry] | list[object]) -> list[Entry]:
