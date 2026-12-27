@@ -48,8 +48,10 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
   `full_url`·`get_method`를 바꾸거나 다른 함수로 넘기거나 `*args`·`**kwargs`로 만들면 URL·동사를 모른다(dynamic·
   methodDynamic). 넘겨도 되는 호출은 **풀린 대상**이 urllib의 전송(`urllib.request.urlopen`, `build_opener()`가 돌려준
   객체의 `.open`)일 때뿐이다. 철자로 정하지 않는다: 사용자 함수 `open(req)`·모르는 수신자의 `session.open(req)`는 객체를
-  바꿀 수 있는 호출이고, `from urllib.request import urlopen as send`의 `send(req)`는 전송이다. URL 식은 객체를 만든
-  범위에서 평가한다.
+  바꿀 수 있는 호출이고, `from urllib.request import urlopen as send`의 `send(req)`는 전송이다. `.open(req)`는 수신자가
+  urllib opener임을 증명했을 때만 전송이다: `SimpleNamespace(open=patch).open(req)`와 프로젝트 핸들러를 넣은 opener는
+  객체를 바꿀 수 있는 전달이다. 매개변수 기본값·장식자 안의 호출은 정의를 실행하는 바깥 범위의 이름으로 판정한다(안쪽
+  함수가 같은 이름을 다시 묶어도 그 값이 아니다). URL 식은 객체를 만든 범위에서 평가한다.
 - URL 인자: 동사 함수·메서드는 첫 위치 인자 또는 `url=`, `request`·`stream`은 두 번째 위치 인자 또는 `url=`. 그 자리 앞에
   `*args`가 있거나 인자가 없으면(`**kwargs`) dynamic이다.
 
@@ -86,7 +88,9 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
   안 대입, 누적 대입, 같은 이름의 import·정의·`del`, 함수·클래스 정의 시점에 평가되는 장식자·기본값·주석·기반 클래스 안의
   바다코끼리 대입, 그 모듈 어느 범위의 `global` 선언, 프로젝트 어디서든 모듈 속성 대입
   (`constants.API_ROOT = …`, 리터럴 `setattr`)이나 수신자 타입을 모르는 같은 이름의 속성 대입(`sys.modules[__name__].API_ROOT = …`,
-  타입 모르는 매개변수의 `target.API_ROOT = …`)이 있으면 상수가 아니다. 어느 범위든 `globals()`를, 모듈 수준에서 `vars()`·
+  타입 모르는 매개변수의 `target.API_ROOT = …`)이 있으면 상수가 아니다. 재수출을 거친 이름은 거쳐 간 모든 모듈 이름의
+  쓰기를 본다(`cfg`가 `cfg2.BASE`를 다시 내보내면 `cfg.BASE = …` 하나로도 `cfg2.BASE`를 접지 않는다). 동사 별칭도 같다:
+  다른 모듈에서 두 번 묶인 별칭(`if False:` 가지 포함)은 `from helper import go`·`helper.go(...)`로 써도 한 동사가 아니다. 어느 범위든 `globals()`를, 모듈 수준에서 `vars()`·
   `locals()`를 부르는 모듈의 이름도 상수가 아니다(`globals()["API_ROOT"] = …`처럼 이름공간 사전으로 다시 쓸 수 있다 — 그래프의
   모듈 전역 판정과 같은 규칙이다). 쓰는 모듈에서도 그 이름이 한 번만 묶여야 한다(import 뒤 다시 대입하거나 쓰는 모듈이
   `globals()`를 부르면 아니다). 대문자 이름 관례는 증명으로 쓰지 않는다. 상수의 값은 문자열 리터럴이거나 증명한 상수들의
@@ -98,7 +102,8 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
 - **지역 이름**: 한 범위에서 한 번만 대입된 이름(바깥 함수 포함, 클래스 범위는 건너뜀)은 초기식을 따라간다. 매개변수는 값이다.
   람다 매개변수·컴프리헨션 변수는 철자가 같은 모듈 상수를 가리는 값이다(컴프리헨션의 첫 반복 대상만 바깥 범위에서 평가한다).
   `str.format` 템플릿은 ASCII 숫자만 위치 인덱스로 읽고, 자동 번호(`{}`)와 수동 번호(`{0}`)를 섞으면 풀지 않는다. 형식
-  지정자 안의 중첩 필드도 같은 번호 상태를 쓴다(`"{0:{}}"`는 `ValueError`라 풀지 않는다). ASCII 제한은 보수적 정책이다:
+  지정자 안의 중첩 필드도 같은 번호 상태를 쓴다(`"{0:{}}"`는 `ValueError`라 풀지 않는다). 중첩 필드의 번호는 속성·첨자를
+  뗀 첫 부분으로 센다(`"{:{0.width}}"`도 자동·수동 혼용이라 풀지 않는다). ASCII 제한은 보수적 정책이다:
   CPython은 `"{٠}".format("abc")`도 받지만 pythograph는 그런 템플릿을 dynamic으로 둔다.
   클래스 본문 안의 람다 본문·컴프리헨션 본문은 파이썬처럼 클래스 이름공간을 건너뛰어 모듈(또는 바깥 함수)의 이름을
   읽고, 함수 안 `import cfg2 as cfg`의 `cfg.BASE`는 지역에 묶인 모듈 `cfg2`의 상수다(모듈 수준 `import cfg`가 아니다).
@@ -134,7 +139,7 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
   - 3.12.0부터 base 세션의 절대 URL 요청이 base를 건너뛴다(3.11은 assert로 실패).
   - pythograph는 선언 파일(`uv.lock`·`poetry.lock`·`pdm.lock`·`Pipfile.lock`·`requirements*.txt`·`pyproject.toml`·`setup.cfg`·
     `Pipfile`)의 aiohttp 선언이 **모두** 하한을 가질 때 그중 가장 낮은 하한을 증명한 버전으로 쓴다(`==3.14.3`, `>=3.11,<4`,
-    `~=3.12.1`, poetry `^3.11`). 주석과 `description` 같은 다른 필드에 적힌 `aiohttp>=3.12`는 선언이 아니다. `pyproject.toml`에서는 `[project]`(`dependencies`·`optional-dependencies`), `[dependency-groups]`, 알려진 도구(`tool.poetry`·`tool.uv`·`tool.pdm`·`tool.hatch`·`tool.rye`)의 의존성 표·키만 선언이고, `[tool.<다른 도구>.packages]` 같은 표는 이름이 비슷해도 읽지 않는다. 지정자 없는 선언(`"aiohttp"`, `aiohttp[speedups]`, URL 참조)도 선언이므로 하나라도 있으면 다른 줄의 하한만으로 버전을 증명하지 않는다. 3.11 이상을 증명하지 못하면 경로 있는 base와 `/` 없는 상대 경로를, 3.12 이상을 증명하지 못하면
+    `~=3.12.1`, poetry `^3.11`). 주석과 `description` 같은 다른 필드에 적힌 `aiohttp>=3.12`는 선언이 아니다. `pyproject.toml`에서는 `[project]`(`dependencies`·`optional-dependencies`), `[dependency-groups]`, 알려진 도구(`tool.poetry`·`tool.uv`·`tool.pdm`·`tool.hatch`·`tool.rye`)의 의존성 표·키만 선언이고, `[tool.<다른 도구>.packages]` 같은 표는 이름이 비슷해도 읽지 않는다. 점 키와 표 머리는 같은 경로로 정규화한다: 루트에 적은 `project.dependencies = […]`는 뒤의 `[project.optional-dependencies]` 표에 가려지지 않는 `[project]`의 선언이다. 지정자 없는 선언(`"aiohttp"`, `aiohttp[speedups]`, URL 참조)도 선언이므로 하나라도 있으면 다른 줄의 하한만으로 버전을 증명하지 않는다. 3.11 이상을 증명하지 못하면 경로 있는 base와 `/` 없는 상대 경로를, 3.12 이상을 증명하지 못하면
     base 세션의 절대 URL 요청을 주장하지 않는다(dynamic, 앞의 둘은 `ambiguous-base-join:`). 경로 있는 base가 `/`로 끝나지 않으면
     세션 생성이 실패하므로 그 세션의 모든 요청이 dynamic이다. `//`로 시작하는 경로는 yarl이 절대 URL로 읽어 주장하지 않는다.
 - **`urllib.parse.urljoin`**: 벡터가 없는 결합이라 결과를 주장하지 않는다(계약 "그 밖"). 두 번째 인자가 절대 URL이면 그대로
@@ -148,7 +153,8 @@ pythograph routes --role client --project <root> [--wrappers <file>] [--service 
 값은 64 — 조용히 무시하면 낡은 선언이 호출 0건을 내어 "호출 없음"으로 읽힌다). `version`은 정수 1 또는 2다(불리언 `true`는
 1이 아니다). `index`는 음이 아닌 정수이고 null을 받지 않는다. v2의 `pathSuffix`는 v1 파일과 파이썬 항목에서 거부한다(64 — 적용하지
 못하는 필드를 조용히 무시하지 않는다). 다른 언어 v2 항목의 `pathSuffix`는 계약 모양을 검사한다: 최대 32개, 항목마다
-`{"literal": 문자열}` 또는 `{"argument": {index·label}, "shape": "scalar"|"array"}`이고 그 밖의 키·값은 64다.
+`{"literal": 문자열}` 또는 `{"argument": {index·label}, "shape": "scalar"|"array"}`이고 그 밖의 키·값은 64다(`shape`에
+배열·객체를 적어도 내부 오류가 아니라 같은 선언 오류다).
 
 선언 파일은 일반 파일과 파이프(FIFO, 셸 프로세스 치환 `--wrappers <(…)`)만 읽는다. 마지막 심볼릭 링크는 따라가지만(모노레포의
 공유 선언), 디렉터리·장치는 내용을 읽지 않고 2로 끝난다 — `/dev/zero`는 끝이 없다. 파이프는 쓰는 쪽이 끝낼 때까지 읽고, 쓰는

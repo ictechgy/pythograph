@@ -215,7 +215,7 @@ view·viewset·mixin·serializer, Flask `View`·`MethodView`)마다 C3 선형화
 
 | 이유 | 자리 |
 |---|---|
-| `library-public` | 라이브러리의 공개 함수 매개변수·공개 클래스 생성자·`cls(...)`·인스턴스 속성·공개 모듈 전역. **라이브러리 판정**: 프로젝트 루트에 `setup.py`·`setup.cfg`가 있거나 `pyproject.toml`에 `[project]`·`[tool.poetry]`가 있으면 배포 가능한 패키지다(`[build-system]`이 없어도 pip는 setuptools로 설치한다). `[tool.poetry] package-mode = false`·`[tool.uv] package = false`는 설치하지 않는 앱이다. `pyproject.toml`을 읽지 못하면 라이브러리로 본다. 공개 = 경로·점 경로에 밑줄 이름이 없고 함수 안에 중첩되지 않음. 판정은 `statistics.boundDispatch.program`에 싣는다 |
+| `library-public` | 라이브러리의 공개 함수 매개변수·공개 클래스 생성자·`cls(...)`·인스턴스 속성·공개 모듈 전역. **라이브러리 판정**: 프로젝트 루트에 `setup.py`·`setup.cfg`가 있거나 `pyproject.toml`에 `[project]`·`[tool.poetry]`가 있으면 배포 가능한 패키지다(`[build-system]`이 없어도 pip는 setuptools로 설치한다). `[tool.poetry] package-mode = false`·`[tool.uv] package = false`는 설치하지 않는 앱이다. `pyproject.toml`을 읽지 못하면 라이브러리로 본다. 세 파일은 루트 목록의 실제 이름을 대소문자를 접어 찾는다(`PYPROJECT.TOML`·`SETUP.CFG`·`SETUP.PY`도 같은 설정이다 — 대소문자를 가리지 않는 파일 시스템에서 설치 도구가 읽는 파일이고, 어느 파일 시스템에서나 change-impact 스냅숏과 같은 판정을 낸다). 공개 = 경로·점 경로에 밑줄 이름이 없고 함수 안에 중첩되지 않음. 판정은 `statistics.boundDispatch.program`에 싣는다 |
 | `referenced` | 값으로 새어 나간 함수·클래스·`__init__`(인자·대입·반환·컨테이너·장식자 위치): URLconf에 넘긴 뷰, `signal.connect(handler)`, `functools.partial`, `map`, 콜백. `isinstance`·`issubclass`·`except`·비교·기반 클래스 위치는 새지 않는다 |
 | `decorated`·`decorated-class`·`metaclass` | 감싸는 장식자(`@shared_task`·`@receiver`·`@app.route`·사용자 래퍼)가 붙은 함수(매개변수·반환), 장식한 클래스(`@dataclass`의 생성된 `__init__` 포함), 메타클래스 |
 | `framework-base` | 프레임워크·외부 기반 클래스(뷰·직렬화기·모델·관리 명령)는 프레임워크가 생성하고 속성을 쓴다(`self.request`). MRO가 프로젝트 클래스로만 이뤄져야 닫힌다 |
@@ -320,8 +320,11 @@ tsograph는 기본이 `bound`지만 pythograph는 `direct`를 유지한다. [DOG
   - HEAD가 분석한 소스를 가리키지 않을 수 있는 경우도 revision을 싣지 않고 `revision-unverified:` 한계를 단다. git이 찾은
     저장소 루트(`rev-parse --show-toplevel`)가 프로젝트 루트가 아닌 경우(빈·깨진 `.git` 아래에서 git이 부모 저장소로 올라간다),
     인덱스 항목에 assume-unchanged·skip-worktree 표시가 있는 경우(status가 그 파일의 변경을 보고하지 않는다. sparse checkout도
-    여기에 든다), 분석한 파이썬 파일이나 탐색·라이브러리 판정에 쓴 설정 파일(`pyproject.toml`·`setup.cfg`)이 인덱스에 없는 경우(`.gitignore`가
-    가린 파일은 status에 나오지 않는다. 가려진 `pyproject.toml`의 `[project]`도 그래프를 바꾼다), git 출력이
+    여기에 든다), 분석한 파이썬 파일이나 탐색·라이브러리 판정에 쓴 설정 파일(`pyproject.toml`·`setup.cfg`·`setup.py`, 인덱스의 실제 철자와
+    대조하므로 추적하는 `PYPROJECT.TOML`은 그대로 HEAD다)이 인덱스에 없는 경우(`.gitignore`가
+    가린 파일은 status에 나오지 않는다. 가려진 `pyproject.toml`의 `[project]`도 그래프를 바꾼다), 추적하지 않는 가상 환경
+    표식이 추적하는 파이썬 파일을 분석에서 뺀 경우(`build/__init__.py`는 커밋에 있고 `build/pyvenv.cfg`만 무시되면 작업
+    트리의 그래프는 `build`를 건너뛰지만 HEAD의 그래프는 읽는다. 추적하는 파이썬 파일이 없는 보통의 `venv/`는 해당하지 않는다), git 출력이
     64 MiB를 넘은 경우다. 인덱스 목록은 통째로 나누지 않고 항목 하나씩 훑는다.
   - 모든 git 호출에 `GIT_NO_REPLACE_OBJECTS=1`(대체 참조 `git replace`를 따르지 않는다)과 `GIT_ALLOW_PROTOCOL=""`·
     `-c protocol.allow=never`(어떤 전송도 시작하지 않는다)를 준다.

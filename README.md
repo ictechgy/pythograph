@@ -722,8 +722,9 @@ What this changes:
   analyzed source: git resolved a repository whose root is not the project directory (an empty or broken `.git`
   makes git climb to a parent repository), an index entry is marked assume-unchanged or skip-worktree (`git status`
   does not report changes to those files, so a sparse checkout gets no automatic `revision`), an analyzed Python
-  file or project configuration file (`pyproject.toml`, `setup.cfg`) is not tracked (for example a file hidden by
-  `.gitignore`), or a git command wrote more than
+  file or project configuration file (`pyproject.toml`, `setup.cfg`, `setup.py`, in any letter case) is not tracked
+  (for example a file hidden by `.gitignore`), an untracked `pyvenv.cfg` keeps tracked Python files out of the
+  analysis (an ignored `build/pyvenv.cfg` next to a committed `build/__init__.py`), or a git command wrote more than
   64 MiB. `change-impact` rejects a `--project` that is not the repository root.
 - The rest of the git configuration still decides what git reports (for example `core.worktree`), and pythograph
   trusts every setting outside the paths above, so an automatic `revision` is only as trustworthy as the `.git`

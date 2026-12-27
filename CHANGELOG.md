@@ -71,6 +71,31 @@
   - change-impact·revision: 패키지 표식은 대소문자를 접어 견준다(`build/__INIT__.py`). 경로 판정을 캡처·읽기·임시 기록이
     함께 써 루트의 `a:b.md`·`a:b.py`가 중첩 경로와 같게 처리된다. `.gitignore`가 가린 `pyproject.toml`·`setup.cfg`가 있으면
     `revision`을 싣지 않는다.
+- PR #38 재검토(2차) 후속. 1차 수정의 변형에서 남거나 새로 생긴 틀린 정적 사실과 사라진 핸들러를 고쳤다.
+  - client: 다른 모듈에서 두 번 묶인 동사 별칭을 `from helper import go`·`helper.go(...)`로 써도 한 동사로 확정하지 않는다.
+    재수출 경유 모듈의 속성 쓰기(`cfg.BASE = …`)가 있으면 원래 상수를 URL로 접지 않는다. `.open(req)`는 urllib opener임을
+    증명한 수신자에서만 전송이고(`SimpleNamespace(open=patch).open(req)`는 전달), 매개변수 기본값·장식자는 정의를 실행하는
+    바깥 범위에서 판정한다. 중첩 서식 필드의 번호는 속성·첨자를 뗀 첫 부분으로 센다(`"{:{0.width}}"`는 dynamic).
+  - client 선언: TOML 점 키와 표 머리를 같은 경로로 정규화해, 루트의 `project.dependencies`가
+    `[project.optional-dependencies]`에 가려 더 높은 aiohttp 하한을 증명하지 않는다. `pathSuffix`의 `shape`가 배열·객체면
+    내부 오류(종료 2)가 아니라 선언 오류(64)다.
+  - routes(Django·DRF): 클래스 본문 밖의 `http_method_names` 변경(`Custom.http_method_names.remove("post")`, 대입,
+    `setattr`, 메서드 안 `self.http_method_names = …`)을 프로젝트 전체에서 찾아 그 클래스의 동사를 확정하지 않는다. viewset이
+    직접 정의한 동사 메서드(`def post`)는 연결에 없어도 핸들러다. 중첩 include가 안쪽 접두사를 잃고 `/outer/x/`를 확정하던
+    1차 수정의 회귀를 없앴고, 조건부 교체·반복문·헬퍼가 항목을 뺄 수 있으면 기존 항목을 조건부로 내린다(더하기만 하면
+    그대로 사실이다). `router.urls`는 어떤 읽기든 처음에 목록을 만들고 그 목록 객체 자체를 돌려준다
+    (`first = r.urls; first.clear()`는 다음 조회도 비운다).
+  - routes(Flask): 규칙별 `merge_slashes=False`를 맵 기본값보다 앞세운다(`/a//b` 그대로). 값 있는 주석 대입은 보통 대입과
+    같은 쓰기이고, 누적 대입·묶음 대상·`setattr`·`app.url_map = Map(…)`은 값을 모르는 쓰기다. 본문 밖의
+    `Item.methods.remove("POST")`도 그 뷰의 동사를 확정하지 않게 한다.
+  - persistence: 매개변수 기본값·장식자·주석·기반 식은 정의를 감싼 범위에서 읽고 그 범위에 귀속한다. 클래스 본문은 자기
+    이름 범위이고 컴프리헨션은 첫 반복 대상만 클래스 이름을 본다. SQLAlchemy 추상 declarative 부모와 일반 믹스인을 MRO
+    하나로 훑어 `class User(Mixin, Abstract)`의 스키마·`__tablename__`·같은 키의 컬럼을 `Mixin`에서 읽는다
+    (`x.users.mixin_id`, 모델과 질의 모두).
+  - change-impact·revision: 루트 설정(`setup.py`·`setup.cfg`·`pyproject.toml`)을 루트 목록의 실제 이름으로 찾고, 대소문자만
+    다른 철자(`PYPROJECT.TOML`·`SETUP.CFG`)도 캡처해 실제 이름으로 펼친다. 일반 graph만 라이브러리로 보고 스냅숏은 모듈
+    함수를 `bound`로 올리던 불일치를 없앴다. 무시된 `build/pyvenv.cfg`가 커밋된 `build` 패키지를 분석에서 빼면
+    `revision`을 싣지 않는다(추적하는 파이썬 파일이 없는 보통의 가상 환경은 그대로 HEAD다).
 - 같은 점 경로를 다시 정의한 함수·메서드·클래스(property setter, `@overload` 스텁 뒤 구현, `singledispatch`의
   `@f.register def _`, 모듈·클래스·함수 안 조건부 정의)는 첫 정의 본문만 훑어 뒤 정의의 호출 간선이 한계 없이 사라졌다.
   이제 모든 정의의 본문·장식자·이름 묶음을 한 정점에 모은다. `typing`·`typing_extensions`의 `@overload` 스텁만(모듈 import로

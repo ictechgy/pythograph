@@ -131,9 +131,11 @@ pythograph가 Django(+Django REST framework)·Flask 프로젝트에서 isthmus h
   0.3.1은 본문의 첫 대입만 읽고 사슬을 왼쪽 우선 깊이 우선 근사로 펴서 `http_method_names`를 두 번 대입한 뷰·다이아몬드
   계층에 거짓 method를 내거나 받는 method를 한계 없이 빠뜨렸고, 두 번 대입한 변환기 `regex`·lookup 정규식, 앞선 Werkzeug
   기반이 가린 `regex`로 거짓 템플릿·제약을 냈다(Django 5.2.17·6.1.3 `_allowed_methods()`·resolver, DRF 3.18.3 router,
-  Flask 3.1.3 `test_client`로 확인). 남은 모양: 본문 밖의 속성 쓰기(`V.http_method_names = …`), 프로젝트 클래스 장식자·
-  기반 `__init_subclass__`·메타클래스가 `http_method_names`·lookup 속성에 쓰는 값, 생성 메서드가 쓰는
-  `self.http_method_names`는 보지 않는다(변환기 `regex`만 위처럼 본다). 프로젝트 밖 기반 클래스의 값(Werkzeug
+  Flask 3.1.3 `test_client`로 확인). 본문 밖의 쓰기는 프로젝트 전체에서 찾는다(`routes/class_writes.py`, 테스트 경로 제외):
+  `V.http_method_names = …`·`V.http_method_names.remove("post")`·별칭을 거친 변경·`setattr`, 메서드 안
+  `self.http_method_names = …`가 있으면 그 클래스의 동사를 확정하지 않고 `ANY`와 한계로 낸다. 읽기만 하는
+  쓰임(`len(V.http_method_names)`)은 사실을 그대로 둔다. 남은 모양: 프로젝트 클래스 장식자·기반 `__init_subclass__`·
+  메타클래스가 `http_method_names`·lookup 속성에 쓰는 값은 보지 않는다(변환기 `regex`만 위처럼 본다). 프로젝트 밖 기반 클래스의 값(Werkzeug
   `BaseConverter.regex` 등)은 읽지 않아 `regex`를 정의하지 않은 변환기는 dynamic이다. Flask 클래스 뷰 `methods`는 이 규칙이
   아니라 아래 Flask 절의 판정(사슬 순서는 같은 C3)을 쓴다.
 
@@ -153,7 +155,8 @@ pythograph가 Django(+Django REST framework)·Flask 프로젝트에서 isthmus h
 DRF 사실은 Django 규칙 위에서 같은 방식으로 만든다. `router.urls`는 **처음 접근한 시점**의 등록·속성으로 만든 목록이고
 (`BaseRouter.urls`가 `_urls`에 기억한다), `register`만 그 기억을 지운다. 그래서 `first = r.urls` 뒤의
 `r.trailing_slash = ""`는 다음 `r.urls`에 보이지 않고(`/x/` 그대로), 그 뒤에 `r.register(...)`가 있으면 새 속성으로 다시
-만든다. 조건문 안에서 처음 읽었으면 기억했는지 모르므로 뒤의 속성 대입부터 불투명이다. 모르는 기반 클래스를 가진 viewset, 리터럴이 아닌
+만든다. 대입이 아닌 읽기(`n = len(r.urls)`, `assert r.urls`)도 그때 목록을 만들고, 돌려받는 것은 기억한 목록 객체 자체다:
+`first = r.urls; first.clear()`는 다음 `r.urls`도 비우고 `include(r.urls)`도 같은 목록을 문다. 조건문 안에서 처음 읽었으면 기억했는지 모르므로 뒤의 속성 대입부터 불투명이다. 모르는 기반 클래스를 가진 viewset, 리터럴이 아닌
 `trailing_slash`·lookup 속성, 사용자 라우터 하위 클래스는 등록 prefix 아래 `route-coverage:` 스코프로 남긴다.
 DefaultRouter의 상세 경로 형식 접미사 변형(`/orders/{}.{}`)은 한 세그먼트에 파라미터가 둘이라 계약대로 dynamic이다.
 
@@ -164,7 +167,9 @@ DRF가 실제로 받는 동사와 URLconf의 최종 모양은 증명한 만큼�
   `as_view(**options)`나 읽지 못한 목록이면 연결한 동사 가운데 무엇이 405인지 모르므로 동사를 확정하지 않고 `ANY`와
   `route-coverage:`로 낸다(금지된 POST를 정적 사실로 남기지 않는다). 클래스 본문이 목록을 제자리에서 바꾸면
   (`http_method_names.remove("post")`, 별칭, 첨자 대입, `http_method_names = alias = [...]` 뒤 `alias.remove("post")`)
-  처음 적은 리터럴을 최종 값으로 쓰지 않는다(Flask 클래스 뷰 `methods`도 같다).
+  처음 적은 리터럴을 최종 값으로 쓰지 않는다(Flask 클래스 뷰 `methods`도 같다). 본문 밖에서 바꿔도 같다
+  (`Custom.http_method_names.remove("post")`, 위 "본문 밖의 쓰기"). 연결이 덮지 않은 허용 동사도 viewset이 그 이름의
+  메서드를 직접 정의했으면 핸들러다(`ViewSetMixin.as_view`는 연결을 `setattr`로 더할 뿐 `def post`를 지우지 않는다).
 - HEAD·OPTIONS: 허용 동사로 거르기 **전에** 프레임워크가 묶는 모양을 채운다. `get`이 있고 `head`가 없으면 `head`도 같은
   핸들러이고(`View.setup`, `ViewSetMixin.as_view`), 프로젝트 클래스가 직접 정의한 `options`는 핸들러다. 거른 뒤 GET이
   남을 때만 HEAD를 GET으로 줄인다. `http_method_names = ["head", "options"]`인 뷰는 GET이 405이므로 HEAD(와 사용자
@@ -179,7 +184,11 @@ DRF가 실제로 받는 동사와 URLconf의 최종 모양은 증명한 만큼�
   전체 교체) 기존 항목도 조건부 한계로 내린다 — 사라졌을 수 있는 경로를 정적 사실로 남기지 않는다. `include(children)`는
   목록 객체를 물고 있고 Django는 첫 요청 때 읽으므로, include 뒤의 `children.insert(0, …)`·`append`·`clear`·전체 교체는
   모듈이 끝난 시점의 목록으로 include 아래 경로에 반영한다(`format_suffix_patterns`가 복제한 include만 한계로 남긴다). `i18n_patterns(*목록)`의 풀기
-  인자를 읽고, `if DEBUG: urlpatterns = [debug] + urlpatterns`는 새 항목만 조건부로 둔다.
+  인자를 읽고, `if DEBUG: urlpatterns = [debug] + urlpatterns`는 새 항목만 조건부로 둔다. 중첩 include는 단계마다 자기
+  원본 목록과 접두사를 따로 가진다(`include([path("inner/", include(children))])`의 `children` 변경은
+  `/outer/inner/…` 아래에 반영한다). 조건부 전체 교체는 두 가지에 공통인 항목만 사실로 두고 나머지를 조건부로 내린다.
+  반복문과 헬퍼(전역 읽기, 인자로 받은 목록, 중첩 정의, 메서드)는 본문이 항목을 뺄 수 있으면 기존 항목을 조건부로 내리고,
+  더하기만 하면 기존 항목을 사실로 둔다.
 - 라우터 변경: `SimpleRouter(**kwargs)`와 제3 모듈이 등록한 공유 라우터는 모르는 라우터다. 생성 뒤
   `include_root_view`·`include_format_suffixes`·`trailing_slash` 대입은 반영하고, 그 밖의 속성 대입·`registry` 변경은
   불투명이다.
@@ -330,7 +339,11 @@ DRF가 실제로 받는 동사와 URLconf의 최종 모양은 증명한 만큼�
   문장이 그 시점이다. 뒤에 바꾼 설정은 앞서 단 규칙에 닿지 않는다. 조건 블록 안의 쓰기와, 등록과 다른 자리(다른 함수·모듈)에서
   쓴 설정은 한 번뿐이어도 등록과의 앞뒤를 증명하지 못하므로 값을 확정하지 않는다(trailingSlash 생략, 변환기는 dynamic).
   먼저 단 `/strict`에 별도 함수의 `strict_slashes = False`를 소급하지 않는다. `merge_slashes`를 증명하지 못했는데 규칙에
-  `//`가 있으면 합친 경로(`/a/b`)만 내지 않고 dynamic과 `route-coverage:`로 낸다. 블루프린트 자신의 `url_prefix`는 **앱에
+  `//`가 있으면 합친 경로(`/a/b`)만 내지 않고 dynamic과 `route-coverage:`로 낸다. 규칙별 옵션이 맵 기본값보다 앞선다:
+  `@app.get("/a//b", merge_slashes=False)`·`add_url_rule(..., merge_slashes=False)`는 `/a//b` 그대로이고(Werkzeug `Rule`은
+  옵션이 None일 때만 맵 값을 쓴다), `**options`로 넘긴 옵션은 모르는 값이다. 설정 쓰기는 모양을 가리지 않는다: 값 있는 주석
+  대입(`app.url_map.merge_slashes: bool = False`, `child.url_prefix: str = "/new"`)은 보통 대입과 같고, 누적 대입·묶음
+  대상·`setattr`·`app.url_map = Map(…)`은 값을 모르는 쓰기라 기본값으로 확정하지 않는다. 블루프린트 자신의 `url_prefix`는 **앱에
   올리는 등록 시점**의 값이다: `parent.register_blueprint(child)` 뒤 `child.url_prefix = "/new"`를 쓰고
   `app.register_blueprint(parent)`를 부르면 `/p/new/x`다(등록 옵션 `url_prefix`가 있으면 그 값). 그 등록과 다른 자리에서 쓴
   접두사는 `pathAnchor: "base"`와 `unresolved-route-prefix:`다.

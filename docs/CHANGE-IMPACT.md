@@ -29,7 +29,9 @@ serializer/permission callback은 일부 누락될 수 있다. 선언 없는 설
 영향을 추측해 pass로 바꾸지 않는다.
 
 캡처 상한은 20,000파일이다. 그래프가 읽는 파일(`.py`, `pyproject.toml`, `setup.cfg`, 건너뛰기 판정의 `pyvenv.cfg`)만 바이트를 캡처하며 파일당 4 MiB,
-총 128 MiB다. 그 밖의 추적·비무시 파일(이미지·데이터·번들)은 바이트를 담지 않고 git blob id로만 바뀜·rename 후보를
+총 128 MiB다. 그래프가 정해진 이름으로 찾는 파일(위 설정과 `setup.py`·`__init__.py`)은 대소문자만 다른 철자
+(`PYPROJECT.TOML`·`SETUP.CFG`·`SETUP.PY`·`build/PYVENV.CFG`)도 바이트를 캡처해 실제 이름으로 펼친다. 대소문자를 가리지 않는
+파일 시스템에서 일반 graph가 읽는 설정을 스냅숏만 놓치면 라이브러리의 공개 함수가 닫힌 세계의 `bound`로 올라간다. 그 밖의 추적·비무시 파일(이미지·데이터·번들)은 바이트를 담지 않고 git blob id로만 바뀜·rename 후보를
 비교한다(`input.identityOnlyFiles`). 커밋 쪽은 `ls-tree`의 객체 id를 쓰고, 작업 트리 쪽은 같은 nofollow 검사로 파일을 흘려
 읽어 `git hash-object --no-filters`와 같은 id를 구한다(합산 4 GiB, `limits.hashBytes`). 초과는 부분 분석 없이 코드 2다.
 그래서 `input.files`는 바이트를 캡처한 분석 파일 수만 세고, `input.contentDigest`는 분석 파일의 바이트와 나머지 파일의
