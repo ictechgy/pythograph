@@ -313,7 +313,7 @@ class ClientTracker:
         if not isinstance(symbol, ValueSymbol):
             return None
         constants = self.builder.constants
-        if not constants.proven(path, name) or not constants.proven(symbol.path, symbol.name):
+        if not constants.proven(path, name) or not constants.proven_symbol(symbol):
             return None
         module = self.resolver.index.definitions.get(f"{symbol.path}#<module>")
         return self.client_of(module, symbol.node, depth + 1) if module is not None else None

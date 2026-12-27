@@ -17,6 +17,9 @@ _PERCENT = re.compile(
     r"(?:\.(?P<precision>\*|\d+))?[hlL]?(?P<conversion>[diouxXeEfFgGcrsa]))"
 )
 
+#: 필드 이름에서 속성·첨자 접근이 시작하는 자리(`0.width`의 `.`, `0[0]`의 `[`)다.
+_FIELD_ACCESS = re.compile(r"[.\[]")
+
 
 @dataclass(frozen=True)
 class Field:
@@ -130,7 +133,9 @@ def format_pieces(template: str) -> list[Piece] | None:
 def _nested_numbering(spec: str) -> tuple[int, bool] | None:
     """형식 지정자 안의 중첩 필드(`{0:{width}}`의 `{width}`)가 쓰는 번호를 센다.
 
-    CPython은 필드 이름 다음에 그 지정자의 중첩 필드를 같은 번호 상태로 처리한다.
+    CPython은 필드 이름 다음에 그 지정자의 중첩 필드를 같은 번호 상태로 처리한다. 번호를 정하는 것은 필드 이름의
+    첫 부분뿐이다: `{0.width}`·`{0[0]}`는 수동 번호 `0`이고 `{.real}`·`{[0]}`는 자동 번호다. 그래서 속성·첨자 접근을
+    떼어 낸 뒤에 센다(`"{:{0.width}}"`는 자동과 수동을 섞은 `ValueError`다).
 
     Args:
         spec: 형식 지정자.
@@ -144,5 +149,5 @@ def _nested_numbering(spec: str) -> tuple[int, bool] | None:
         parsed = list(string.Formatter().parse(spec))
     except ValueError:
         return None
-    names = [name for _, name, _, _ in parsed if name is not None]
+    names = [_FIELD_ACCESS.split(name, maxsplit=1)[0] for _, name, _, _ in parsed if name is not None]
     return sum(1 for name in names if name == ""), any(name.isascii() and name.isdigit() for name in names)

@@ -18,7 +18,6 @@ from pythograph.graph.index import Definition, DefinitionIndex, body_statements
 from pythograph.graph.scope import Resolver
 from pythograph.graph.values import (
     ClassValue,
-    ExternalResult,
     ExternalValue,
     FunctionValue,
     InstanceValue,
@@ -130,6 +129,9 @@ _REQUEST_NEUTRAL_ATTRIBUTES = frozenset({"headers", "unredirected_hdrs", "timeou
 
 #: `Request` 객체를 받아 그대로 보내는 urllib 호출의 점 경로다. 호출 식의 철자가 아니라 풀린 대상으로 비교한다.
 _REQUEST_SENDERS = frozenset({"urllib.request.urlopen", "urllib.request.OpenerDirector.open"})
+
+#: 돌려준 객체의 `.open(req)`가 urllib 전송인 생성 호출이다(`OpenerDirector`).
+_OPENER_MAKERS = frozenset({"urllib.request.build_opener", "urllib.request.OpenerDirector"})
 
 
 @dataclass(frozen=True)
@@ -245,20 +247,10 @@ class _Scanner:
         Returns:
             여기서 판정을 끝냈으면 True, 다시 묶인 이름이 아니거나 HTTP와 무관하면 False.
         """
-        chain: list[str] = []
-        root = call.func
-        while isinstance(root, ast.Attribute):
-            chain.append(root.attr)
-            root = root.value
-        candidates = self.resolver.binding_candidates(scope, root) if isinstance(root, ast.Name) else None
+        candidates = self.resolver.callee_candidates(scope, call.func)
         if candidates is None:
             return False
-        reached_values: list[ResolvedValue] = []
-        for candidate in candidates:
-            reached = candidate
-            for name in reversed(chain):
-                reached = self.resolver.member_value(scope, reached, name, 0)
-            reached_values.append(reached)
+        reached_values: list[ResolvedValue] = list(candidates)
         # `import urllib.parse` 뒤 `import urllib.request`처럼 묶음은 여럿이어도 닿는 대상이 같으면 다시 묶인 것이
         # 아니다.
         if all(value == reached_values[0] for value in reached_values[1:]):
@@ -587,7 +579,11 @@ class _Scanner:
         return url_known, method_known
 
     def _scoped_nodes(self, owner: Definition) -> list[tuple[ast.AST, Definition]]:
-        """정의 본문의 모든 노드를 그 노드가 속한 정의와 함께 돌려준다(중첩 정의는 자기 정의에 속한다).
+        """정의 본문의 모든 노드를 그 노드를 평가하는 정의와 함께 돌려준다.
+
+        중첩 정의의 본문은 그 정의에 속하지만 머리(장식자, 매개변수 기본값·주석, 반환 주석, 클래스의 기반·키워드)는
+        `def`·`class` 문장을 실행하는 바깥 정의에서 평가된다. `def inner(arg=patch(req)):` 안에서 `patch`를 다시
+        묶어도 기본값의 `patch`는 바깥의 `patch`다.
 
         Args:
             owner: 정의.
@@ -600,17 +596,20 @@ class _Scanner:
         while pending:
             node, scope = pending.pop()
             found.append((node, scope))
-            inner = scope
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 inner = self.resolver.index.by_node.get(node, scope)
-            pending.extend((child, inner) for child in ast.iter_child_nodes(node))
+                body = {id(statement) for statement in node.body}
+                pending.extend((child, inner if id(child) in body else scope) for child in ast.iter_child_nodes(node))
+            else:
+                pending.extend((child, scope) for child in ast.iter_child_nodes(node))
         return found
 
     def _sends_request(self, scope: Definition, call: ast.Call) -> bool:
         """호출이 `Request` 객체를 바꾸지 않고 보내는 urllib 호출인지 풀린 대상으로 판정한다.
 
         `urllib.request.urlopen`(어떤 이름으로 가져왔든)과 `OpenerDirector.open`만 인정한다. `opener.open(req)`는
-        수신자가 외부 호출의 결과(`build_opener()`)일 때만 인정하고, 프로젝트 함수·메서드나 무엇인지 모르는 수신자의
+        수신자가 urllib의 opener임을 증명했을 때만 인정한다(`_is_opener`). 다른 외부 호출의 결과
+        (`SimpleNamespace(open=patch).open(req)`는 `patch(req)`다), 프로젝트 함수·메서드, 무엇인지 모르는 수신자의
         `open`은 객체를 바꿀 수 있는 전달로 본다.
 
         Args:
@@ -625,8 +624,70 @@ class _Scanner:
             return callee.dotted in _REQUEST_SENDERS
         func = call.func
         if isinstance(func, ast.Attribute) and func.attr == "open":
-            return isinstance(self.resolver.value(scope, func.value), ExternalResult)
+            return self._is_opener(scope, func.value)
         return False
+
+    def _is_opener(self, scope: Definition, expr: ast.expr) -> bool:
+        """식이 urllib의 `OpenerDirector`임을 증명한다.
+
+        `build_opener(...)`·`OpenerDirector()` 호출식이거나 그 호출에 한 번만 묶인 지역 이름이어야 한다. 외부 호출의
+        결과라는 것만으로는 모자란다: `types.SimpleNamespace(open=patch)`도 외부 호출의 결과다. 핸들러는 요청 객체를
+        바꿀 수 있으므로(`http_request` 전처리) 인자는 `urllib.request`의 핸들러만 받고, 이름에 묶은 opener는
+        `.open(...)`의 수신자로만 쓰여야 한다(`op.add_handler(Custom())`, 다른 함수로 넘기기는 증명을 깬다).
+
+        Args:
+            scope: 식을 쓰는 범위.
+            expr: `.open`의 수신자 식.
+
+        Returns:
+            증명하면 True.
+        """
+        found = self._single_call(scope, expr)
+        if found is None:
+            return False
+        made, owner = found
+        maker = self.resolver.value(owner, made.func)
+        if not (isinstance(maker, ExternalValue) and maker.dotted in _OPENER_MAKERS):
+            return False
+        if made.keywords or not all(self._stock_handler(owner, argument) for argument in made.args):
+            return False
+        return not isinstance(expr, ast.Name) or self._only_opens(owner, expr.id)
+
+    def _stock_handler(self, scope: Definition, expr: ast.expr) -> bool:
+        """`build_opener` 인자가 `urllib.request`의 핸들러 클래스나 그 인스턴스 생성식인지 본다.
+
+        Args:
+            scope: 인자를 평가하는 범위.
+            expr: 인자 식.
+
+        Returns:
+            그렇다면 True(프로젝트 핸들러·모르는 값·`*args`는 False).
+        """
+        target = expr.func if isinstance(expr, ast.Call) else expr
+        value = self.resolver.value(scope, target)
+        return isinstance(value, ExternalValue) and value.dotted.startswith("urllib.request.")
+
+    def _only_opens(self, owner: Definition, name: str) -> bool:
+        """이름에 묶은 opener가 `.open` 속성 읽기로만 쓰이는지 본다.
+
+        Args:
+            owner: 이름을 묶은 정의.
+            name: opener 이름.
+
+        Returns:
+            다른 쓰임(핸들러 추가, 속성 대입, 인자로 넘기기)이 없으면 True.
+        """
+        scoped = self._scoped_nodes(owner)
+        opened = {
+            id(node.value)
+            for node, _ in scoped
+            if isinstance(node, ast.Attribute) and node.attr == "open" and isinstance(node.ctx, ast.Load)
+        }
+        return all(
+            id(node) in opened
+            for node, _ in scoped
+            if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)
+        )
 
     def _request_object(self, scope: Definition, target: ast.expr | None) -> _BuiltRequest | None:
         """`urlopen` 인자가 `urllib.request.Request(...)`(또는 그 호출에 한 번 묶인 이름)면 생성 호출을 돌려준다.

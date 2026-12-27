@@ -261,16 +261,25 @@ _DEPENDENCY_TOOLS = frozenset({"poetry", "uv", "pdm", "hatch", "rye"})
 _DEPENDENCY_ROOT_TABLES = frozenset({"dependency-groups", "packages", "dev-packages"})
 
 
+#: TOML 키 조각 하나(맨 키, 큰따옴표·작은따옴표 키)다. 조각의 첫 글자가 서로 달라 입력 길이에 선형이다.
+_TOML_KEY_PART = re.compile(r"[A-Za-z0-9_-]+|\"[^\"]*\"|'[^']*'")
+
+#: 키 줄(`a.b = …`)의 등호 앞 부분이다. 점 앞뒤 공백은 TOML이 허용한다.
+_TOML_KEY = re.compile(
+    r"\s*((?:[A-Za-z0-9_-]+|\"[^\"]*\"|'[^']*')(?:[^\S\n]*\.[^\S\n]*(?:[A-Za-z0-9_-]+|\"[^\"]*\"|'[^']*'))*)[^\S\n]*="
+)
+
+
 def _table_parts(table: str) -> tuple[str, ...]:
-    """점으로 이은 TOML 표 이름을 조각으로 나눈다(따옴표·공백 제거).
+    """점으로 이은 TOML 표 이름·키를 조각으로 나눈다(따옴표·공백 제거, 따옴표 안의 점은 나누지 않는다).
 
     Args:
-        table: 표 이름.
+        table: 표 이름 또는 점 키.
 
     Returns:
         조각 튜플.
     """
-    return tuple(item.strip().strip("\"'") for item in table.split("."))
+    return tuple(part.strip("\"'") if part[0] in "\"'" else part for part in _TOML_KEY_PART.findall(table))
 
 
 def _declaring_table(parts: tuple[str, ...]) -> bool:
@@ -290,31 +299,84 @@ def _declaring_table(parts: tuple[str, ...]) -> bool:
     return parts[:1] == ("tool",) and len(parts) >= 2 and parts[1] in _DEPENDENCY_TOOLS
 
 
-def _dependency_table(table: str) -> bool:
-    """TOML 표 이름이 의존성 선언 표인지 본다(표의 모든 줄이 선언이다).
+def _dependency_prefix(path: tuple[str, ...]) -> int | None:
+    """TOML 경로에서 의존성 선언 표에 해당하는 가장 짧은 앞부분의 길이를 돌려준다.
 
-    `[project.optional-dependencies]`, `[dependency-groups]`, `[tool.poetry.dependencies]`,
-    `[tool.poetry.group.dev.dependencies]`, `[tool.pdm.dev-dependencies]`, Pipfile의 `[packages]`·`[dev-packages]`다.
+    선언 표는 `project.optional-dependencies`, `dependency-groups`, `tool.poetry.dependencies`,
+    `tool.poetry.group.dev.dependencies`, `tool.pdm.dev-dependencies`, Pipfile의 `packages`·`dev-packages`와
+    `project.dependencies`·`tool.uv.dev-dependencies` 같은 키다. 경로는 표 머리와 점 키를 이은 것이므로
+    `[project]`의 `dependencies`와 루트의 `project.dependencies`는 같은 경로다.
 
     Args:
-        table: 점으로 이은 표 이름.
+        path: 표 이름 조각과 키 조각을 이은 경로.
+
+    Returns:
+        앞부분 길이, 선언 경로가 아니면 None.
+    """
+    for size in range(1, len(path) + 1):
+        prefix = path[:size]
+        if size == 1 and prefix[0] in _DEPENDENCY_ROOT_TABLES:
+            return size
+        if size >= 2 and _declaring_table(prefix) and prefix[-1].endswith("dependencies"):
+            return size
+    return None
+
+
+def _inline_declarations(path: tuple[str, ...], shape: str) -> bool:
+    """키 줄이 선언 표를 인라인 표로 적은 것(`project = {dependencies = […]}`)인지 본다.
+
+    문자열 내용을 지운 구조에서만 `…dependencies =` 키를 찾으므로 설명 문자열 안의 글은 세지 않는다.
+
+    Args:
+        path: 키의 전체 경로(선언 경로가 아닌 것).
+        shape: 문자열 내용을 지운 줄 구조.
 
     Returns:
         그렇다면 True.
     """
-    parts = _table_parts(table)
-    if len(parts) == 1:
-        return parts[0] in _DEPENDENCY_ROOT_TABLES
-    return _declaring_table(parts) and parts[-1].endswith("dependencies")
+    capable = path == ("tool",) or _declaring_table(path)
+    return capable and re.search(r"=\s*\{.*dependencies\s*=", shape) is not None
+
+
+def _declaration_line(line: str, table: tuple[str, ...], shape: str) -> str | None:
+    """표 `table` 안의 한 줄(깊이 0)에서 선언으로 남길 글을 돌려준다.
+
+    표 머리와 점 키를 하나의 경로로 이어서 판정한다. TOML에서 `[project]`의 `dependencies = […]`와 루트의
+    `project.dependencies = […]`는 같은 값이므로, 한쪽만 읽으면 낮은 하한 선언이 숨어 더 높은 버전을 증명한 것이
+    된다. 선언 표 아래로 두 단계 넘게 들어간 키(`[tool.poetry.dependencies]`의 `aiohttp.version = "^3.12"`,
+    `[tool.poetry.dependencies.aiohttp]`의 `version`)는 요구 정규식이 읽는 모양이 아니므로 패키지 이름만 남긴다.
+    그러면 그 패키지는 하한 없는 선언으로 세어진다(틀린 하한을 증명하지 않는다).
+
+    Args:
+        line: 주석 없는 줄.
+        table: 지금 표의 이름 조각.
+        shape: 문자열 내용을 지운 줄 구조.
+
+    Returns:
+        남길 글, 선언이 아니면 None.
+    """
+    key = _TOML_KEY.match(line)
+    path = table + (_table_parts(key.group(1)) if key is not None else ())
+    size = _dependency_prefix(path)
+    if size is None:
+        return line if key is not None and _inline_declarations(path, shape) else None
+    below = path[size:]
+    if len(below) >= 2:
+        return f'"{below[0]}"'
+    if key is not None and len(below) == 1 and len(path) - len(table) > 1:
+        # 점 키(`dependencies.aiohttp = "^3.9"`)는 표 안의 키와 같은 모양(`aiohttp = "^3.9"`)으로 바꿔 남긴다.
+        return f"{below[0]} ={line[key.end() :]}"
+    return line
 
 
 def _toml_declarations(text: str) -> str:
     """`pyproject.toml`·`Pipfile`에서 의존성 선언 값만 남긴다.
 
-    남기는 것: 의존성 표(`_dependency_table`)의 모든 줄과, 선언할 수 있는 표(`_declaring_table`: `[project]`, 아는
-    도구의 `[tool.<이름>…]`)에서 이름이 `dependencies`로 끝나는 키(`[project]`의 `dependencies`·
-    `optional-dependencies`, `[tool.uv]`의 `dev-dependencies`)의 값(여러 줄 배열 포함). 그 밖의 표와 표 머리 앞의
-    키는 이름이 비슷해도 선언이 아니다. 여러 줄 문자열(`description = \"\"\"…\"\"\"`) 안의 줄도 선언이 아니다.
+    남기는 것: 표 머리와 점 키를 이은 경로가 의존성 선언 표(`_dependency_prefix`)에 드는 줄과 그 값의 이어지는 줄
+    (여러 줄 배열)이다. `[project]`의 `dependencies`·`optional-dependencies`, 루트의 `project.dependencies`,
+    `[project.optional-dependencies]`, `[dependency-groups]`, `[tool.poetry.dependencies]`, `[tool.uv]`의
+    `dev-dependencies`, Pipfile의 `[packages]`·`[dev-packages]`가 그렇다. 그 밖의 표와 키는 이름이 비슷해도 선언이
+    아니다. 여러 줄 문자열(`description = \"\"\"…\"\"\"`) 안의 줄도 선언이 아니다.
 
     Args:
         text: 내용.
@@ -323,8 +385,7 @@ def _toml_declarations(text: str) -> str:
         선언 줄만 남긴 내용.
     """
     lines: list[str] = []
-    table_kept = False
-    keys_kept = False
+    table: tuple[str, ...] = ()
     depth = 0
     multiline = False
     for raw, ending in _split_lines(text):
@@ -335,16 +396,14 @@ def _toml_declarations(text: str) -> str:
         line, shape = _toml_code(raw)
         header = re.match(r"\s*\[\[?([^\[\]]+)\]\]?\s*$", line) if depth == 0 else None
         if header is not None:
-            table_kept = _dependency_table(header.group(1))
-            keys_kept = _declaring_table(_table_parts(header.group(1)))
+            # 읽지 못한 표 이름은 루트로 치지 않는다(루트 키로 판정하면 그 표의 키가 선언이 된다).
+            table = _table_parts(header.group(1)) or ("",)
             lines.append(ending)
             continue
-        key = re.match(r"\s*[\"']?([A-Za-z0-9_.-]+)[\"']?\s*=", line) if depth == 0 else None
-        named = keys_kept and key is not None and key.group(1).endswith("dependencies")
-        kept = depth > 0 or table_kept or named
-        if kept:
+        kept = line if depth > 0 else _declaration_line(line, table, shape)
+        if kept is not None:
             depth = max(depth + shape.count("[") - shape.count("]"), 0)
-        lines.append((line if kept else "") + ending)
+        lines.append((kept or "") + ending)
     return "".join(lines)
 
 

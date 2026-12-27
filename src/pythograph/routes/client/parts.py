@@ -399,7 +399,7 @@ class PartBuilder:
             symbol = self.resolver.symbols.resolve_name(receiver.path, expr.attr)
         else:
             symbol = self.resolver.symbols.resolve_expr(scope.path, expr)
-        if isinstance(symbol, ValueSymbol) and self.constants.proven(symbol.path, symbol.name):
+        if isinstance(symbol, ValueSymbol) and self.constants.proven_symbol(symbol):
             return _joined_literal(self._symbol_parts(symbol, depth))
         return None
 
@@ -438,7 +438,7 @@ class PartBuilder:
         symbol = self.resolver.symbols.resolve_name(path, name)
         if not isinstance(symbol, ValueSymbol) or not self.constants.proven(path, name):
             return (Value(),)
-        if not self.constants.proven(symbol.path, symbol.name):
+        if not self.constants.proven_symbol(symbol):
             return (Value(),)
         return self._symbol_parts(symbol, depth)
 

@@ -263,7 +263,9 @@ def _check_suffix_item(item: dict[str, object], where: str) -> None:
     if set(item) != {"argument", "shape"}:
         raise WrapperDeclarationError(f'{where} must have only "literal", or "argument" and "shape".')
     _argument(item["argument"], f"{where}.argument")
-    if item["shape"] not in _SUFFIX_SHAPES:
+    shape = item["shape"]
+    # 문자열인지 먼저 본다. JSON 배열·객체(`[]`·`{}`)는 해시할 수 없어 집합 검사에서 `TypeError`가 난다.
+    if not isinstance(shape, str) or shape not in _SUFFIX_SHAPES:
         raise WrapperDeclarationError(f"{where}.shape must be one of {', '.join(sorted(_SUFFIX_SHAPES))}.")
 
 

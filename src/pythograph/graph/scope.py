@@ -345,10 +345,77 @@ class Resolver:
         if found is not None:
             return found
         distinct = distinct_bindings(bindings)
-        if len(distinct) != 1 or distinct[0].kind != "assign" or depth >= MAX_VALUE_DEPTH:
+        if len(distinct) != 1 or depth >= MAX_VALUE_DEPTH:
             return None
-        value = distinct[0].value
-        return self.binding_candidates(scope, value, depth + 1) if isinstance(value, ast.Name) else None
+        only = distinct[0]
+        if only.kind == "assign" and isinstance(only.value, (ast.Name, ast.Attribute)):
+            return self.callee_candidates(scope, only.value, depth + 1)
+        if only.kind == "import" and only.binding is not None:
+            return self._route_candidates(self.symbols.resolve_binding(only.binding), depth + 1)
+        return None
+
+    def _route_candidates(self, symbol: Symbol | None, depth: int) -> list[Value] | None:
+        """import로 닿은 이름이 거쳐 온 모듈 가운데 그 이름을 여러 대상으로 묶은 곳이 있으면 그 후보를 돌려준다.
+
+        `helper.py`가 `from requests import get as go` 뒤 `if False: from requests import post as go`를 두면
+        `from helper import go`로 가져온 쪽에서도 `go`는 두 후보다. 가져온 모듈에서 한 번만 묶였다고 이름 해석기가 고른
+        하나가 확정되지는 않는다. 쓰는 쪽에 가까운 묶음부터 본다.
+
+        Args:
+            symbol: import 묶음의 해석 결과.
+            depth: 별칭을 따라간 깊이.
+
+        Returns:
+            값 목록, 거친 묶음이 모두 대상 하나면 None.
+        """
+        route = list(getattr(symbol, "via", ()))
+        if isinstance(symbol, ValueSymbol):
+            route.append((symbol.path, symbol.name))
+        for path, name in route:
+            module = self.index.definitions.get(symbol_id(path, MODULE_NAME))
+            if module is None:
+                continue
+            bindings = self.bindings(module).names.get(name, [])
+            found = self._candidate_values(module, bindings)
+            if found is not None:
+                return found
+            distinct = distinct_bindings(bindings)
+            if len(distinct) == 1 and distinct[0].kind == "assign" and depth < MAX_VALUE_DEPTH:
+                value = distinct[0].value
+                if isinstance(value, (ast.Name, ast.Attribute)):
+                    return self.callee_candidates(module, value, depth + 1)
+        return None
+
+    def callee_candidates(self, scope: Definition, expr: ast.expr, depth: int = 0) -> list[Value] | None:
+        """이름·속성 사슬(`go`, `helper.go`, `pkg.helper.go`)이 가리킬 수 있는 값이 둘 이상이면 그 후보를 돌려준다.
+
+        뿌리 이름의 후보(`binding_candidates`)에 속성을 차례로 적용하고, 수신자가 모듈 하나로 풀리면 그 모듈에서 속성
+        이름의 후보를 본다(`import helper` 뒤 `helper.go`).
+
+        Args:
+            scope: 식을 쓰는 범위.
+            expr: 이름 또는 속성 식.
+            depth: 별칭을 따라간 깊이.
+
+        Returns:
+            값 목록, 후보가 하나뿐이거나 이름·속성 사슬이 아니면 None.
+        """
+        if isinstance(expr, ast.Name):
+            return self.binding_candidates(scope, expr, depth)
+        if not isinstance(expr, ast.Attribute):
+            return None
+        base = self.callee_candidates(scope, expr.value, depth)
+        if base is not None:
+            return [self.member_value(scope, value, expr.attr, 0) for value in base]
+        receiver = self.value(scope, expr.value)
+        module = (
+            self.index.definitions.get(symbol_id(receiver.path, MODULE_NAME))
+            if isinstance(receiver, ModuleValue)
+            else None
+        )
+        if module is None:
+            return None
+        return self._alias_candidates(module, self.bindings(module).names.get(expr.attr, []), depth + 1)
 
     def _candidate_values(self, scope: Definition, bindings: list[Binding]) -> list[Value] | None:
         """묶음 목록이 둘 이상이면 묶음마다 값을 푼다.
