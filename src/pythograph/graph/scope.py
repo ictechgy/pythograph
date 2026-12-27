@@ -146,6 +146,8 @@ class Resolver:
         self._global_writers: dict[str, set[str]] | None = None
         self._attribute_writes: dict[str, list[tuple[Definition, ast.expr]]] | None = None
         self._rewritten: dict[tuple[str, str], bool] = {}
+        # (범위 id, 이름, 별칭 깊이) → 여러 번 묶인 이름의 후보 값(`_candidate_values`).
+        self._candidates: dict[tuple[str, str, int], list[Value] | None] = {}
 
     def _base_value(self, definition: Definition, expr: ast.expr) -> Value:
         """클래스 기반 식을 클래스를 감싼 범위에서 푼다.
@@ -322,27 +324,30 @@ class Resolver:
                 if node.id in bindings.globals:
                     break
                 if node.id in bindings.names and node.id not in bindings.nonlocals:
-                    return self._alias_candidates(current, bindings.names[node.id], depth)
+                    return self._alias_candidates(current, node.id, bindings.names[node.id], depth)
             first = False
             current = current.parent
         module = self.index.definitions.get(symbol_id(scope.path, MODULE_NAME))
         if module is None:
             return None
-        found = self._alias_candidates(module, self.bindings(module).names.get(node.id, []), depth)
+        found = self._alias_candidates(module, node.id, self.bindings(module).names.get(node.id, []), depth)
         return self._with_rewrite(found, self._module_name_rewritten(module.path, node.id))
 
-    def _alias_candidates(self, scope: Definition, bindings: list[Binding], depth: int) -> list[Value] | None:
+    def _alias_candidates(
+        self, scope: Definition, name: str, bindings: list[Binding], depth: int
+    ) -> list[Value] | None:
         """묶음 목록의 후보 값을 구한다. 유일한 묶음이 이름 별칭이면 그 이름의 후보를 따라간다.
 
         Args:
             scope: 묶음이 있는 범위.
+            name: 묶인 이름.
             bindings: 묶음 목록.
             depth: 별칭을 따라간 깊이.
 
         Returns:
             값 목록, 후보가 하나뿐이면 None.
         """
-        found = self._candidate_values(scope, bindings, depth)
+        found = self._candidate_values(scope, name, bindings, depth)
         if found is not None:
             return found
         distinct = distinct_bindings(bindings)
@@ -385,7 +390,7 @@ class Resolver:
         """
         if found is None or not rewritten:
             return found
-        return [*found, UnknownValue("rebound-global")]
+        return _distinct_values([*found, UnknownValue("rebound-global")])
 
     def _route_candidates(self, symbol: Symbol | None, depth: int) -> list[Value] | None:
         """import로 닿은 이름이 거쳐 온 모듈 가운데 그 이름을 여러 대상으로 묶은 곳이 있으면 그 후보를 돌려준다.
@@ -412,7 +417,7 @@ class Resolver:
             # 후보를 찾은 경유지와 그보다 쓰는 쪽에 가까운 경유지의 이름을 다시 쓰면 후보가 아닌 값이 불릴 수 있다.
             rewritten = rewritten or self._module_name_rewritten(path, name)
             bindings = self.bindings(module).names.get(name, [])
-            found = self._candidate_values(module, bindings, depth)
+            found = self._candidate_values(module, name, bindings, depth)
             if found is not None:
                 return self._with_rewrite(found, rewritten)
             distinct = distinct_bindings(bindings)
@@ -442,7 +447,7 @@ class Resolver:
             return None
         base = self.callee_candidates(scope, expr.value, depth)
         if base is not None:
-            return [self.member_value(scope, value, expr.attr, 0) for value in base]
+            return _distinct_values([self.member_value(scope, value, expr.attr, 0) for value in base])
         receiver = self.value(scope, expr.value)
         module = (
             self.index.definitions.get(symbol_id(receiver.path, MODULE_NAME))
@@ -451,31 +456,43 @@ class Resolver:
         )
         if module is None:
             return None
-        found = self._alias_candidates(module, self.bindings(module).names.get(expr.attr, []), depth + 1)
+        found = self._alias_candidates(module, expr.attr, self.bindings(module).names.get(expr.attr, []), depth + 1)
         return self._with_rewrite(found, self._module_name_rewritten(module.path, expr.attr))
 
-    def _candidate_values(self, scope: Definition, bindings: list[Binding], depth: int = 0) -> list[Value] | None:
+    def _candidate_values(
+        self, scope: Definition, name: str, bindings: list[Binding], depth: int = 0
+    ) -> list[Value] | None:
         """묶음 목록이 둘 이상이면 묶음마다 값을 풀고, 묶음이 가리키는 이름도 여러 후보면 그 후보를 모두 합친다.
 
         `from helper import go` 뒤 `if False: from requests import post as go`에서 첫 묶음은 `helper.go`의 후보
         (`get`·`post`)를 모두 물려받는다. 묶음마다 이름 해석기가 고른 값 하나만 쓰면, `helper`의 마지막 묶음(`post`)과
         두 번째 묶음(`post`)이 같아 보여 실제로 불리는 `get`이 후보에서 사라진다.
 
+        같은 값은 한 번만 담고(처음 나온 순서), 같은 범위·이름·깊이의 계산은 한 번만 한다. `if c: a2, b2 = a1, b1` /
+        `else: a2, b2 = b1, a1` 같은 단계를 k번 거치면 마지막 이름에서 앞 단계 이름으로 가는 길이 2^k개다. 길마다 다시
+        계산하고 후보를 복제하면 서로 다른 대상이 둘뿐이어도 목록과 시간이 단계 수의 지수로 는다.
+
         Args:
             scope: 묶음이 있는 범위.
-            bindings: 묶음 목록.
+            name: 묶인 이름.
+            bindings: 그 범위에서 `name`의 묶음 목록.
             depth: 별칭을 따라간 깊이.
 
         Returns:
-            값 목록, 서로 다른 묶음이 둘 미만이면 None.
+            중복 없는 값 목록, 서로 다른 묶음이 둘 미만이면 None. 호출자는 돌려받은 목록을 바꾸지 않는다.
         """
+        key = (scope.id, name, depth)
+        if key in self._candidates:
+            return self._candidates[key]
         distinct = distinct_bindings(bindings)
-        if len(distinct) < 2:
-            return None
-        values: list[Value] = []
-        for binding in distinct:
-            nested = self._followed_candidates(scope, binding, depth)
-            values.extend(nested if nested is not None else [self._single_binding(scope, binding, 0)])
+        values: list[Value] | None = None
+        if len(distinct) >= 2:
+            values = []
+            for binding in distinct:
+                nested = self._followed_candidates(scope, binding, depth)
+                values.extend(nested if nested is not None else [self._single_binding(scope, binding, 0)])
+            values = _distinct_values(values)
+        self._candidates[key] = values
         return values
 
     def _binding_value(self, scope: Definition, name: str, bindings: list[Binding], depth: int) -> Value:
@@ -1168,6 +1185,22 @@ def _add_nonlocal_writes(scope: Definition, bindings: ScopeBindings) -> None:
         for name, items in inner.bound.items():
             if name in bindings.names and any(item.site is None for item in items):
                 bindings.names[name].append(Binding("opaque", reason="rebound-local"))
+
+
+def _distinct_values(values: list[Value]) -> list[Value]:
+    """같은 값을 한 번만 남긴다(처음 나온 순서 유지).
+
+    Args:
+        values: 후보 값 목록.
+
+    Returns:
+        중복을 뺀 새 목록.
+    """
+    unique: list[Value] = []
+    for value in values:
+        if value not in unique:
+            unique.append(value)
+    return unique
 
 
 def distinct_bindings(bindings: list[Binding]) -> list[Binding]:
