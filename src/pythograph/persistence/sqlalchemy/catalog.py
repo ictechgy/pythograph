@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 
 from pythograph.persistence.model import RelationName
 from pythograph.persistence.names import FSA_NAMING, MAX_FSA2_AUTONAME_LENGTH
-from pythograph.persistence.scope import conditional_names
+from pythograph.persistence.scope import conditional_names, inline_names, unsettled_names
 from pythograph.source.cancel import raise_if_cancelled
 from pythograph.source.evaluate import UNKNOWN, Evaluator
 from pythograph.source.project import SourceModule
@@ -173,6 +173,9 @@ class SaTable:
 _Lineage = list[tuple[ProjectSymbol, bool]]
 #: 문장이 다시 묶으면서 지운 컬럼 선언이다: 속성 키 → (컬럼 호출, 컬럼 이름을 모르는 선언이었는지).
 _Previous = dict[str, tuple[ast.Call | None, bool]]
+#: 클래스 본문을 위에서 아래로 읽는 동안 그때까지 본문이 묶은 이름이다: 이름 → 바깥 범위에서 읽을 수 있는 값 식
+#: (`User = Account`의 `Account`). 조건 블록·정의·구조 분해처럼 값을 모르는 묶음은 None이다.
+_Env = dict[str, "ast.expr | None"]
 
 
 @dataclass
@@ -185,12 +188,16 @@ class _ClassBody:
     table_args: ast.expr | None = None
     abstract: bool = False
     columns: list[tuple[str, ast.Call | None, ast.AST]] = field(default_factory=list)
-    relationships: list[tuple[str, ast.Call]] = field(default_factory=list)
+    # 관계 속성: (키, `relationship(…)` 호출, 그 문장을 실행할 때까지 본문이 묶은 이름).
+    relationships: list[tuple[str, ast.Call, _Env]] = field(default_factory=list)
     # 조건 블록이 다시 묶거나 지울 수 있어 컬럼 이름을 확정하지 못하는 속성 키다.
     unknown_columns: set[str] = field(default_factory=set)
     # 본문이 묶었지만 컬럼으로 읽지 못한 속성 키다(`note = something()`, 관계, 메서드). 클래스 사전에 그 이름이
     # 있으므로 MRO 뒤쪽 조상의 같은 이름 컬럼·관계를 가린다.
     shadowed: set[str] = field(default_factory=set)
+    # 본문이 앞서 다시 묶은 이름으로 부른 호출을 값으로 가진 속성 키다(`def Column(…): …` 뒤의 `id = Column(…)`).
+    # 그 호출이 무엇을 돌려주는지 모르므로 기본 키 컬럼일 수도 있다(`_place_table`).
+    opaque: set[str] = field(default_factory=set)
 
 
 class SqlAlchemyCatalog:
@@ -218,6 +225,7 @@ class SqlAlchemyCatalog:
         self.unknown_tablenames = 0
         self.unsupported: set[str] = set()
         self._bodies: dict[str, _ClassBody] = {}
+        self._import_targets: dict[str, dict[str, list[str]]] = {}
         # 믹스인 클래스의 선형화다((클래스, 깊이) → 자기와 프로젝트 조상의 MRO 순서). 다이아몬드 상속에서 같은
         # 조상을 경로마다 다시 펴지 않게 기억한다. 깊이를 키에 넣어 깊이 상한에서 잘린 결과가 메모 없는 결과와 같다.
         self._mixin_orders: dict[tuple[str, int], tuple[ProjectSymbol, ...]] = {}
@@ -344,32 +352,76 @@ class SqlAlchemyCatalog:
             node: 식.
 
         Returns:
-            이름(`Column`, `select` 등) 또는 None.
+            이름(`Column`, `select` 등) 또는 None. 모듈이 그 이름을 import 말고 다른 것으로도 묶으면 None이다
+            (`_imported_only`).
         """
         if isinstance(node, ast.Attribute) and self.fsa_instance(path, node.value) is not None:
             return node.attr
         resolved = self.symbols.resolve_expr(path, node) if isinstance(node, (ast.Name, ast.Attribute)) else None
         if isinstance(resolved, ExternalSymbol) and resolved.dotted.startswith(_SQLALCHEMY_MODULES):
-            return resolved.dotted.rsplit(".", 1)[-1]
+            return resolved.dotted.rsplit(".", 1)[-1] if self._imported_only(path, node) else None
         return None
 
-    def _shadowed(self, path: str, node: ast.expr) -> bool:
-        """클래스 본문 식의 뿌리 이름을 그 클래스나 바깥 함수가 다시 묶어 모듈 수준 import를 가리는지 본다.
+    def _imported_only(self, path: str, node: ast.expr) -> bool:
+        """식의 뿌리 이름을 모듈이 import로만 묶는지 본다.
 
-        모듈이 `from sqlalchemy.orm import deferred`를 했어도 클래스 본문이 `def deferred(col): …`를 두거나 바깥
-        함수가 `Column`을 매개변수로 받으면 그 안의 `deferred(…)`·`Column(…)`은 SQLAlchemy 호출이 아니다. 이름 해석은
-        모듈 수준 묶음만 보므로 클래스 속성 값을 읽기 전에 걸러 낸다. 본문 안에서 묶기 전에 읽는 경우도 가린 것으로
-        본다(보수적).
+        `from sqlalchemy.orm import deferred` 뒤에 `if True: deferred = lambda col: …`처럼 모듈이 그 이름을 대입·정의·
+        반복 변수로 다시 묶거나 어느 함수가 `global`로 선언하면, import가 가리키는 SQLAlchemy 함수라고 증명하지
+        못한다. import만 여러 번이면 끝 이름이 모두 같을 때만 믿는다(`try: from sqlalchemy.orm import declarative_base`
+        / `except ImportError: from sqlalchemy.ext.declarative import declarative_base`).
 
         Args:
             path: 모듈 경로.
             node: 그 모듈의 식.
 
         Returns:
+            import로만 묶으면(또는 모듈이 그 이름을 묶지 않으면) True.
+        """
+        root = node
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        index = self.symbols.index(path)
+        if not isinstance(root, ast.Name) or index is None:
+            return True
+        if path not in self._import_targets:
+            self._import_targets[path] = _module_import_targets(index.module.tree)
+        targets = self._import_targets[path].get(root.id, [])
+        summary = index.bindings()
+        return (
+            root.id not in summary.declared_globals
+            and summary.counts[root.id] == len(targets)
+            and len({target.rsplit(".", 1)[-1] for target in targets}) <= 1
+        )
+
+    def _shadowed(self, symbol: ProjectSymbol, node: ast.expr, env: _Env) -> bool:
+        """클래스 본문 식의 뿌리 이름을 그 클래스나 바깥 함수가 이미 다시 묶어 모듈 수준 묶음을 가리는지 본다.
+
+        모듈이 `from sqlalchemy.orm import deferred`를 했어도 클래스 본문이 앞서 `def deferred(col): …`를 두었거나
+        바깥 함수가 `Column`을 매개변수로 받으면 그 안의 `deferred(…)`·`Column(…)`은 SQLAlchemy 호출이 아니다. 이름
+        해석은 모듈 수준 묶음만 보므로 클래스 속성 값을 읽기 전에 걸러 낸다.
+
+        클래스 본문은 위에서 아래로 실행되고, 본문이 묶는 이름도 묶기 전에는 모듈 전역을 읽는다. 그래서 이 문장보다
+        앞에서 묶은 이름(`env`)만 가린다. `id = db.Column(…, primary_key=True)` 두 줄 아래의 `db = Column(Integer)`는
+        앞의 `db.Column`을 가리지 않고, 그 줄의 우변 `Column(Integer)`도 `db`를 묶기 전에 평가된다.
+
+        Args:
+            symbol: 클래스.
+            node: 클래스 본문의 식.
+            env: 이 문장을 실행할 때까지 본문이 묶은 이름.
+
+        Returns:
             지역 묶음이 가리면 True.
         """
-        index = self.symbols.index(path)
-        return index is not None and index.shadowed(node)
+        root = node
+        while isinstance(root, (ast.Attribute, ast.Subscript)):
+            root = root.value
+        index = self.symbols.index(symbol.path)
+        if not isinstance(root, ast.Name) or index is None:
+            return False
+        owner = index.lexical().owner(root)
+        if owner is None:
+            return False
+        return root.id in env if owner.node is symbol.node else True
 
     def fsa_instance(self, path: str, node: ast.expr) -> ast.Call | None:
         """식이 Flask-SQLAlchemy 확장 객체(`db = SQLAlchemy(...)`)면 생성 호출을 돌려준다.
@@ -786,15 +838,14 @@ class SqlAlchemyCatalog:
         node = symbol.node
         assert isinstance(node, ast.ClassDef)
         body = _ClassBody()
-        bound: set[str] = set()
+        env: _Env = {}
         for statement in node.body:
             previous = self._settle_rebinding(symbol, statement, body)
-            self._read_statement(symbol, statement, body, previous)
-            if isinstance(statement, ast.Delete):
-                bound -= _rebound_names(statement)
-            else:
-                bound |= _rebound_names(statement) or conditional_names([statement])
-        body.shadowed = bound - {key for key, _, _ in body.columns}
+            # 식 안의 `:=`는 문장 도중에 묶는다. 같은 문장의 뒤쪽 식도 그 이름을 읽을 수 있으므로 미리 적는다.
+            env.update(dict.fromkeys(inline_names(statement)))
+            self._read_statement(symbol, statement, body, previous, env)
+            _bind_statement(statement, env)
+        body.shadowed = set(env) - {key for key, _, _ in body.columns}
         self._blur_conditional(node, body)
         self._bodies[symbol.id] = body
         return body
@@ -824,6 +875,7 @@ class SqlAlchemyCatalog:
             body.columns = [entry for entry in body.columns if entry[0] not in certain]
             body.relationships = [entry for entry in body.relationships if entry[0] not in certain]
             body.unknown_columns -= certain
+            body.opaque -= certain
             return previous
         if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Delete, ast.Expr, ast.Pass)):
             return {}
@@ -870,20 +922,20 @@ class SqlAlchemyCatalog:
         """조건 블록·`+=`·`del`이 건드리는 테이블 선언을 모르는 값으로 바꾼다.
 
         `__tablename__ = "a"` 뒤 `if FLAG: __tablename__ = "b"`면 실행 경로에 따라 이름이 다르다. 첫 단계 대입만 읽은
-        값을 확정하지 않는다.
+        값을 확정하지 않는다. 조건 블록·패턴 캡처 뒤에 첫 단계 대입이 다시 오면 그 값이 남는다(`unsettled_names`).
 
         Args:
             node: 클래스 정의.
             body: 본문 재료.
         """
-        blurred = conditional_names(node.body)
+        blurred = unsettled_names(node.body)
         if blurred & {"__tablename__", "__table__"}:
             body.tablename, body.tablename_none, body.table = ..., False, None
         if "__table_args__" in blurred:
             body.table_args = _UNKNOWN_TABLE_ARGS
 
     def _read_statement(
-        self, symbol: ProjectSymbol, statement: ast.stmt, body: _ClassBody, previous: _Previous
+        self, symbol: ProjectSymbol, statement: ast.stmt, body: _ClassBody, previous: _Previous, env: _Env
     ) -> None:
         """클래스 본문 문장 하나를 읽는다.
 
@@ -892,6 +944,7 @@ class SqlAlchemyCatalog:
             statement: 문장.
             body: 채울 재료.
             previous: 이 문장이 다시 묶으면서 지운 컬럼 선언(`_settle_rebinding`).
+            env: 이 문장을 실행할 때까지 본문이 묶은 이름.
         """
         target, value = _assignment(statement)
         if target is None:
@@ -913,7 +966,7 @@ class SqlAlchemyCatalog:
         elif target == "__abstract__":
             body.abstract = isinstance(value, ast.Constant) and value.value is True
         elif isinstance(value, (ast.Call, ast.Name)):
-            self._read_attribute_value(symbol, target, value, statement, body, previous)
+            self._read_attribute_value(symbol, target, value, statement, body, previous, env)
         elif (
             value is None and isinstance(statement, ast.AnnAssign) and self._mapped_column_annotation(symbol, statement)
         ):
@@ -929,14 +982,16 @@ class SqlAlchemyCatalog:
         statement: ast.stmt,
         body: _ClassBody,
         previous: _Previous,
+        env: _Env,
     ) -> None:
         """속성에 대입한 값이 컬럼·관계면 기록한다.
 
         `deferred(…)`·`column_property(…)`·`typing.cast(T, …)`는 감싼 값을 그대로 속성에 둔다. 벗긴 값이 같은 속성
         이름이면(`note = Column("own_note")` 뒤 `note = deferred(note)`, `id = cast(int, id)`) 방금까지의 자기 선언을
         다시 쓴다. 컬럼 이름은 그대로 `own_note`다. 그 밖의 값(`note = something()`, 다른 이름)은 컬럼으로 읽지 않는다.
-        감싼 호출이나 `Column`·`relationship` 이름을 클래스 본문이 다시 묶었을 때도(`def deferred(col): …`) 읽지 않는다.
-        그 속성은 `_ClassBody.shadowed`에 남아 조상의 같은 이름 컬럼을 가린다.
+        감싼 호출이나 `Column`·`relationship` 이름을 클래스 본문이 앞서 다시 묶었을 때도(`def deferred(col): …`) 읽지
+        않는다. 그 호출이 무엇을 돌려주는지 모르므로 속성을 `_ClassBody.opaque`에 적는다. 컬럼이 아닌 속성은
+        `_ClassBody.shadowed`에 남아 조상의 같은 이름 컬럼을 가린다.
 
         Args:
             symbol: 클래스.
@@ -945,8 +1000,9 @@ class SqlAlchemyCatalog:
             statement: 문장.
             body: 채울 재료.
             previous: 이 문장이 다시 묶으면서 지운 컬럼 선언.
+            env: 이 문장을 실행할 때까지 본문이 묶은 이름.
         """
-        source = self._wrapped_value(symbol.path, value)
+        source = self._wrapped_value(symbol, value, env)
         if isinstance(source, ast.Name):
             if source.id == target and target in previous:
                 call, unknown = previous[target]
@@ -954,34 +1010,40 @@ class SqlAlchemyCatalog:
                 if unknown:
                     body.unknown_columns.add(target)
             return
-        if not isinstance(source, ast.Call) or self._shadowed(symbol.path, source.func):
+        if not isinstance(source, ast.Call):
+            return
+        if self._shadowed(symbol, source.func, env):
+            body.opaque.add(target)
             return
         name = self.sqlalchemy_name(symbol.path, source.func)
         if name in ("Column", "mapped_column"):
             body.columns.append((target, source, _target_node(statement)))
         elif name == "relationship":
             # 대상 클래스와 `secondary=`는 감싼 호출(`cast(User, relationship(Account))`)이 아니라
-            # 벗긴 관계 호출에 있다.
-            body.relationships.append((target, source))
+            # 벗긴 관계 호출에 있다. 인자는 이 문장을 실행하는 시점의 클래스 이름공간에서 먼저 읽힌다.
+            body.relationships.append((target, source, dict(env)))
 
-    def _wrapped_value(self, path: str, value: ast.expr) -> ast.expr:
+    def _wrapped_value(self, symbol: ProjectSymbol, value: ast.expr, env: _Env) -> ast.expr:
         """`deferred(x)`·`column_property(x)`·`typing.cast(T, x)`가 감싼 값 식을 벗겨 돌려준다.
 
-        감싼 호출의 이름을 클래스 본문이나 바깥 함수가 다시 묶었으면(`def deferred(col): …`) 벗기지 않는다. 그 호출이
-        무엇을 돌려주는지 모르므로 호출 전체가 값이다.
+        감싼 호출의 이름을 클래스 본문이 앞서 다시 묶었거나 바깥 함수가 묶었으면(`def deferred(col): …`) 벗기지 않는다.
+        그 호출이 무엇을 돌려주는지 모르므로 호출 전체가 값이다. 모듈이 그 이름을 import 말고 다른 것으로도 묶을 때도
+        같다(`_imported_only`).
 
         Args:
-            path: 모듈 경로.
+            symbol: 클래스.
             value: 대입한 값 식.
+            env: 이 문장을 실행할 때까지 본문이 묶은 이름.
 
         Returns:
             가장 안쪽 값 식(감싼 호출이 아니면 받은 식 그대로).
         """
+        path = symbol.path
         current = value
-        while isinstance(current, ast.Call) and not self._shadowed(path, current.func):
+        while isinstance(current, ast.Call) and not self._shadowed(symbol, current.func, env):
             resolved = (
                 self.symbols.resolve_expr(path, current.func)
-                if isinstance(current.func, (ast.Name, ast.Attribute))
+                if isinstance(current.func, (ast.Name, ast.Attribute)) and self._imported_only(path, current.func)
                 else None
             )
             if self.sqlalchemy_name(path, current.func) in ("column_property", "deferred") and current.args:
@@ -1067,7 +1129,9 @@ class SqlAlchemyCatalog:
         if name is None and mapped:
             if model.base.autonaming and self._own_primary_key(model, body):
                 name = self._auto_name(model.name)
-            elif model.base.autonaming is None:
+            elif model.base.autonaming is None or (model.base.autonaming and body.opaque):
+                # 값을 모르는 속성이 기본 키 컬럼일 수 있으면 자기 테이블(조인 상속)인지 부모 테이블(단일 테이블
+                # 상속)인지 모른다. 부모 테이블의 컬럼으로 확정하지 않는다.
                 name = ...
             else:
                 model.table_owner = mapped[0].table_owner
@@ -1274,8 +1338,8 @@ class SqlAlchemyCatalog:
         table = self._table_object(model.path, body.table)
         for name in sorted(table.columns) if table is not None else ():
             model.columns.setdefault(name, SaColumn(name, name, owner, False, None, model.path))
-        for key, call in body.relationships:
-            model.relationships[key] = SaRelationship(key, None, self._secondary(model.path, call))
+        for key, call, env in body.relationships:
+            model.relationships[key] = SaRelationship(key, None, self._secondary(model.path, call, env))
 
     def _column(
         self, path: str, key: str, call: ast.expr | None, node: ast.AST, owner: str, unknown: bool = False
@@ -1299,12 +1363,13 @@ class SqlAlchemyCatalog:
             return SaColumn(key, key, owner, False, node, path)
         return SaColumn(key, self.column_name(path, call, key), owner, _primary_key(call), node, path)
 
-    def _secondary(self, path: str, call: ast.Call) -> object:
+    def _secondary(self, path: str, call: ast.Call, env: _Env) -> object:
         """`relationship(secondary=...)`의 연결 테이블 이름을 구한다.
 
         Args:
             path: 모듈 경로.
             call: 관계 호출.
+            env: 관계 문장을 실행할 때까지 클래스 본문이 묶은 이름(`links = live_links` 뒤의 `secondary=links`).
 
         Returns:
             관계 이름, 없으면 None, 모르면 `...`.
@@ -1312,14 +1377,11 @@ class SqlAlchemyCatalog:
         for keyword in call.keywords:
             if keyword.arg != "secondary":
                 continue
-            text = self.evaluator.string(path, keyword.value) if isinstance(keyword.value, ast.Constant) else None
+            value = _class_scoped(keyword.value, env)
+            text = self.evaluator.string(path, value) if isinstance(value, ast.Constant) else None
             if text is not None:
                 return RelationName(tuple(text.split(".")))
-            resolved = (
-                self.symbols.resolve_expr(path, keyword.value)
-                if isinstance(keyword.value, (ast.Name, ast.Attribute))
-                else None
-            )
+            resolved = self.symbols.resolve_expr(path, value) if isinstance(value, (ast.Name, ast.Attribute)) else None
             table = self.table_for_symbol(resolved)
             return table.name if table is not None and table.name is not None else ...
         return None
@@ -1331,16 +1393,21 @@ class SqlAlchemyCatalog:
             model: 매핑 클래스.
         """
         body = self._bodies.get(model.key)
-        for key, call in body.relationships if body else []:
-            target = self._relationship_target(model.path, call)
+        for key, call, env in body.relationships if body else []:
+            target = self._relationship_target(model.path, call, env)
             model.relationships[key] = SaRelationship(key, target, model.relationships[key].secondary)
 
-    def _relationship_target(self, path: str, call: ast.Call) -> str | None:
+    def _relationship_target(self, path: str, call: ast.Call, env: _Env) -> str | None:
         """관계 호출의 대상 클래스 키를 구한다.
+
+        호출 인자는 클래스를 만드는 동안 평가되므로 클래스 본문이 앞서 묶은 이름을 먼저 읽는다(`User = Account` 뒤의
+        `relationship(User)`는 `Account`다). 람다 본문은 나중에 평가되고 클래스 이름공간을 보지 않으므로
+        (`relationship(lambda: User)`) 모듈에서 읽는다.
 
         Args:
             path: 모듈 경로.
             call: 관계 호출.
+            env: 관계 문장을 실행할 때까지 클래스 본문이 묶은 이름.
 
         Returns:
             클래스 키 또는 None.
@@ -1350,6 +1417,7 @@ class SqlAlchemyCatalog:
             if call.args
             else next((keyword.value for keyword in call.keywords if keyword.arg == "argument"), None)
         )
+        argument = _class_scoped(argument, env) if argument is not None else None
         if isinstance(argument, ast.Lambda):
             argument = argument.body
         if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
@@ -1416,6 +1484,85 @@ def _assignment(statement: ast.stmt) -> tuple[str | None, ast.expr | None]:
     if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
         return statement.target.id, statement.value
     return None, None
+
+
+def _bind_statement(statement: ast.stmt, env: _Env) -> None:
+    """클래스 본문 첫 단계 문장이 묶거나 지우는 이름을 `env`에 반영한다.
+
+    `del`은 이름을 지운다. 단순 이름 대입(`User = Account`)은 바깥 범위에서 읽을 수 있는 값 식을 적고
+    (`_class_scoped`), 그 밖의 묶음(정의, 구조 분해, 조건 블록·패턴 캡처·import)은 값을 모르는 묶음이다. 우변은 이름을
+    묶기 전에 평가되므로 값은 문장 이전의 `env`로 읽는다.
+
+    Args:
+        statement: 클래스 본문 첫 단계 문장.
+        env: 그때까지 본문이 묶은 이름(제자리에서 고친다).
+    """
+    certain = _rebound_names(statement)
+    if isinstance(statement, ast.Delete):
+        for name in certain:
+            env.pop(name, None)
+        return
+    target, value = _assignment(statement)
+    settled = _class_scoped(value, env) if target is not None and value is not None else None
+    for name in certain or conditional_names([statement]):
+        env[name] = None
+    if target is not None and value is not None:
+        env[target] = settled
+
+
+def _class_scoped(node: ast.expr, env: _Env) -> ast.expr | None:
+    """클래스 본문에서 평가되는 식을 바깥(모듈) 범위에서 읽어도 되는 식으로 바꾼다.
+
+    식이 본문이 묶은 이름 자체면 그 이름의 값 식이다(`User = Account` 뒤의 `User`는 `Account`). 본문이 묶은 이름을
+    안에 품은 식(`models.User`의 `models`, 호출 인자)은 값을 모른다. 람다 본문은 클래스 이름공간을 보지 않으므로
+    그 안의 이름은 따지지 않는다.
+
+    Args:
+        node: 클래스 본문의 식.
+        env: 그 식을 평가할 때까지 본문이 묶은 이름.
+
+    Returns:
+        바깥 범위에서 읽을 식, 값을 모르면 None.
+    """
+    if isinstance(node, ast.Name) and node.id in env:
+        return env[node.id]
+    pending: list[ast.AST] = [node]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, ast.Lambda):
+            continue
+        if isinstance(current, ast.Name) and current.id in env:
+            return None
+        pending.extend(ast.iter_child_nodes(current))
+    return node
+
+
+def _module_import_targets(tree: ast.Module) -> dict[str, list[str]]:
+    """모듈 범위(함수·클래스 본문 제외)의 import가 묶는 이름마다 가져오는 대상의 점 경로를 모은다.
+
+    Args:
+        tree: 모듈 구문 트리.
+
+    Returns:
+        이름 → 대상 경로 목록(import한 횟수만큼).
+    """
+    targets: dict[str, list[str]] = {}
+    pending: list[ast.AST] = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                package = alias.name.split(".")[0]
+                targets.setdefault(alias.asname or package, []).append(alias.name if alias.asname else package)
+        elif isinstance(node, ast.ImportFrom):
+            origin = "." * node.level + (node.module or "")
+            for alias in node.names:
+                if alias.name != "*":
+                    targets.setdefault(alias.asname or alias.name, []).append(f"{origin}.{alias.name}")
+        pending.extend(ast.iter_child_nodes(node))
+    return targets
 
 
 def _rebound_names(statement: ast.stmt) -> set[str]:

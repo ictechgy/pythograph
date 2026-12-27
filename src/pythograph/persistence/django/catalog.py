@@ -40,7 +40,7 @@ from pythograph.persistence.names import (
     django_generated_name,
     django_strip_quotes,
 )
-from pythograph.persistence.scope import conditional_names
+from pythograph.persistence.scope import conditional_names, inline_names, settled_names, unsettled_names
 from pythograph.source.evaluate import UNKNOWN, Evaluator, literal_value
 from pythograph.source.project import SourceModule
 from pythograph.source.symbols import ExternalSymbol, ProjectSymbol, Symbol, SymbolTable
@@ -151,6 +151,8 @@ class DjangoModel:
         parents: 다중 테이블 상속 구체 부모 모델 키.
         node: 클래스 정의(외부 모델은 None).
         path: 모듈 경로(외부 모델은 None).
+        uncertain: `Meta.abstract`·`Meta.proxy`를 읽지 못했거나 그런 부모를 둔 모델인지. 자기 테이블을 갖는지, 부모와
+            어떻게 이어지는지 모르므로 테이블 이름을 확정하지 않는다(`explicit_table`이 `...`).
     """
 
     key: str
@@ -168,6 +170,7 @@ class DjangoModel:
     node: ast.ClassDef | None = None
     path: str | None = None
     default_related_name: object = None
+    uncertain: bool = False
 
     @property
     def model_name(self) -> str:
@@ -256,6 +259,21 @@ class DjangoCatalog:
             관계 이름 또는 None(추상·미해석·백엔드마다 다름).
         """
         return self._agreed(lambda backend: self._table_identifier(key, backend), generated=False)
+
+    def unnamed_reason(self, key: str) -> str:
+        """테이블 이름을 확정하지 못한 모델의 dynamic 사실에 붙일 이유 틀을 돌려준다.
+
+        Args:
+            key: 모델 키.
+
+        Returns:
+            limitation 문장 틀.
+        """
+        model = self.models.get(key)
+        concrete = self.models.get(model.concrete) if model is not None else None
+        if (model is not None and model.uncertain) or (concrete is not None and concrete.uncertain):
+            return "{count} Django model tables depend on Meta.abstract or Meta.proxy values that are not literal"
+        return "{count} Django model tables depend on an unresolved app label or database backend"
 
     def explicit_relation(self, identifier: str) -> RelationName | None:
         """코드에 쓴 테이블 식별자(`extra(tables=[...])`)의 실제 이름을 후보 백엔드 모두에서 같을 때만 돌려준다.
@@ -598,7 +616,8 @@ class DjangoCatalog:
         """`_meta_class`의 계산이다. 구체 부모의 `Meta`는 Django가 지우므로 추상 부모에서만 찾는다.
 
         본문 첫 단계의 마지막 `class Meta`가 클래스 사전에 남는다. `Meta`를 조건 블록에서 정의하거나 대입·import로
-        다시 묶으면 어느 것이 남는지 증명하지 못하므로 모르는 Meta(`_UNKNOWN_META`)를 돌려준다.
+        다시 묶으면 어느 것이 남는지 증명하지 못하므로 모르는 Meta(`_UNKNOWN_META`)를 돌려준다. 조건 블록·패턴 캡처
+        뒤에 첫 단계의 `class Meta`가 다시 오면 그것이 남는다(`unsettled_names`).
 
         Args:
             symbol: 클래스.
@@ -610,7 +629,7 @@ class DjangoCatalog:
         node = symbol.node
         assert isinstance(node, ast.ClassDef)
         assert isinstance(_UNKNOWN_META, ast.ClassDef)
-        rebound = "Meta" in conditional_names(node.body) or any(
+        rebound = "Meta" in unsettled_names(node.body) or any(
             isinstance(target, ast.Name) and target.id == "Meta"
             for statement in node.body
             if isinstance(statement, (ast.Assign, ast.AnnAssign))
@@ -637,8 +656,8 @@ class DjangoCatalog:
     def _meta_values(self, path: str, meta: ast.ClassDef, depth: int) -> dict[str, object]:
         """Meta 클래스 본문과 그 부모 Meta(`class Meta(Base.Meta)`)의 속성을 읽는다.
 
-        조건 블록·`+=`·`del`이 건드리는 옵션(`db_table = "a"` 뒤 `if FLAG: db_table = "b"`)은 실행 경로에 따라 값이
-        다르므로 모른다(`...`).
+        조건 블록·`+=`·`del`·패턴 캡처가 건드리는 옵션(`db_table = "a"` 뒤 `if FLAG: db_table = "b"`)은 실행 경로에
+        따라 값이 다르므로 모른다(`...`). 그 뒤에 본문 첫 단계의 대입이 있으면 그 값이 남는다.
 
         Args:
             path: 모듈 경로.
@@ -659,7 +678,12 @@ class DjangoCatalog:
                     # Django는 추상 모델의 Meta를 설치하기 전에 abstract를 False로 바꾼다.
                     inherited.pop("abstract", None)
                     values.update(inherited)
+        options = set(_META_OPTIONS)
         for statement in meta.body:
+            # 본문은 위에서 아래로 실행된다. 조건 블록·패턴 캡처·구조 분해·정의·`:=`가 묶은 옵션은 모르는 값이고,
+            # 그 뒤의 첫 단계 대입이 다시 값을 정한다(`match cfg: case {"proxy": proxy}: pass` 뒤의 `proxy = True`).
+            bound = conditional_names([statement]) | settled_names(statement) | inline_names(statement)
+            values.update(dict.fromkeys(bound & options, ...))
             # 주석 대입(`db_table: str = "x"`)도 클래스 속성이라 Django가 읽는다.
             if isinstance(statement, ast.Assign):
                 targets, value = statement.targets, statement.value
@@ -670,7 +694,6 @@ class DjangoCatalog:
             for target in targets:
                 if isinstance(target, ast.Name) and target.id in _META_OPTIONS:
                     values[target.id] = self._meta_value(path, value)
-        values.update(dict.fromkeys(conditional_names(meta.body) & set(_META_OPTIONS), ...))
         return values
 
     def _meta_value(self, path: str, node: ast.expr) -> object:
@@ -808,6 +831,9 @@ class DjangoCatalog:
             모델.
         """
         meta = raw.meta
+        # 읽지 못한 `abstract`·`proxy`를 거짓으로 치면 없는 테이블과 부모 연결 컬럼을 지어낸다(프록시인데
+        # `shop_customer.user_ptr_id`). 테이블을 가진 모델처럼 훑되 테이블 이름은 확정하지 않는다.
+        uncertain = meta.get("abstract") is ... or meta.get("proxy") is ...
         abstract = meta.get("abstract") is True
         app_label = meta.get("app_label")
         if app_label is None:
@@ -822,11 +848,12 @@ class DjangoCatalog:
             abstract=abstract,
             proxy=meta.get("proxy") is True,
             concrete=raw.symbol.id,
-            explicit_table=meta.get("db_table"),
+            explicit_table=... if uncertain else meta.get("db_table"),
             complete=not raw.unknown_base,
             node=raw.symbol.node if isinstance(raw.symbol.node, ast.ClassDef) else None,
             path=raw.symbol.path,
             default_related_name=meta.get("default_related_name"),
+            uncertain=uncertain,
         )
 
     def _inherit(self, model: DjangoModel, raw: _ModelClass, parents: list[DjangoModel]) -> None:
@@ -838,6 +865,9 @@ class DjangoCatalog:
             parents: 해석한 프로젝트 부모 모델.
         """
         local_names = {spec.name for spec in raw.specs}
+        if any(parent.uncertain for parent in parents) and not model.uncertain:
+            # 부모가 추상인지 프록시인지 모르면 필드를 복사하는지, 어느 부모에 연결 컬럼을 두는지도 모른다.
+            model.uncertain, model.explicit_table = True, ...
         concrete_parents = [parent for parent in parents if not parent.abstract]
         if model.proxy and concrete_parents:
             model.concrete = concrete_parents[0].concrete

@@ -356,7 +356,9 @@ def _class_locals(node: ast.ClassDef) -> dict[str, list[Binding]]:
     함수와 달리 클래스 본문은 실행되지 않은 대입의 이름도 바깥에서 읽는다(`if False: SQL = …` 뒤의 `SQL`은 모듈
     값이다). 그래서 본문 첫 단계의 문장이 아닌 자리(`if`·`try`·반복·`with` 블록, 식 안의 `:=`)에서 묶은 이름과
     `del`로 지운 이름도 값을 모르는 묶음을 더한다. 본문 첫 단계의 `del`이 그 이름의 마지막 묶음보다 뒤에 있고 모든
-    읽기가 그 뒤에 있을 때만 클래스 값이 없다고 보고 묶음을 비운다. 이름은 빈 목록으로 남긴다. 클래스 본문이 한 번이라도
+    읽기가 그 뒤에 있을 때만 클래스 값이 없다고 보고 묶음을 비운다. 반대로 본문 첫 단계의 대입이 그 이름의 마지막
+    묶음이고 모든 읽기가 그 문장 뒤에 있으면, 앞선 조건부 묶음·패턴 캡처·대입은 덮어쓰였으므로 그 대입 하나만 남긴다
+    (`match cfg: case {"sql": SQL}: pass` 뒤의 `SQL = "select …"`). 이름은 빈 목록으로 남긴다. 클래스 본문이 한 번이라도
     묶은 이름은 지운 뒤에도 감싸는 함수의 지역이 아니라 모듈 전역을 읽기 때문이다(`ModuleScopes.bindings`). 본문이 한
     번도 묶지 않은 이름만 감싸는 함수의 묶음을 따라간다.
 
@@ -400,6 +402,23 @@ def _class_locals(node: ast.ClassDef) -> dict[str, list[Binding]]:
     for item in loads:
         if item.id in first_bound and _position(item) < first_bound[item.id]:
             uncertain.add(item.id)
+    deletions = _class_deletions(node, own)
+    for statement in node.body:
+        for name, binding in _node_bindings(statement) if isinstance(statement, (ast.Assign, ast.AnnAssign)) else ():
+            start, end = _position(statement), _end_position(statement)
+            # 조건 블록 안의 `del`은 위치가 None이다(지웠는지 모른다).
+            deleted = deletions.get(name, start)
+            reads = [_position(item) for item in loads if item.id == name]
+            if (
+                found.get(name)
+                and last_bound.get(name) == start
+                and deleted is not None
+                and deleted <= start
+                and min(reads, default=end) >= end
+            ):
+                # 본문 첫 단계의 마지막 대입이 앞선 조건부 묶음·패턴 캡처·대입을 덮어쓰고 모든 읽기가 그 뒤에 있다.
+                found[name] = [binding]
+                uncertain.discard(name)
     for name in sorted(uncertain & set(found)):
         _bind(found, name, Binding("assign", None))
     return found
@@ -415,6 +434,19 @@ def _position(node: ast.AST) -> tuple[int, int]:
         (줄, 열). 위치가 없는 노드는 (0, 0).
     """
     return getattr(node, "lineno", 0), getattr(node, "col_offset", 0)
+
+
+def _end_position(node: ast.AST) -> tuple[int, int]:
+    """노드가 끝나는 소스 위치(줄, 열)를 돌려준다.
+
+    Args:
+        node: 구문 노드.
+
+    Returns:
+        (끝 줄, 끝 열). 위치가 없는 노드는 시작 위치(`_position`).
+    """
+    line, column = getattr(node, "end_lineno", None), getattr(node, "end_col_offset", None)
+    return (line, column) if isinstance(line, int) and isinstance(column, int) else _position(node)
 
 
 def _class_deletions(node: ast.ClassDef, own: list[ast.AST]) -> dict[str, tuple[int, int] | None]:
@@ -597,6 +629,80 @@ def conditional_names(body: list[ast.stmt]) -> set[str]:
             names.add(node.rest)
         pending.extend(ast.iter_child_nodes(node))
     return names
+
+
+def unsettled_names(body: list[ast.stmt]) -> set[str]:
+    """클래스 본문이 끝났을 때 값이 실행 경로에 따라 달라지는 이름을 모은다.
+
+    본문은 위에서 아래로 실행되므로 조건 블록·패턴 캡처가 묶은 이름(`conditional_names`)도 그 뒤의 본문 첫 단계 대입·
+    정의가 덮어쓰면 값이 하나다(`match cfg: case {"proxy": proxy}: pass` 뒤의 `proxy = True`). 그 뒤에 다시 조건
+    블록이 건드리면 다시 모른다.
+
+    Args:
+        body: 클래스 본문 문장.
+
+    Returns:
+        마지막 묶음이 조건부인 이름 집합.
+    """
+    names: set[str] = set()
+    for statement in body:
+        names |= conditional_names([statement]) | inline_names(statement)
+        names -= settled_names(statement)
+    return names
+
+
+def inline_names(statement: ast.stmt) -> set[str]:
+    """문장 안의 대입 표현식(`:=`)이 이 범위에 묶는 이름을 모은다.
+
+    `flag = (proxy := True)`는 `flag`와 함께 `proxy`도 클래스 이름공간에 묶는다. 대입 대상만 보는 판독은 이 이름을
+    놓치므로 값을 모르는 묶음으로 따로 센다. 중첩 함수·람다의 본문은 다른 범위라 보지 않고, 정의할 때 이 범위에서
+    평가되는 데코레이터·기본값·기반 클래스 식은 본다.
+
+    Args:
+        statement: 문장.
+
+    Returns:
+        `:=`가 묶는 이름 집합.
+    """
+    names: set[str] = set()
+    pending: list[ast.AST] = [statement]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            defaults = [*node.args.defaults, *(item for item in node.args.kw_defaults if item is not None)]
+            pending.extend([*defaults, *(() if isinstance(node, ast.Lambda) else node.decorator_list)])
+            continue
+        if isinstance(node, ast.ClassDef):
+            pending.extend([*node.decorator_list, *node.bases, *(keyword.value for keyword in node.keywords)])
+            continue
+        if isinstance(node, ast.NamedExpr):
+            names.add(node.target.id)
+        pending.extend(ast.iter_child_nodes(node))
+    return names
+
+
+def settled_names(statement: ast.stmt) -> set[str]:
+    """본문 첫 단계 문장이 반드시 다시 묶는 이름을 모은다.
+
+    Args:
+        statement: 클래스 본문 첫 단계 문장.
+
+    Returns:
+        대입(구조 분해 포함)·값 있는 주석 대입·함수·클래스 정의가 묶는 이름 집합. 그 밖의 문장은 빈 집합.
+    """
+    if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return {statement.name}
+    targets: list[ast.expr] = []
+    if isinstance(statement, ast.Assign):
+        targets = list(statement.targets)
+    elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+        targets = [statement.target]
+    return {
+        node.id
+        for target in targets
+        for node in ast.walk(target)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    }
 
 
 def _target_bindings(target: ast.expr, binding: Binding) -> list[tuple[str, Binding]]:

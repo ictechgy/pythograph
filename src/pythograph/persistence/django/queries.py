@@ -869,9 +869,8 @@ class DjangoQueries:
         if relation is None:
             model = self.catalog.models.get(key)
             self.extraction.add_dynamic(
-                model.name if model else key, location, symbol,
-                "{count} Django model tables depend on an unresolved app label or database backend",
-            )  # fmt: skip
+                model.name if model else key, location, symbol, self.catalog.unnamed_reason(key)
+            )
             return
         self.extraction.add_relation(relation, location, symbol)
 
