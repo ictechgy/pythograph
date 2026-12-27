@@ -360,6 +360,8 @@ class _Rule:
     Attributes:
         rebound: 규칙을 단 앱·블루프린트 이름이 정적 객체 하나로 증명되지 않는다(다시 묶이는 모듈 이름).
         moment: 규칙을 단 시점(앱에 직접 단 규칙이 그때의 URL 맵 설정을 읽는다).
+        merge_slashes: 규칙에 직접 준 `merge_slashes` 옵션(없으면 None, 모르면 `UNKNOWN`). Werkzeug `Rule`은 옵션이
+            None일 때만 맵의 기본값을 쓴다.
     """
 
     rule: str | None
@@ -370,6 +372,7 @@ class _Rule:
     uncertain: bool
     rebound: bool = False
     moment: _Moment | None = None
+    merge_slashes: object = None
 
 
 @dataclass(frozen=True)
@@ -662,6 +665,9 @@ def _rule_shapes(rule: _Rule, prefix: object, app: _Object | None, moment: _Mome
     strict = rule.strict_slashes if rule.strict_slashes is not UNKNOWN else UNKNOWN
     if strict is None:
         strict = default_strict
+    if rule.merge_slashes is not None:
+        # `@app.get("/a//b", merge_slashes=False)`: 규칙별 옵션이 맵 기본값보다 앞선다.
+        merge = rule.merge_slashes
     policy = None if not isinstance(strict, bool) else ("strict" if strict else "optional")
     if not isinstance(merge, bool) and "//" in full:
         # `merge_slashes`를 모르면 `/a//b`가 `/a/b`로 합쳐지는지 모른다. 합친 경로만 내면 끈 앱에서 404다.
@@ -1097,8 +1103,7 @@ class _Registrar:
             self._shadow(targets, scope)
             self._remember_values(targets, statement, scope)
             self._bind_objects(targets, statement.value, scope)
-            if isinstance(statement, ast.Assign):
-                self._assignment(statement, scope, loops)
+            self._assignment(statement, scope, loops)
         elif isinstance(statement, (ast.For, ast.AsyncFor)):
             self._shadow([statement.target], scope)
             self._bind_objects([statement.target], None, scope)
@@ -1664,6 +1669,8 @@ class _Registrar:
             loops: 반복 변수 바인딩.
         """
         func = call.func
+        if self._setattr_call(call, scope, loops):
+            return
         if self._call_form(call, scope, loops) or not isinstance(func, ast.Attribute):
             return
         if func.attr == "update" and _is_map_attribute(func.value, "converters"):
@@ -1800,42 +1807,95 @@ class _Registrar:
         )
         return True, view
 
-    def _assignment(self, statement: ast.Assign, scope: str, loops: dict[str, list[ast.expr]]) -> None:
+    def _assignment(
+        self, statement: ast.Assign | ast.AnnAssign | ast.AugAssign, scope: str, loops: dict[str, list[ast.expr]]
+    ) -> None:
         """`X.url_map.strict_slashes = …`·`X.url_map.merge_slashes = …`·`X.url_map.converters[n] = C`와 블루프린트의
         `X.url_prefix = …`를 쓴 자리·순서와 함께 기록한다.
 
         설정은 규칙을 맵에 넣을 때 읽히므로 쓰기 뒤의 등록에만 닿는다(`_Object.setting`). 조건 블록 안의 쓰기는 실행
-        여부를 모르므로 값을 모른다.
+        여부를 모르므로 값을 모른다. 값 있는 주석 대입(`app.url_map.merge_slashes: bool = False`)은 보통 대입과 같은
+        쓰기다. 누적 대입(`bp.url_prefix += "/v2"`)과 묶음 대상(`a, bp.url_prefix = …`)은 쓴 값을 모르는 쓰기다.
 
         Args:
             statement: 대입문.
             scope: 함수 점 경로.
             loops: 반복 변수 바인딩.
         """
+        if statement.value is None:
+            return
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        value = None if isinstance(statement, ast.AugAssign) else statement.value
+        for target in targets:
+            self._setting_write(target, value, scope, loops)
+
+    def _setting_write(
+        self, target: ast.expr, value: ast.expr | None, scope: str, loops: dict[str, list[ast.expr]]
+    ) -> None:
+        """대입 대상 하나가 URL 맵 설정·변환기·블루프린트 접두사면 쓰기로 기록한다.
+
+        Args:
+            target: 대입 대상 식.
+            value: 대입한 값 식(값을 모르는 쓰기면 None).
+            scope: 함수 점 경로.
+            loops: 반복 변수 바인딩.
+        """
         site = (self.path, scope)
-        for target in statement.targets:
-            if (
-                isinstance(target, ast.Attribute)
-                and target.attr in ("strict_slashes", "merge_slashes")
-                and isinstance(target.value, ast.Attribute)
-                and target.value.attr == "url_map"
-            ):
-                owner = self._object(target.value.value, scope, loops)
-                if owner is not None:
-                    value = self.collector.evaluator.value(self.path, statement.value)
-                    known = isinstance(value, bool) and not self.conditional
-                    owner.write(target.attr, site, self.collector.next_sequence(), value if known else UNKNOWN)
-            elif isinstance(target, ast.Subscript) and _is_map_attribute(target.value, "converters"):
-                owner = self._object(target.value.value.value, scope, loops)  # type: ignore[attr-defined]
-                if owner is not None:
-                    self._converter(owner, target.slice, statement.value, scope)
-            elif isinstance(target, ast.Attribute) and target.attr == "url_prefix":
-                owner = self._object(target.value, scope, loops)
-                if owner is not None and owner.kind == "blueprint":
-                    value = self.collector.evaluator.value(self.path, statement.value)
-                    known = (isinstance(value, str) or value is None) and not self.conditional
-                    owner.url_prefix = value if known else UNKNOWN
-                    owner.prefix_history.append((site, self.collector.next_sequence(), owner.url_prefix))
+        if isinstance(target, (ast.Tuple, ast.List, ast.Starred)):
+            for element in target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target.value]:
+                self._setting_write(element, None, scope, loops)
+        elif (
+            isinstance(target, ast.Attribute)
+            and target.attr in _MAP_FLAGS
+            and isinstance(target.value, ast.Attribute)
+            and target.value.attr == "url_map"
+        ):
+            owner = self._object(target.value.value, scope, loops)
+            if owner is not None:
+                flag = self.collector.evaluator.value(self.path, value) if value is not None else UNKNOWN
+                known = isinstance(flag, bool) and not self.conditional
+                owner.write(target.attr, site, self.collector.next_sequence(), flag if known else UNKNOWN)
+        elif isinstance(target, ast.Attribute) and target.attr == "url_map":
+            # `app.url_map = Map(…)`: 새 맵의 설정과 변환기를 모른다.
+            owner = self._object(target.value, scope, loops)
+            if owner is not None:
+                for name in _MAP_FLAGS:
+                    owner.write(name, site, self.collector.next_sequence(), UNKNOWN)
+                self._converter(owner, None, target, scope)
+        elif isinstance(target, ast.Subscript) and _is_map_attribute(target.value, "converters"):
+            owner = self._object(target.value.value.value, scope, loops)  # type: ignore[attr-defined]
+            if owner is not None:
+                self._converter(owner, target.slice if value is not None else None, value or target, scope)
+        elif isinstance(target, ast.Attribute) and target.attr == "url_prefix":
+            owner = self._object(target.value, scope, loops)
+            if owner is not None and owner.kind == "blueprint":
+                prefix = self.collector.evaluator.value(self.path, value) if value is not None else UNKNOWN
+                known = (isinstance(prefix, str) or prefix is None) and not self.conditional
+                owner.url_prefix = prefix if known else UNKNOWN
+                owner.prefix_history.append((site, self.collector.next_sequence(), owner.url_prefix))
+
+    def _setattr_call(self, call: ast.Call, scope: str, loops: dict[str, list[ast.expr]]) -> bool:
+        """`setattr(app.url_map, "merge_slashes", False)`·`setattr(bp, "url_prefix", "/new")`를 대입처럼 기록한다.
+
+        속성 이름을 읽지 못하면 어느 설정을 쓰는지 모르므로 수신자에 따라 가능한 설정을 모두 모른다고 둔다.
+
+        Args:
+            call: 호출 식.
+            scope: 함수 점 경로.
+            loops: 반복 변수 바인딩.
+
+        Returns:
+            `setattr`·`delattr` 호출이면 True.
+        """
+        func = call.func
+        if not isinstance(func, ast.Name) or func.id not in ("setattr", "delattr") or len(call.args) < 2:
+            return False
+        name = self.collector.evaluator.string(self.path, call.args[1])
+        value = call.args[2] if func.id == "setattr" and len(call.args) == 3 and name is not None else None
+        names = [name] if name is not None else [*_MAP_FLAGS, "url_prefix", "url_map"]
+        for attribute in names:
+            self._setting_write(ast.Attribute(call.args[0], attribute, ast.Store()), value, scope, loops)
+        return True
 
     def _converter(self, owner: _Object, key: ast.expr | None, value: ast.expr, scope: str) -> None:
         """사용자 변환기 등록을 쓴 자리·순서와 함께 기록한다.
@@ -2061,7 +2121,8 @@ class _Registrar:
         if isinstance(rule_node, ast.Name) and loops.get(rule_node.id):
             rule_node = loops[rule_node.id][0]
         rule = self.collector.evaluator.string(self.path, rule_node)
-        strict = UNKNOWN if unpacked and "strict_slashes" not in keywords else self._strict(keywords)
+        strict = UNKNOWN if unpacked and "strict_slashes" not in keywords else self._flag(keywords, "strict_slashes")
+        merge = UNKNOWN if unpacked and "merge_slashes" not in keywords else self._flag(keywords, "merge_slashes")
         if unpacked and "methods" not in keywords and shortcut is None:
             methods, uncertain = None, True
         else:
@@ -2069,20 +2130,21 @@ class _Registrar:
         resolved = _bind_handlers(handlers, methods)
         location = node_location(self.path, rule_node if rule_node is not None else call, self.has_bom)
         moment = _Moment((self.path, scope), self.collector.next_sequence())
-        owner.rules.append(_Rule(rule, methods, tuple(resolved), strict, location, uncertain, rebound, moment))
+        owner.rules.append(_Rule(rule, methods, tuple(resolved), strict, location, uncertain, rebound, moment, merge))
 
-    def _strict(self, keywords: dict[str, ast.expr]) -> object:
-        """규칙의 `strict_slashes` 옵션을 읽는다.
+    def _flag(self, keywords: dict[str, ast.expr], name: str) -> object:
+        """규칙의 불리언 옵션(`strict_slashes`·`merge_slashes`)을 읽는다.
 
         Args:
             keywords: 키워드 인자.
+            name: 옵션 이름.
 
         Returns:
-            불리언, 없으면 None, 모르면 `UNKNOWN`.
+            불리언, 없으면 None(맵 기본값을 쓴다), 모르면 `UNKNOWN`.
         """
-        if "strict_slashes" not in keywords:
+        if name not in keywords:
             return None
-        value = self.collector.evaluator.value(self.path, keywords["strict_slashes"])
+        value = self.collector.evaluator.value(self.path, keywords[name])
         return value if isinstance(value, bool) or value is None else UNKNOWN
 
     def _methods(
@@ -2164,6 +2226,10 @@ def _foreign_name(dotted: str) -> bool:
     if any(dotted == module or dotted.startswith(module + ".") for module in _MOCK_MODULES):
         return True
     return unsupported_framework(dotted) is not None
+
+
+#: 규칙을 맵에 넣을 때 읽히는 URL 맵 설정 이름이다.
+_MAP_FLAGS = ("strict_slashes", "merge_slashes")
 
 
 def _is_map_attribute(node: ast.expr, name: str) -> bool:
