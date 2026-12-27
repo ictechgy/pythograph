@@ -353,6 +353,24 @@ class SqlAlchemyCatalog:
             return resolved.dotted.rsplit(".", 1)[-1]
         return None
 
+    def _shadowed(self, path: str, node: ast.expr) -> bool:
+        """클래스 본문 식의 뿌리 이름을 그 클래스나 바깥 함수가 다시 묶어 모듈 수준 import를 가리는지 본다.
+
+        모듈이 `from sqlalchemy.orm import deferred`를 했어도 클래스 본문이 `def deferred(col): …`를 두거나 바깥
+        함수가 `Column`을 매개변수로 받으면 그 안의 `deferred(…)`·`Column(…)`은 SQLAlchemy 호출이 아니다. 이름 해석은
+        모듈 수준 묶음만 보므로 클래스 속성 값을 읽기 전에 걸러 낸다. 본문 안에서 묶기 전에 읽는 경우도 가린 것으로
+        본다(보수적).
+
+        Args:
+            path: 모듈 경로.
+            node: 그 모듈의 식.
+
+        Returns:
+            지역 묶음이 가리면 True.
+        """
+        index = self.symbols.index(path)
+        return index is not None and index.shadowed(node)
+
     def fsa_instance(self, path: str, node: ast.expr) -> ast.Call | None:
         """식이 Flask-SQLAlchemy 확장 객체(`db = SQLAlchemy(...)`)면 생성 호출을 돌려준다.
 
@@ -917,6 +935,7 @@ class SqlAlchemyCatalog:
         `deferred(…)`·`column_property(…)`·`typing.cast(T, …)`는 감싼 값을 그대로 속성에 둔다. 벗긴 값이 같은 속성
         이름이면(`note = Column("own_note")` 뒤 `note = deferred(note)`, `id = cast(int, id)`) 방금까지의 자기 선언을
         다시 쓴다. 컬럼 이름은 그대로 `own_note`다. 그 밖의 값(`note = something()`, 다른 이름)은 컬럼으로 읽지 않는다.
+        감싼 호출이나 `Column`·`relationship` 이름을 클래스 본문이 다시 묶었을 때도(`def deferred(col): …`) 읽지 않는다.
         그 속성은 `_ClassBody.shadowed`에 남아 조상의 같은 이름 컬럼을 가린다.
 
         Args:
@@ -935,16 +954,21 @@ class SqlAlchemyCatalog:
                 if unknown:
                     body.unknown_columns.add(target)
             return
-        if not isinstance(source, ast.Call):
+        if not isinstance(source, ast.Call) or self._shadowed(symbol.path, source.func):
             return
         name = self.sqlalchemy_name(symbol.path, source.func)
         if name in ("Column", "mapped_column"):
             body.columns.append((target, source, _target_node(statement)))
-        elif name == "relationship" and isinstance(value, ast.Call):
-            body.relationships.append((target, value))
+        elif name == "relationship":
+            # 대상 클래스와 `secondary=`는 감싼 호출(`cast(User, relationship(Account))`)이 아니라
+            # 벗긴 관계 호출에 있다.
+            body.relationships.append((target, source))
 
     def _wrapped_value(self, path: str, value: ast.expr) -> ast.expr:
         """`deferred(x)`·`column_property(x)`·`typing.cast(T, x)`가 감싼 값 식을 벗겨 돌려준다.
+
+        감싼 호출의 이름을 클래스 본문이나 바깥 함수가 다시 묶었으면(`def deferred(col): …`) 벗기지 않는다. 그 호출이
+        무엇을 돌려주는지 모르므로 호출 전체가 값이다.
 
         Args:
             path: 모듈 경로.
@@ -954,7 +978,7 @@ class SqlAlchemyCatalog:
             가장 안쪽 값 식(감싼 호출이 아니면 받은 식 그대로).
         """
         current = value
-        while isinstance(current, ast.Call):
+        while isinstance(current, ast.Call) and not self._shadowed(path, current.func):
             resolved = (
                 self.symbols.resolve_expr(path, current.func)
                 if isinstance(current.func, (ast.Name, ast.Attribute))

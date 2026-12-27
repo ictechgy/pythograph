@@ -537,7 +537,7 @@ def _node_bindings(node: ast.AST) -> list[tuple[str, Binding]]:
         node: 구문 노드.
 
     Returns:
-        (이름, 묶음) 목록. 구조 분해·속성 대상은 모르는 값으로 묶는다.
+        (이름, 묶음) 목록. 구조 분해·속성 대상, 예외 이름, `match` 패턴 캡처는 모르는 값으로 묶는다.
     """
     if isinstance(node, ast.Assign):
         return [pair for target in node.targets for pair in _target_bindings(target, Binding("assign", node.value))]
@@ -550,8 +550,11 @@ def _node_bindings(node: ast.AST) -> list[tuple[str, Binding]]:
         return _target_bindings(node.optional_vars, Binding("with", node.context_expr))
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         return [((alias.asname or alias.name).split(".")[0], Binding("assign", None)) for alias in node.names]
-    if isinstance(node, ast.ExceptHandler) and node.name:
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+        # 예외 이름과 `match` 패턴 캡처(`case {"sql": sql}`, `case [*rest]`)는 이름을 문자열로 담는다.
         return [(node.name, Binding("assign", None))]
+    if isinstance(node, ast.MatchMapping) and node.rest:
+        return [(node.rest, Binding("assign", None))]
     if isinstance(node, (ast.Global, ast.Nonlocal)):
         return [(name, Binding("assign", None)) for name in node.names]
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -563,7 +566,8 @@ def _node_bindings(node: ast.AST) -> list[tuple[str, Binding]]:
 def conditional_names(body: list[ast.stmt]) -> set[str]:
     """클래스 본문에서 직접 대입이 아닌 문장이 묶거나 지우는 이름을 모은다.
 
-    `if`·`try`·`for`·`with`·`match` 블록 안의 대입, `+=`, `del`, import가 묶는 이름은 실행 경로에 따라 값이 달라진다.
+    `if`·`try`·`for`·`with`·`match` 블록 안의 대입, `+=`, `del`, import, 예외 이름, `match` 패턴 캡처가 묶는 이름은 실행
+    경로에 따라 값이 달라진다.
     본문 첫 단계의 단순 대입만 읽는 판독(`__tablename__`·`Meta.db_table`)이 이런 이름을 확정 값으로 쓰지 않게 한다.
     중첩 함수·클래스·람다의 본문은 다른 범위라 보지 않는다(정의 이름 자체는 묶인다).
 
@@ -587,8 +591,10 @@ def conditional_names(body: list[ast.stmt]) -> set[str]:
             names.add(node.id)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             names.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
             names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
         pending.extend(ast.iter_child_nodes(node))
     return names
 
