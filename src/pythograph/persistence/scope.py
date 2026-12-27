@@ -232,12 +232,20 @@ class ModuleScopes:
             function: 함수 정의·람다.
             name: 이름.
 
+        클래스 본문이 한 번이라도 묶는 이름은 다르다. 그 이름의 읽기는 클래스 이름공간에 없으면 감싸는 함수를 거치지
+        않고 모듈 전역으로 간다. 그래서 묶었다가 지운 이름(`_class_locals`가 빈 목록으로 남긴다)은 바깥 함수의 묶음을
+        따라가지 않고 빈 목록을 돌려준다(호출자가 모듈 이름으로 읽는다).
+
         Returns:
             묶음 목록(모듈까지 묶이지 않으면 빈 목록).
         """
         own = self._own(function).get(name)
         if own:
             return own
+        if own is not None:
+            # 클래스 본문이 묶었다가 `del`로 지운 이름이다. 클래스 본문의 이름 읽기(`LOAD_NAME`)는 클래스 이름공간에
+            # 없으면 감싸는 함수의 지역을 건너뛰고 곧바로 모듈 전역을 읽는다.
+            return []
         outer = self._outer_scope(function)
         if isinstance(function, _TRANSPARENT):
             return self.bindings(outer, name) if outer is not None else []
@@ -348,13 +356,15 @@ def _class_locals(node: ast.ClassDef) -> dict[str, list[Binding]]:
     함수와 달리 클래스 본문은 실행되지 않은 대입의 이름도 바깥에서 읽는다(`if False: SQL = …` 뒤의 `SQL`은 모듈
     값이다). 그래서 본문 첫 단계의 문장이 아닌 자리(`if`·`try`·반복·`with` 블록, 식 안의 `:=`)에서 묶은 이름과
     `del`로 지운 이름도 값을 모르는 묶음을 더한다. 본문 첫 단계의 `del`이 그 이름의 마지막 묶음보다 뒤에 있고 모든
-    읽기가 그 뒤에 있을 때만 클래스 이름이 아니라고 보고 바깥 값을 읽게 한다.
+    읽기가 그 뒤에 있을 때만 클래스 값이 없다고 보고 묶음을 비운다. 이름은 빈 목록으로 남긴다. 클래스 본문이 한 번이라도
+    묶은 이름은 지운 뒤에도 감싸는 함수의 지역이 아니라 모듈 전역을 읽기 때문이다(`ModuleScopes.bindings`). 본문이 한
+    번도 묶지 않은 이름만 감싸는 함수의 묶음을 따라간다.
 
     Args:
         node: 클래스 정의.
 
     Returns:
-        이름 → 묶음 목록.
+        이름 → 묶음 목록(묶었다가 지워 클래스 값이 없는 이름은 빈 목록).
     """
     found: dict[str, list[Binding]] = {}
     first_bound: dict[str, tuple[int, int]] = {}
@@ -383,7 +393,7 @@ def _class_locals(node: ast.ClassDef) -> dict[str, list[Binding]]:
             and deleted > last_bound[name]
             and min(reads, default=deleted) >= deleted
         ):
-            del found[name]
+            found[name] = []
             first_bound.pop(name, None)
         else:
             uncertain.add(name)

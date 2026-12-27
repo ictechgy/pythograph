@@ -28,7 +28,14 @@ from pythograph.persistence.scope import conditional_names
 from pythograph.source.cancel import raise_if_cancelled
 from pythograph.source.evaluate import UNKNOWN, Evaluator
 from pythograph.source.project import SourceModule
-from pythograph.source.symbols import ExternalSymbol, ProjectSymbol, Symbol, SymbolTable, ValueSymbol
+from pythograph.source.symbols import (
+    ExternalSymbol,
+    ProjectSymbol,
+    Symbol,
+    SymbolTable,
+    ValueSymbol,
+    is_external,
+)
 from pythograph.source.syntax import parse_annotation
 
 #: 상속 사슬을 따라가는 최대 깊이다.
@@ -164,6 +171,8 @@ class SaTable:
 
 #: MRO 순서의 프로젝트 조상과, 그 본문을 직접 물려받는지(추상 부모·믹스인 쪽 조상인지)다.
 _Lineage = list[tuple[ProjectSymbol, bool]]
+#: 문장이 다시 묶으면서 지운 컬럼 선언이다: 속성 키 → (컬럼 호출, 컬럼 이름을 모르는 선언이었는지).
+_Previous = dict[str, tuple[ast.Call | None, bool]]
 
 
 @dataclass
@@ -179,6 +188,9 @@ class _ClassBody:
     relationships: list[tuple[str, ast.Call]] = field(default_factory=list)
     # 조건 블록이 다시 묶거나 지울 수 있어 컬럼 이름을 확정하지 못하는 속성 키다.
     unknown_columns: set[str] = field(default_factory=set)
+    # 본문이 묶었지만 컬럼으로 읽지 못한 속성 키다(`note = something()`, 관계, 메서드). 클래스 사전에 그 이름이
+    # 있으므로 MRO 뒤쪽 조상의 같은 이름 컬럼·관계를 가린다.
+    shadowed: set[str] = field(default_factory=set)
 
 
 class SqlAlchemyCatalog:
@@ -756,14 +768,20 @@ class SqlAlchemyCatalog:
         node = symbol.node
         assert isinstance(node, ast.ClassDef)
         body = _ClassBody()
+        bound: set[str] = set()
         for statement in node.body:
-            self._settle_rebinding(symbol, statement, body)
-            self._read_statement(symbol, statement, body)
+            previous = self._settle_rebinding(symbol, statement, body)
+            self._read_statement(symbol, statement, body, previous)
+            if isinstance(statement, ast.Delete):
+                bound -= _rebound_names(statement)
+            else:
+                bound |= _rebound_names(statement) or conditional_names([statement])
+        body.shadowed = bound - {key for key, _, _ in body.columns}
         self._blur_conditional(node, body)
         self._bodies[symbol.id] = body
         return body
 
-    def _settle_rebinding(self, symbol: ProjectSymbol, statement: ast.stmt, body: _ClassBody) -> None:
+    def _settle_rebinding(self, symbol: ProjectSymbol, statement: ast.stmt, body: _ClassBody) -> _Previous:
         """문장이 다시 묶거나 지우는 속성의 앞선 컬럼·관계 선언을 정리한다.
 
         클래스 본문은 위에서 아래로 실행되므로 한 클래스 안에서는 마지막 대입이 속성 값이다
@@ -771,19 +789,26 @@ class SqlAlchemyCatalog:
         보인다. 본문 첫 단계의 대입·정의·`del`은 앞선 선언을 지우고, 조건 블록 안의 대입·`del`은 실행 경로에 따라
         다르므로 그 속성의 컬럼 이름을 모르는 것으로 둔다.
 
+        지운 컬럼 선언은 돌려준다. 오른쪽이 방금까지의 자기 값을 읽는 대입(`note = deferred(note)`)은 그 선언을 다시
+        쓴다(`_read_attribute_value`).
+
         Args:
             symbol: 클래스.
             statement: 본문 첫 단계 문장.
             body: 채울 재료.
+
+        Returns:
+            이 문장이 지운 컬럼 선언: 속성 키 → (컬럼 호출, 컬럼 이름을 모르는 선언이었는지).
         """
         certain = _rebound_names(statement)
         if certain:
+            previous = {key: (call, key in body.unknown_columns) for key, call, _ in body.columns if key in certain}
             body.columns = [entry for entry in body.columns if entry[0] not in certain]
             body.relationships = [entry for entry in body.relationships if entry[0] not in certain]
             body.unknown_columns -= certain
-            return
+            return previous
         if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.Delete, ast.Expr, ast.Pass)):
-            return
+            return {}
         declared = {key for key, _, _ in body.columns}
         for name in sorted(conditional_names([statement])):
             if name not in declared and not self._assigns_column(symbol, statement, name):
@@ -791,6 +816,7 @@ class SqlAlchemyCatalog:
             body.unknown_columns.add(name)
             if name not in declared:
                 body.columns.append((name, None, statement))
+        return {}
 
     def _assigns_column(self, symbol: ProjectSymbol, statement: ast.stmt, name: str) -> bool:
         """조건 블록 안에 그 이름으로 컬럼을 대입하는 문장이 있는지 본다.
@@ -838,13 +864,16 @@ class SqlAlchemyCatalog:
         if "__table_args__" in blurred:
             body.table_args = _UNKNOWN_TABLE_ARGS
 
-    def _read_statement(self, symbol: ProjectSymbol, statement: ast.stmt, body: _ClassBody) -> None:
+    def _read_statement(
+        self, symbol: ProjectSymbol, statement: ast.stmt, body: _ClassBody, previous: _Previous
+    ) -> None:
         """클래스 본문 문장 하나를 읽는다.
 
         Args:
             symbol: 클래스.
             statement: 문장.
             body: 채울 재료.
+            previous: 이 문장이 다시 묶으면서 지운 컬럼 선언(`_settle_rebinding`).
         """
         target, value = _assignment(statement)
         if target is None:
@@ -865,8 +894,8 @@ class SqlAlchemyCatalog:
             body.table_args = value
         elif target == "__abstract__":
             body.abstract = isinstance(value, ast.Constant) and value.value is True
-        elif isinstance(value, ast.Call):
-            self._read_attribute_call(symbol, target, value, statement, body)
+        elif isinstance(value, (ast.Call, ast.Name)):
+            self._read_attribute_value(symbol, target, value, statement, body, previous)
         elif (
             value is None and isinstance(statement, ast.AnnAssign) and self._mapped_column_annotation(symbol, statement)
         ):
@@ -874,27 +903,70 @@ class SqlAlchemyCatalog:
             if all(key != target for key, _, _ in body.columns):
                 body.columns.append((target, None, statement.target))
 
-    def _read_attribute_call(
-        self, symbol: ProjectSymbol, target: str, value: ast.Call, statement: ast.stmt, body: _ClassBody
+    def _read_attribute_value(
+        self,
+        symbol: ProjectSymbol,
+        target: str,
+        value: ast.expr,
+        statement: ast.stmt,
+        body: _ClassBody,
+        previous: _Previous,
     ) -> None:
-        """속성 대입 호출이 컬럼·관계면 기록한다.
+        """속성에 대입한 값이 컬럼·관계면 기록한다.
+
+        `deferred(…)`·`column_property(…)`·`typing.cast(T, …)`는 감싼 값을 그대로 속성에 둔다. 벗긴 값이 같은 속성
+        이름이면(`note = Column("own_note")` 뒤 `note = deferred(note)`, `id = cast(int, id)`) 방금까지의 자기 선언을
+        다시 쓴다. 컬럼 이름은 그대로 `own_note`다. 그 밖의 값(`note = something()`, 다른 이름)은 컬럼으로 읽지 않는다.
+        그 속성은 `_ClassBody.shadowed`에 남아 조상의 같은 이름 컬럼을 가린다.
 
         Args:
             symbol: 클래스.
             target: 속성 이름.
-            value: 호출.
+            value: 대입한 값 식.
             statement: 문장.
             body: 채울 재료.
+            previous: 이 문장이 다시 묶으면서 지운 컬럼 선언.
         """
-        name = self.sqlalchemy_name(symbol.path, value.func)
-        if name in ("column_property", "deferred") and value.args and isinstance(value.args[0], ast.Call):
-            inner = value.args[0]
-            if self.sqlalchemy_name(symbol.path, inner.func) in ("Column", "mapped_column"):
-                body.columns.append((target, inner, _target_node(statement)))
-        elif name in ("Column", "mapped_column"):
-            body.columns.append((target, value, _target_node(statement)))
-        elif name == "relationship":
+        source = self._wrapped_value(symbol.path, value)
+        if isinstance(source, ast.Name):
+            if source.id == target and target in previous:
+                call, unknown = previous[target]
+                body.columns.append((target, call, _target_node(statement)))
+                if unknown:
+                    body.unknown_columns.add(target)
+            return
+        if not isinstance(source, ast.Call):
+            return
+        name = self.sqlalchemy_name(symbol.path, source.func)
+        if name in ("Column", "mapped_column"):
+            body.columns.append((target, source, _target_node(statement)))
+        elif name == "relationship" and isinstance(value, ast.Call):
             body.relationships.append((target, value))
+
+    def _wrapped_value(self, path: str, value: ast.expr) -> ast.expr:
+        """`deferred(x)`·`column_property(x)`·`typing.cast(T, x)`가 감싼 값 식을 벗겨 돌려준다.
+
+        Args:
+            path: 모듈 경로.
+            value: 대입한 값 식.
+
+        Returns:
+            가장 안쪽 값 식(감싼 호출이 아니면 받은 식 그대로).
+        """
+        current = value
+        while isinstance(current, ast.Call):
+            resolved = (
+                self.symbols.resolve_expr(path, current.func)
+                if isinstance(current.func, (ast.Name, ast.Attribute))
+                else None
+            )
+            if self.sqlalchemy_name(path, current.func) in ("column_property", "deferred") and current.args:
+                current = current.args[0]
+            elif is_external(resolved, "typing.cast", "typing_extensions.cast") and len(current.args) == 2:
+                current = current.args[1]
+            else:
+                break
+        return current
 
     def _mapped_column_annotation(self, symbol: ProjectSymbol, statement: ast.AnnAssign) -> bool:
         """값 없는 `x: Mapped[T]` 주석이 컬럼인지 본다. T가 매핑 클래스나 컬렉션이면 관계라 컬럼이 아니다.
@@ -1145,7 +1217,9 @@ class SqlAlchemyCatalog:
         """조상(MRO 순서: 매핑 부모는 소유자 유지, 추상 부모·믹스인은 복사)·자기 컬럼과 관계를 모은다.
 
         같은 속성 키는 MRO에서 처음 선언한 조상의 컬럼이 보인다. `class User(Mixin, Abstract)`의 `id`는 `Abstract`가
-        아니라 `Mixin`의 컬럼이다.
+        아니라 `Mixin`의 컬럼이다. 컬럼이 아닌 값으로 그 이름을 묶은 클래스(`note = something()`)도 MRO 뒤쪽 조상의
+        같은 이름 컬럼을 가린다(SQLAlchemy는 가려진 믹스인 컬럼을 복사하지 않는다). 가려진 속성은 컬럼 이름을 모르는
+        속성으로 둔다. `del note`로 이름을 지웠을 때만 조상의 컬럼이 다시 보인다.
 
         Args:
             model: 매핑 클래스.
@@ -1154,19 +1228,23 @@ class SqlAlchemyCatalog:
             lineage: MRO 순서의 프로젝트 조상(`_lineage`).
         """
         owner = model.table_owner or model.key
+        hidden = set(body.shadowed)
         for symbol, direct in lineage:
             known = self.models.get(symbol.id)
             inherited = self._inherited_body(symbol, direct)
             if known is not None and not known.abstract:
                 for key, column in known.columns.items():
-                    model.columns.setdefault(key, column)
+                    model.columns.setdefault(key, _hidden_column(column, owner) if key in hidden else column)
             # 컬럼 식은 그것을 선언한 클래스의 모듈에서 읽는다(여러 단계를 물려받아도 같다).
-            blurred = inherited.unknown_columns if inherited is not None else set()
+            blurred = (inherited.unknown_columns if inherited is not None else set()) | hidden
             for key, call, node in inherited.columns if inherited is not None else ():
                 model.columns.setdefault(key, self._column(symbol.path, key, call, node, owner, key in blurred))
+            if isinstance(symbol.node, ast.ClassDef):
+                hidden |= self._body(symbol).shadowed
         for parent in parents:
             for key, relationship in parent.relationships.items():
-                model.relationships.setdefault(key, relationship)
+                if key not in body.shadowed:
+                    model.relationships.setdefault(key, relationship)
         for key, call, node in body.columns:
             model.columns[key] = self._column(model.path, key, call, node, owner, key in body.unknown_columns)
         table = self._table_object(model.path, body.table)
@@ -1285,6 +1363,19 @@ def _primary_key(call: ast.Call) -> bool:
         keyword.arg == "primary_key" and isinstance(keyword.value, ast.Constant) and keyword.value.value is True
         for keyword in call.keywords
     )
+
+
+def _hidden_column(column: SaColumn, owner: str) -> SaColumn:
+    """하위 클래스가 다른 값으로 가린 조상 컬럼 속성을 컬럼 이름을 모르는 속성으로 바꾼다.
+
+    Args:
+        column: 조상의 컬럼 속성.
+        owner: 테이블 소유 클래스 키.
+
+    Returns:
+        컬럼 이름이 없는 속성.
+    """
+    return SaColumn(column.key, None, owner, False, None, column.path)
 
 
 def _assignment(statement: ast.stmt) -> tuple[str | None, ast.expr | None]:
