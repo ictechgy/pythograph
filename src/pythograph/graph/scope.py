@@ -1017,6 +1017,8 @@ class Resolver:
             return ExternalValue(f"{member.owner.key if member.owner else 'external'}.{member.name}")
         if member.kind == "unknown":
             return UnknownValue("unknown-base")
+        if member.kind == "rebound":
+            return UnknownValue("rebound-attribute")
         return UnknownValue("instance-attribute" if isinstance(base, InstanceValue) else "dynamic-attribute")
 
     def call_value(self, scope: Definition, call: ast.Call, depth: int) -> Value:

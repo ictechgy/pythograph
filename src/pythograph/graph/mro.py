@@ -48,7 +48,8 @@ class Member:
     """MRO 멤버 조회 결과.
 
     Attributes:
-        kind: `method`·`class`·`attribute`·`framework-method`·`framework-attribute`·`external`·`unknown`·`missing`.
+        kind: `method`·`class`·`attribute`·`framework-method`·`framework-attribute`·`external`·`unknown`·`missing`·
+            `rebound`(정의 뒤 본문이 이름을 다시 묶어 그 정의가 아닐 수 있는 메서드).
         name: 멤버 이름.
         owner: 멤버를 정의한 MRO 항목(찾았을 때).
         definition: 프로젝트 메서드·중첩 클래스 정의.
@@ -232,7 +233,8 @@ class Linearizer:
         if entry.kind == "project" and entry.definition is not None:
             members = self.index.class_members(entry.definition)
             if name in members.methods:
-                return Member("method", name, entry, members.methods[name])
+                kind = "rebound" if name in members.rebound else "method"
+                return Member(kind, name, entry, members.methods[name])
             if name in members.classes:
                 return Member("class", name, entry, members.classes[name])
             if name in members.attributes:

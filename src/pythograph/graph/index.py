@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 
+from pythograph.routes.class_body import own_bindings
 from pythograph.source.project import Project, SourceModule, is_test_path
 from pythograph.source.symbols import ImportBinding, ModuleIndex, SymbolTable, symbol_id
 
@@ -65,12 +66,14 @@ class ClassMembers:
         classes: 이름 → 중첩 클래스 정의.
         attributes: 이름 → 클래스 수준 대입 값 식.
         decorators: 메서드 이름 → 장식자 이름 집합(`property`·`classmethod`·`staticmethod` 등).
+        rebound: 정의 뒤에 같은 본문이 다른 값으로 다시 묶거나 지울 수 있는 메서드 이름(`_rebound_methods`).
     """
 
     methods: dict[str, Definition] = field(default_factory=dict)
     classes: dict[str, Definition] = field(default_factory=dict)
     attributes: dict[str, ast.expr] = field(default_factory=dict)
     decorators: dict[str, set[str]] = field(default_factory=dict)
+    rebound: set[str] = field(default_factory=set)
 
 
 #: 메서드 종류를 정하는 장식자 이름이다(마지막 이름 기준).
@@ -191,6 +194,7 @@ class DefinitionIndex:
             for node in definition.nodes:
                 if isinstance(node, ast.ClassDef):
                     _collect_attributes(node.body, members.attributes)
+                    members.rebound |= _rebound_methods(node)
         return members
 
     def classes(self) -> list[Definition]:
@@ -362,6 +366,48 @@ def _decorator_names(node: FunctionNode) -> set[str]:
         if name in _METHOD_DECORATORS:
             names.add(name)
     return names
+
+
+def _rebound_methods(node: ast.ClassDef) -> set[str]:
+    """클래스 본문이 메서드 정의 뒤에 그 이름을 다른 것으로 묶거나 지우는 메서드 이름을 모은다.
+
+    `m = staticmethod(other)`·`del m`·`from b import m` 뒤의 `self.m()`은 앞 정의를 부르지 않는다. 자기 자신을 감싼
+    대입(`m = decorator(m)`)은 정의에 이르므로 뺀다. 블록 안의 묶음은 실행 여부를 몰라 다시 묶은 것으로 보고, 블록
+    안의 정의는 앞선 묶음을 되돌렸다고 보지 않는다.
+
+    Args:
+        node: 클래스 정의.
+
+    Returns:
+        이름 집합.
+    """
+    defined: set[str] = set()
+    rebound: set[str] = set()
+    top = {id(statement) for statement in node.body}
+    pending: list[ast.AST] = list(reversed(node.body))
+    while pending:
+        current = pending.pop()
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined.add(current.name)
+            if id(current) in top:
+                rebound.discard(current.name)
+            continue
+        if isinstance(current, ast.Lambda) or (isinstance(current, ast.AnnAssign) and current.value is None):
+            continue
+        if isinstance(current, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            pending.append(current.generators[0].iter)  # 반복 변수는 클래스 이름이 아니다.
+            continue
+        kept: set[str] = set()
+        if isinstance(current, (ast.Assign, ast.AnnAssign)) and current.value is not None:
+            kept = {item.id for item in ast.walk(current.value) if isinstance(item, ast.Name)}
+            targets = current.targets if isinstance(current, ast.Assign) else [current.target]
+            bound = {name for target in targets for item in ast.walk(target) for name in own_bindings(item)}
+            pending.append(current.value)
+        else:
+            bound = set(own_bindings(current))
+            pending.extend(reversed(list(ast.iter_child_nodes(current))))
+        rebound |= (bound & defined) - kept
+    return rebound
 
 
 def _collect_attributes(statements: list[ast.stmt], attributes: dict[str, ast.expr]) -> None:

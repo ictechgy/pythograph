@@ -25,6 +25,7 @@ from __future__ import annotations
 import ast
 import builtins
 import sys
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -252,6 +253,53 @@ class _Registration:
 
 
 @dataclass
+class _Writes:
+    """설정 하나의 쓰기 기록이다. 순번은 걷는 순서로 매기므로 늘 커진다.
+
+    규칙마다 기록 전체를 다시 훑으면 규칙 수 × 쓰기 수가 들어, 자리가 하나인지는 쓸 때 기억하고 값은 이분 탐색한다.
+
+    Attributes:
+        site: 첫 쓰기의 자리(쓰기가 없으면 None).
+        scattered: 자리가 둘 이상인지.
+        sequences: 쓰기 순번.
+        values: 순번마다 쓴 값(모르면 `UNKNOWN`).
+    """
+
+    site: _Site | None = None
+    scattered: bool = False
+    sequences: list[int] = field(default_factory=list)
+    values: list[object] = field(default_factory=list)
+
+    def add(self, site: _Site, sequence: int, value: object) -> None:
+        """쓰기 하나를 더한다.
+
+        Args:
+            site: 쓴 자리.
+            sequence: 순번(앞선 쓰기보다 크다).
+            value: 쓴 값.
+        """
+        self.scattered = self.scattered or self.site not in (None, site)
+        self.site = site
+        self.sequences.append(sequence)
+        self.values.append(value)
+
+    def at(self, moment: _Moment, default: object) -> object:
+        """등록 시점에 보이는 값을 구한다.
+
+        Args:
+            moment: 등록 시점.
+            default: 그 앞에 쓰기가 없을 때의 값.
+
+        Returns:
+            등록 앞의 마지막 쓰기 값. 다른 자리의 쓰기가 있으면 앞뒤를 증명하지 못하므로 `UNKNOWN`.
+        """
+        if self.scattered or self.site not in (None, moment.site):
+            return UNKNOWN
+        position = bisect_left(self.sequences, moment.sequence)
+        return self.values[position - 1] if position else default
+
+
+@dataclass
 class _Object:
     """Flask 앱 또는 블루프린트 객체.
 
@@ -263,8 +311,8 @@ class _Object:
         rules: 이 객체에 단 규칙.
         children: 등록한 하위 블루프린트.
         order: 생성 순번(객체마다 다르다. 키가 같은 객체를 가린다).
-        history: 앱 URL 맵 설정 쓰기 기록(`strict_slashes`·`merge_slashes`·`converter:<이름>` → (자리, 순번, 값)).
-        prefix_history: 생성 뒤 `X.url_prefix = …` 쓰기 기록((자리, 순번, 값), 모르는 값은 `UNKNOWN`).
+        history: 앱 URL 맵 설정 쓰기 기록(`strict_slashes`·`merge_slashes`·`converter:<이름>` → 쓰기).
+        prefix_history: 생성 뒤 `X.url_prefix = …` 쓰기 기록.
         declared_prefix: 생성자에서 정한 `url_prefix`(생성 뒤 쓰기를 반영하지 않은 값).
     """
 
@@ -275,8 +323,8 @@ class _Object:
     rules: list[_Rule] = field(default_factory=list)
     children: list[_Registration] = field(default_factory=list)
     order: int = 0
-    history: dict[str, list[tuple[_Site, int, object]]] = field(default_factory=dict)
-    prefix_history: list[tuple[_Site, int, object]] = field(default_factory=list)
+    history: dict[str, _Writes] = field(default_factory=dict)
+    prefix_history: _Writes = field(default_factory=_Writes)
     declared_prefix: object = None
 
     def write(self, key: str, site: _Site, sequence: int, value: object) -> None:
@@ -288,7 +336,7 @@ class _Object:
             sequence: 순번.
             value: 쓴 값(모르면 `UNKNOWN`).
         """
-        self.history.setdefault(key, []).append((site, sequence, value))
+        self.history.setdefault(key, _Writes()).add(site, sequence, value)
 
     def setting(self, key: str, default: object, moment: _Moment) -> object:
         """등록 시점에 보이는 설정 값을 구한다.
@@ -306,15 +354,7 @@ class _Object:
             값(모르면 `UNKNOWN`).
         """
         writes = self.history.get(key)
-        if not writes:
-            return default
-        if all(site == moment.site for site, _, _ in writes):
-            value = default
-            for _, sequence, written in writes:
-                if sequence < moment.sequence:
-                    value = written
-            return value
-        return UNKNOWN
+        return default if writes is None else writes.at(moment, default)
 
     def prefix_at(self, moment: _Moment) -> object:
         """앱에 올리는 시점에 보이는 블루프린트 자신의 `url_prefix`를 구한다.
@@ -330,13 +370,7 @@ class _Object:
         Returns:
             접두사(None이면 없음, 모르면 `UNKNOWN`).
         """
-        if any(site != moment.site for site, _, _ in self.prefix_history):
-            return UNKNOWN
-        value = self.declared_prefix
-        for _, sequence, written in self.prefix_history:
-            if sequence < moment.sequence:
-                value = written
-        return value
+        return self.prefix_history.at(moment, self.declared_prefix)
 
     def converters_at(self, moment: _Moment) -> dict[str, CustomConverter]:
         """등록 시점에 보이는 사용자 변환기를 구한다.
@@ -1880,7 +1914,7 @@ class _Registrar:
                 prefix = self.collector.evaluator.value(self.path, value) if value is not None else UNKNOWN
                 known = (isinstance(prefix, str) or prefix is None) and not self.conditional
                 owner.url_prefix = prefix if known else UNKNOWN
-                owner.prefix_history.append((site, self.collector.next_sequence(), owner.url_prefix))
+                owner.prefix_history.add(site, self.collector.next_sequence(), owner.url_prefix)
 
     def _setattr_call(self, call: ast.Call, scope: str, loops: dict[str, list[ast.expr]]) -> bool:
         """`setattr(app.url_map, "merge_slashes", False)`·`setattr(bp, "url_prefix", "/new")`를 대입처럼 기록한다.

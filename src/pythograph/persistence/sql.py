@@ -12,10 +12,15 @@ tsograph `src/schema/sql-relations.ts`(dartograph `sql_relations.dart`·kartogra
 관계 이름이 아닌 세 경우는 persistence 생산자 계열 공통 규칙대로 내지 않는다. 함수 인자 괄호 안의 FROM(R1,
 `EXTRACT(YEAR FROM created_at)`), 같은 문장이 정의한 CTE 이름인 한정자 없는 피연산자(R2), `IS [NOT] DISTINCT FROM`의
 피연산자(R3)다. 이 이름을 relation-use로 내면 isthmus가 선언과 잇지 못해 거짓 `relation-use-without-decl` error를 낸다.
+
+공유 벡터가 아직 정하지 않은 모양은 이름을 추측하지 않는다. 플레이스홀더가 붙은 이름(`orders_{}`·`sales.{}`·`"o_{}"`),
+`DELETE … USING`·`MERGE … USING`, 괄호 조인의 첫 이름, 조인 조건 뒤 쉼표, `STRAIGHT_JOIN`, `COPY`의 대상은
+미해석으로 센다. 코드 본문이 아닌 달러 인용 문자열은 문자열 리터럴이다.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 #: 단일 기호 토큰으로 남기는 문자다. `;`는 문장 경계, 나머지는 피연산자 판정용이다.
@@ -23,6 +28,15 @@ _SYMBOL_TOKENS = frozenset(".,();{}$?:@")
 
 #: 읽히지 않은 피연산자의 근거가 되는 플레이스홀더 기호다.
 _PLACEHOLDER_SYMBOLS = frozenset("{}$?:@")
+
+#: 이름에 붙어 있으면 이름의 일부가 비었다는 뜻인 기호다. `:`·`@`는 값 바인딩·DB 링크라 이름을 늘리지 않는다.
+_NAME_HOLE_SYMBOLS = frozenset("{?")
+
+#: 인용 식별자 안에 남은 플레이스홀더다. 이름에 실제로 이 문자가 있어도 구별할 근거가 없어 미해석으로 둔다.
+_QUOTED_HOLE = re.compile(r"\{[^{}]*\}|\?")
+
+#: PostgreSQL 달러 인용의 구분자(`$$`·`$tag$`)다.
+_DOLLAR_DELIMITER = re.compile(r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*)?\$")
 
 #: INTO가 관계 자리임을 확정하는 앞선 동사다.
 _INTO_VERBS = frozenset({"insert", "select", "merge", "replace"})
@@ -92,6 +106,15 @@ _CLAUSE_WORDS = frozenset(
 #: 괄호 그룹을 하위 질의로 만드는 첫 단어다(R1). 이 단어로 시작하는 그룹 안의 FROM은 함수 이름 뒤에서도 관계를 연다.
 _SUBQUERY_HEADS = frozenset({"select", "with", "values"})
 
+#: 조인 조건을 끝내는 단어다. 이 뒤의 쉼표는 테이블 목록이 아니다.
+_JOIN_TERMINATORS = frozenset(
+    {
+        "where", "group", "order", "having", "limit", "offset", "fetch", "for", "window", "qualify", "union",
+        "intersect", "except", "minus", "select", "insert", "update", "delete", "into", "set", "values", "returning",
+        "when", "connect", "start", "option",
+    }
+)  # fmt: skip
+
 
 @dataclass(frozen=True)
 class SqlToken:
@@ -137,19 +160,64 @@ def lex_sql(text: str) -> list[SqlToken]:
         어휘 목록.
     """
     tokens: list[SqlToken] = []
+    dollar_pairs = _dollar_pairs(text)
+    code_closers: set[int] = set()
     index = 0
     while index < len(text):
-        index = _lex_one(text, index, tokens)
+        closer = dollar_pairs.get(index) if index not in code_closers else None
+        if closer is None:
+            index = _lex_one(text, index, tokens, code_closers)
+        elif _opens_dollar_code(tokens):
+            code_closers.add(closer)
+            index = _lex_one(text, index, tokens, code_closers)
+        else:
+            index = text.index("$", closer + 1) + 1
     return tokens
 
 
-def _lex_one(text: str, index: int, tokens: list[SqlToken]) -> int:
+def _dollar_pairs(text: str) -> dict[int, int]:
+    """달러 구분자 위치마다 같은 구분자가 다음에 나오는 위치를 구한다.
+
+    구분자마다 닫는 짝을 앞으로 찾으면 닫히지 않은 구분자가 많은 텍스트에서 길이의 제곱이 들어 한 번에 색인한다.
+
+    Args:
+        text: SQL 텍스트.
+
+    Returns:
+        구분자 시작 위치 → 다음 같은 구분자의 시작 위치.
+    """
+    pairs: dict[int, int] = {}
+    previous: dict[str, int] = {}
+    for match in _DOLLAR_DELIMITER.finditer(text):
+        if match.group() in previous:
+            pairs[previous[match.group()]] = match.start()
+        previous[match.group()] = match.start()
+    return pairs
+
+
+def _opens_dollar_code(tokens: list[SqlToken]) -> bool:
+    """달러 인용이 문자열이 아니라 코드 본문(`AS $$`·`DO $$`·`DO LANGUAGE plpgsql $$`)을 여는지 본다.
+
+    본문의 SQL은 그 문장이 정의하는 코드라 관계를 계속 읽는다.
+
+    Args:
+        tokens: 구분자 앞까지 읽은 어휘.
+
+    Returns:
+        코드 본문이면 True.
+    """
+    words = ["" if token.quoted else token.text.lower() for token in tokens[-2:]]
+    return bool(words) and (words[-1] in ("as", "do") or words[0] == "language")
+
+
+def _lex_one(text: str, index: int, tokens: list[SqlToken], code_closers: set[int]) -> int:
     """위치의 어휘 하나를 읽는다.
 
     Args:
         text: SQL 텍스트.
         index: 현재 위치.
         tokens: 결과 목록(추가한다).
+        code_closers: 코드 본문을 닫는 달러 구분자 위치(붙어 있는 이름을 여기서 끊는다).
 
     Returns:
         다음 위치.
@@ -160,7 +228,7 @@ def _lex_one(text: str, index: int, tokens: list[SqlToken]) -> int:
         return _lex_quoted(text, index, tokens)
     if _is_ident_start(character):
         end = index + 1
-        while end < len(text) and _is_ident_part(text[end]):
+        while end < len(text) and _is_ident_part(text[end]) and end not in code_closers:
             end += 1
         tokens.append(SqlToken(text[index:end], False, index))
         return end
@@ -276,6 +344,7 @@ def sql_relations(text: str, strict: bool = False) -> SqlRelationsResult:
     scan = _RelationScan(tokens, strict)
     for index in range(len(tokens)):
         scan.visit_keyword(index)
+        scan.visit_unread(index)
     return SqlRelationsResult(tuple(scan.out), scan.unresolved)
 
 
@@ -308,6 +377,21 @@ class _Segment:
 
 
 @dataclass
+class _Level:
+    """괄호 깊이 하나에서 지금까지 본 절의 상태. 이름을 읽지 않는 관계 자리를 알아보는 데 쓴다.
+
+    Attributes:
+        using: `USING` 뒤가 관계 자리인 문장(`DELETE FROM`·`MERGE`) 안인지.
+        source: 테이블 목록(FROM·UPDATE·USING)이 열렸는지. `SELECT STRAIGHT_JOIN a`의 수식어와 조인을 구별한다.
+        joined: 조인 조건 안인지. 이때의 쉼표는 다음 테이블을 잇는다.
+    """
+
+    using: bool = False
+    source: bool = False
+    joined: bool = False
+
+
+@dataclass
 class _RelationScan:
     """`sql_relations` 한 번의 스캔 상태. 포트 원본의 필드·메서드와 한 줄씩 대응한다.
 
@@ -331,6 +415,7 @@ class _RelationScan:
     statement_of: list[int] = field(default_factory=list)
     cte_keys: dict[int, set[str]] = field(default_factory=dict)
     function_arguments: list[bool] = field(default_factory=list)
+    levels: list[_Level] = field(default_factory=lambda: [_Level()])
     seen: set[tuple[int, str]] = field(default_factory=set)
     out: list[SqlRelation] = field(default_factory=list)
     unresolved: int = 0
@@ -680,6 +765,8 @@ class _RelationScan:
         # from·join: grant·revoke의 FROM은 권한 주체 자리다.
         if grant_statement:
             return False
+        if word == "from" and self.statement_verb[index] == "copy" and len(self.levels) == 1:
+            return False  # `COPY t FROM STDIN`의 FROM 뒤는 파일·표준 입력이다.
         # 함수 인자 안의 FROM(R1)과 `IS [NOT] DISTINCT FROM`(R3)은 관계 자리가 아니어서 미해석으로도 세지 않는다.
         # 규칙이 FROM만 정하므로 JOIN에는 걸지 않는다.
         return word == "join" or not (self._is_distinct_from(index) or self._in_function_arguments(index))
@@ -739,6 +826,129 @@ class _RelationScan:
             self.unresolved += 1  # 이름이 없는 키워드 — "SELECT ... FROM" 꼴.
             return
         self._read_operands(next_index, keyword, buffered)
+
+    def visit_unread(self, index: int) -> None:
+        """이름을 읽지 않는 관계 자리(모듈 설명 참고)면 미해석으로 센다. `visit_keyword`와 같은 순서로 부른다.
+
+        계열 생산자가 같은 이름을 내기로 정하기 전이라 이름을 내지 않는다. 조용히 넘기면 빠진 테이블을 알 수 없다.
+
+        Args:
+            index: 토큰 위치.
+        """
+        token = self.tokens[index]
+        if token.quoted:
+            return
+        level = self.levels[-1]
+        if token.text == "(":
+            self.levels.append(_Level())
+        elif token.text == ")":
+            if len(self.levels) > 1:
+                self.levels.pop()
+        elif token.text == ";":
+            self.levels = [_Level()]
+        elif token.text == ",":
+            if level.joined and not self.consumed[index]:
+                self._count_unread(index + 1)
+        elif _is_name_token(token) and not self.consumed[index]:
+            self._visit_clause_word(index, token.text.lower(), level)
+
+    def _visit_clause_word(self, index: int, word: str, level: _Level) -> None:
+        """절 단어 하나로 깊이 상태를 바꾸고, 이름을 읽지 않는 관계 자리를 열면 미해석으로 센다.
+
+        Args:
+            index: 토큰 위치.
+            word: 소문자 단어.
+            level: 이 토큰이 속한 깊이의 상태.
+        """
+        upper = self._upper_ok(self.tokens[index])
+        if word == "copy" and upper and self.statement_head[index]:
+            self._count_unread(index + 2 if self._is_word(index + 1, "into") else index + 1, copy=True)
+        elif word == "using" and upper and level.using and not level.joined:
+            level.source = True
+            self._count_unread(index + 1)
+        elif word == "straight_join" and upper and level.source:
+            level.joined = True
+            self._count_unread(index + 1)
+        elif word == "join":
+            level.joined = True
+        elif word in _JOIN_TERMINATORS:
+            level.joined = False
+        if word == "merge" or (word == "delete" and self._is_word(index + 1, "from")):
+            level.using = True
+        elif word == "select":
+            level.using = level.source = False
+        elif word in ("from", "update"):
+            level.source = True
+
+    def _count_unread(self, index: int, copy: bool = False) -> None:
+        """이름을 읽지 않는 피연산자 하나를 미해석으로 센다. 잃는 이름이 없는 자리는 세지 않는다.
+
+        하위 질의는 안쪽 FROM이 읽고, CTE 이름(R2)은 관계가 아니다.
+
+        Args:
+            index: 피연산자 위치.
+            copy: COPY의 대상인지. `COPY (질의)`의 괄호는 언제나 질의다.
+        """
+        if self._is_word(index, "lateral"):
+            index += 1
+        if self._is_symbol(index, "("):
+            self.unresolved += not copy and self._group_hides_name(index)
+            return
+        read = _read_qualified_name(self.tokens, index)
+        if read is not None:
+            self.unresolved += not self._names_cte(index, read[1])
+        elif index < len(self.tokens) and self._is_placeholder(index):
+            self.unresolved += 1
+
+    def _group_hides_name(self, index: int) -> bool:
+        """괄호 피연산자가 키워드 없이 관계로 시작하는지 본다(`FROM (a JOIN b …)`의 `a`).
+
+        Args:
+            index: 비인용 `(` 위치.
+
+        Returns:
+            아무 키워드도 읽지 않는 첫 관계(또는 플레이스홀더)가 있으면 True.
+        """
+        while self._is_symbol(index, "("):
+            index += 1
+        if index >= len(self.tokens):
+            return False
+        if self._is_placeholder(index):
+            return True
+        read = _read_qualified_name(self.tokens, index)
+        # 이름 바로 뒤가 FROM이면 관계가 아니라 식이다.
+        return read is not None and not self._is_word(read[1], "from") and not self._names_cte(index, read[1])
+
+    def _is_placeholder(self, index: int) -> bool:
+        """위치의 토큰이 플레이스홀더 기호인지 본다.
+
+        Args:
+            index: 토큰 위치(범위 안).
+
+        Returns:
+            플레이스홀더면 True.
+        """
+        return not self.tokens[index].quoted and self.tokens[index].text in _PLACEHOLDER_SYMBOLS
+
+    def _name_has_hole(self, start: int, after_name: int) -> bool:
+        """읽은 이름의 일부가 플레이스홀더인지 본다(`orders_{}`·`sales.{}`·`"orders_{}"`).
+
+        Args:
+            start: 이름 첫 토큰 위치.
+            after_name: 이름 다음 위치.
+
+        Returns:
+            이름을 확정할 수 없으면 True.
+        """
+        if any(token.quoted and _QUOTED_HOLE.search(token.text) for token in self.tokens[start:after_name]):
+            return True
+        if after_name >= len(self.tokens):
+            return False
+        if self._is_symbol(after_name, "."):
+            return after_name + 1 < len(self.tokens) and self._is_placeholder(after_name + 1)
+        last, following = self.tokens[after_name - 1], self.tokens[after_name]
+        end = last.offset + len(last.text) + (2 if last.quoted else 0)
+        return not following.quoted and following.text in _NAME_HOLE_SYMBOLS and following.offset == end
 
     def _skip_modifiers(self, start: int, after_truncate: bool) -> int:
         """ONLY·IF NOT EXISTS 같은 수식어를 건너뛴다. `table`은 TRUNCATE 뒤에서만 수식어다.
@@ -830,6 +1040,7 @@ class _RelationScan:
             end_position = after_alias
             if not self._is_symbol(after_alias, ","):
                 break
+            self.consumed[after_alias] = True
             index = after_alias + 1
         if buffered_grant and self._grant_terminator_at(end_position):
             for name in buffer:
@@ -850,6 +1061,8 @@ class _RelationScan:
             after = self._skip_parens(index)
             if after is None:
                 self.unresolved += 1  # 닫히지 않은 괄호.
+            elif keyword.text.lower() in ("from", "join") and self._group_hides_name(index):
+                self.unresolved += 1
             return after
         read = _read_qualified_name(self.tokens, index)
         if read is None:
@@ -860,6 +1073,11 @@ class _RelationScan:
                 self.unresolved += 1
             return None
         name, after_name = read
+        if self._name_has_hole(index, after_name):
+            self.unresolved += 1
+            for consumed in range(index, after_name):
+                self.consumed[consumed] = True
+            return None
         # FROM/JOIN의 함수는 관계 신원이 아니다. INSERT의 컬럼 목록은 그대로 읽는다.
         if keyword.text.lower() in {"from", "join"} and self._is_symbol(after_name, "("):
             self.unresolved += 1
