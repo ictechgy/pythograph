@@ -96,7 +96,9 @@ pythograph impact (reach와 같은 옵션)
 - **다시 쓰는 값은 모른다.** 모듈 전역·클래스 본문 속성의 값은 다시 쓰이지 않을 때만 정확한 값이다: 모듈 수준 묶음이 둘
   이상(조건부 대입 포함)이거나, 함수가 `global`로 다시 묶거나, 모듈이 `globals()`(모듈 수준 `vars()`·`locals()`)를 쓰거나,
   프로젝트 어딘가에 같은 이름의 속성 쓰기(`wiring.repo = …`, `Holder.repo = …`, `obj.repo = …`, 리터럴 `setattr`)가 있거나,
-  클래스 본문이 그 이름에 두 번 대입하면 모르는 값(`local-value`·`dynamic-attribute`)이다. 클래스 본문 값이 서술자(`__get__`을
+  클래스 본문이 그 이름에 두 번 대입하면 모르는 값(`local-value`·`dynamic-attribute`)이다. 메서드를 정의한 뒤 같은 본문이
+  그 이름을 다시 묶거나 지워도(`m = staticmethod(other)`·`del m`·`from b import m`) `dynamic-attribute`이고, 자기 자신을
+  감싼 대입(`m = decorator(m)`)만 정의로 잇는다. 클래스 본문 값이 서술자(`__get__`을
   정의한 프로젝트 클래스 인스턴스)여도 모른다. 이름 기준이라 보수적이다(같은 이름의 무관한 쓰기도 막는다). 이런 수신자의
   호출은 `bound` 값 흐름이 모든 쓰기를 합쳐 다시 본다. `bound` 건전성 탐침이 찾은 direct 등급의 구멍(한 번 대입한 전역·클래스
   속성의 몽키패치·`global` 대입)을 막으려고 더했다.

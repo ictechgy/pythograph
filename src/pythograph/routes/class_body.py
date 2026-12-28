@@ -199,7 +199,7 @@ def _bindings(node: ast.AST) -> Iterator[str]:
         # 값 없는 주석은 이름을 묶지 않지만 주석 식은 클래스 본문에서 평가한다(`x: (y := 1)`).
         yield from _bindings(node.annotation)
         return
-    yield from _own_bindings(node)
+    yield from own_bindings(node)
     for child in ast.iter_child_nodes(node):
         yield from _bindings(child)
 
@@ -235,7 +235,7 @@ def _defaults(arguments: ast.arguments) -> list[ast.expr]:
     return [*arguments.defaults, *(default for default in arguments.kw_defaults if default is not None)]
 
 
-def _own_bindings(node: ast.AST) -> Iterator[str]:
+def own_bindings(node: ast.AST) -> Iterator[str]:
     """노드 자신이 묶는 이름(대입·`del` 대상 이름, 예외 이름, import, `global`·`nonlocal`, `match` 캡처)을 낸다.
 
     이름공간 전체를 바꿀 수 있는 호출이면 `NAMESPACE_WRITES`를 낸다.

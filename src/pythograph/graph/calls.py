@@ -335,6 +335,8 @@ class CallResolver:
             return self.method(method, "new")
         if member.kind == "framework-method":
             return CallOutcome("resolved", [Target(self.framework_member(definition, "__init__"), "new")])
+        if member.kind == "rebound":
+            return CallOutcome("unresolved", reason=reason_name("rebound-attribute"))
         return CallOutcome("resolved", [Target(definition.id, "new")])
 
     def method(self, value: MethodValue, kind: str) -> CallOutcome:
@@ -417,7 +419,11 @@ class CallResolver:
         found: dict[str, Target] = {}
         for subclass in self.resolver.linearizer.subclasses(receiver):
             result = self.resolver.linearizer.lookup(subclass, name)
-            if result.kind == "method" and result.definition is not None and result.definition is not member:
+            if (
+                result.kind in ("method", "rebound")
+                and result.definition is not None
+                and result.definition is not member
+            ):
                 found.setdefault(result.definition.id, Target(result.definition.id, kind))
         return [found[key] for key in sorted(found)]
 
@@ -434,6 +440,6 @@ class CallResolver:
         found: dict[str, Target] = {}
         for subclass in self.resolver.linearizer.subclasses(receiver):
             result = self.resolver.linearizer.lookup(subclass, name)
-            if result.kind == "method" and result.definition is not None:
+            if result.kind in ("method", "rebound") and result.definition is not None:
                 found.setdefault(result.definition.id, Target(result.definition.id, "call"))
         return [found[key] for key in sorted(found)]

@@ -24,7 +24,6 @@ from pythograph.routes.django.views import (
     ViewResolution,
     ViewResolver,
     class_method_names,
-    viewset_resolution,
 )
 from pythograph.routes.model import Extraction, RouteDecl, RouteOrder, RouteShape, ScopeRange
 from pythograph.routes.pattern import (
@@ -387,7 +386,7 @@ class _Context:
         )
         if info is None:
             return ViewResolution((Handler("ANY", None, "unresolved-view"),), True)
-        return viewset_resolution(info, binding.mapping, class_method_names(info, self.symbols))
+        return self.views.viewset_view(info, binding.mapping, class_method_names(info, self.symbols))
 
     def _shapes(self, pieces: tuple[Piece, ...]) -> list[RouteShape]:
         """경로 조각을 정규 템플릿 판정으로 바꾼다.

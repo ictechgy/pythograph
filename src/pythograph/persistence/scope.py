@@ -342,8 +342,8 @@ def _in_body(definition: ast.AST, child: ast.AST) -> bool:
     Returns:
         본문 문장(람다면 본문 식)이면 True, 매개변수 기본값·주석·장식자·기반·키워드면 False.
     """
-    body = getattr(definition, "body", None)
-    return child is body if isinstance(definition, ast.Lambda) else any(child is statement for statement in body or [])
+    # 함수·클래스 정의의 직계 자식 가운데 문장은 본문뿐이다. 본문을 훑으면 문장 수의 제곱이 든다.
+    return child is definition.body if isinstance(definition, ast.Lambda) else isinstance(child, ast.stmt)
 
 
 def _class_locals(node: ast.ClassDef) -> dict[str, list[Binding]]:

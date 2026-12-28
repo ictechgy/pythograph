@@ -4,6 +4,22 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- schema(SQL): 플레이스홀더가 붙은 이름(`f"… FROM orders_{year}"`, `sales.{table}`, `"orders_{year}"`)의 앞부분을 정적 테이블로
+  내지 않고 dynamic 사실로 낸다.
+- schema(SQLAlchemy): 대상 인자가 없는 `posts: Mapped[list["Post"]] = relationship()`의 대상을 주석에서 읽는다. 대상을 풀지
+  못한 관계를 쓰면 조용히 버리지 않고 dynamic 사실과 한계를 남기며, 물려받은 관계도 부모의 대상을 쓴다.
+- routes(Django·DRF): `dispatch`에 단 `method_decorator(require_POST)`(클래스 장식자의 `name="dispatch"` 포함)가 405로 막는
+  동사를 내지 않는다. 모듈 변수에 담은 동사 제한 장식자(`only = require_http_methods(["POST"])`)를 따라가 읽고, 풀지 못하면
+  `ANY`와 `route-coverage:`를 낸다. 클래스 본문 블록 안에서 정의한 핸들러는 `route-coverage:`로 남긴다.
+- schema(SQL): `DELETE`·`MERGE`의 `USING`, 괄호 조인의 첫 테이블, 조인 조건 뒤 쉼표의 테이블, `STRAIGHT_JOIN`, `COPY`의 대상을
+  dynamic 사실로 센다. `COPY … FROM STDIN`의 `STDIN`과 달러 인용 문자열 안의 이름은 더는 테이블로 내지 않는다. 이 자리의
+  테이블 이름을 사실로 내는 일은 계열 공유 벡터(isthmus)를 함께 바꿔야 해서 미뤘다.
+- graph: 클래스 본문이 정의 뒤에 다시 묶거나 지운 메서드(`m = staticmethod(other)`, `del m`)로 `direct` 간선을 내지 않고
+  `dynamic-attribute`로 센다. `m = decorator(m)`은 그대로 정의에 잇는다.
+- 0.4.0에서 생긴 이차 시간을 없앴다. 한 함수의 문장 수(schema)와 Flask URL 맵 설정 쓰기 수(routes)에 선형에 가깝게 든다.
+
 ## [0.4.0] - 2026-12-27
 
 ### Fixed

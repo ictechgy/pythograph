@@ -188,8 +188,8 @@ class _ClassBody:
     table_args: ast.expr | None = None
     abstract: bool = False
     columns: list[tuple[str, ast.Call | None, ast.AST]] = field(default_factory=list)
-    # 관계 속성: (키, `relationship(…)` 호출, 그 문장을 실행할 때까지 본문이 묶은 이름).
-    relationships: list[tuple[str, ast.Call, _Env]] = field(default_factory=list)
+    # 관계 속성: (키, `relationship(…)` 호출, 그 문장을 실행할 때까지 본문이 묶은 이름, 속성 주석).
+    relationships: list[tuple[str, ast.Call, _Env, ast.expr | None]] = field(default_factory=list)
     # 조건 블록이 다시 묶거나 지울 수 있어 컬럼 이름을 확정하지 못하는 속성 키다.
     unknown_columns: set[str] = field(default_factory=set)
     # 본문이 묶었지만 컬럼으로 읽지 못한 속성 키다(`note = something()`, 관계, 메서드). 클래스 사전에 그 이름이
@@ -1021,7 +1021,8 @@ class SqlAlchemyCatalog:
         elif name == "relationship":
             # 대상 클래스와 `secondary=`는 감싼 호출(`cast(User, relationship(Account))`)이 아니라
             # 벗긴 관계 호출에 있다. 인자는 이 문장을 실행하는 시점의 클래스 이름공간에서 먼저 읽힌다.
-            body.relationships.append((target, source, dict(env)))
+            annotation = statement.annotation if isinstance(statement, ast.AnnAssign) else None
+            body.relationships.append((target, source, dict(env), annotation))
 
     def _wrapped_value(self, symbol: ProjectSymbol, value: ast.expr, env: _Env) -> ast.expr:
         """`deferred(x)`·`column_property(x)`·`typing.cast(T, x)`가 감싼 값 식을 벗겨 돌려준다.
@@ -1338,7 +1339,7 @@ class SqlAlchemyCatalog:
         table = self._table_object(model.path, body.table)
         for name in sorted(table.columns) if table is not None else ():
             model.columns.setdefault(name, SaColumn(name, name, owner, False, None, model.path))
-        for key, call, env in body.relationships:
+        for key, call, env, _ in body.relationships:
             model.relationships[key] = SaRelationship(key, None, self._secondary(model.path, call, env))
 
     def _column(
@@ -1393,21 +1394,30 @@ class SqlAlchemyCatalog:
             model: 매핑 클래스.
         """
         body = self._bodies.get(model.key)
-        for key, call, env in body.relationships if body else []:
-            target = self._relationship_target(model.path, call, env)
+        own = body.relationships if body else []
+        for key, call, env, annotation in own:
+            target = self._relationship_target(model.path, call, env, annotation)
             model.relationships[key] = SaRelationship(key, target, model.relationships[key].secondary)
+        # 물려받은 관계는 부모의 대상을 푼 뒤에 다시 읽는다(부모가 카탈로그에서 앞선다).
+        for key in model.relationships.keys() - {entry[0] for entry in own}:
+            inherited = (self.models[parent].relationships.get(key) for parent in model.parents)
+            model.relationships[key] = next((item for item in inherited if item), model.relationships[key])
 
-    def _relationship_target(self, path: str, call: ast.Call, env: _Env) -> str | None:
+    def _relationship_target(
+        self, path: str, call: ast.Call, env: _Env, annotation: ast.expr | None = None
+    ) -> str | None:
         """관계 호출의 대상 클래스 키를 구한다.
 
         호출 인자는 클래스를 만드는 동안 평가되므로 클래스 본문이 앞서 묶은 이름을 먼저 읽는다(`User = Account` 뒤의
         `relationship(User)`는 `Account`다). 람다 본문은 나중에 평가되고 클래스 이름공간을 보지 않으므로
-        (`relationship(lambda: User)`) 모듈에서 읽는다.
+        (`relationship(lambda: User)`) 모듈에서 읽는다. 대상 인자가 없으면 SQLAlchemy 2.0처럼 `Mapped[…]`
+        주석에서 읽는다.
 
         Args:
             path: 모듈 경로.
             call: 관계 호출.
             env: 관계 문장을 실행할 때까지 클래스 본문이 묶은 이름.
+            annotation: 관계 속성의 주석.
 
         Returns:
             클래스 키 또는 None.
@@ -1417,6 +1427,11 @@ class SqlAlchemyCatalog:
             if call.args
             else next((keyword.value for keyword in call.keywords if keyword.arg == "argument"), None)
         )
+        if argument is None:
+            argument = _mapped_class(annotation)
+            # 주석의 이름은 매퍼를 구성할 때 읽는다. `TYPE_CHECKING` import처럼 모듈에서 풀리지 않으면 클래스 이름이다.
+            if isinstance(argument, (ast.Name, ast.Attribute)) and (self.symbols.resolve_expr(path, argument) is None):
+                argument = ast.Constant(ast.unparse(argument))
         argument = _class_scoped(argument, env) if argument is not None else None
         if isinstance(argument, ast.Lambda):
             argument = argument.body
@@ -1427,6 +1442,57 @@ class SqlAlchemyCatalog:
         if isinstance(argument, (ast.Name, ast.Attribute)):
             return self.model_for_symbol(self.symbols.resolve_expr(path, argument))
         return None
+
+
+#: 관계 주석의 바깥 이름이다(`sqlalchemy.orm`).
+_MAPPED_NAMES = frozenset({"Mapped", "WriteOnlyMapped", "DynamicMapped"})
+
+#: 대상 클래스가 값(마지막) 인자인 컬렉션 이름이다. 그 밖의 컬렉션은 첫 인자다.
+_MAPPING_COLLECTIONS = frozenset({"dict", "Dict", "Mapping", "MutableMapping", "OrderedDict", "defaultdict"})
+
+
+def _mapped_class(annotation: ast.expr | None) -> ast.expr | None:
+    """`Mapped[…]` 주석에서 컬렉션·`Optional`·`| None`·문자열을 벗겨 관계 대상 클래스 식을 구한다.
+
+    Args:
+        annotation: 관계 속성의 주석.
+
+    Returns:
+        클래스를 가리키는 이름·속성 식. `Mapped` 주석이 아니거나 클래스가 하나로 정해지지 않으면 None.
+    """
+    mapped = False
+    current = annotation
+    while current is not None:
+        if isinstance(current, ast.Constant) and isinstance(current.value, str):
+            current = parse_annotation(current.value)
+        elif isinstance(current, ast.BinOp) and isinstance(current.op, ast.BitOr):
+            current = _only_class([current.left, current.right])
+        elif isinstance(current, ast.Subscript):
+            head = current.value.attr if isinstance(current.value, ast.Attribute) else getattr(current.value, "id", "")
+            if not mapped and head not in _MAPPED_NAMES:
+                return None
+            mapped = True
+            items = current.slice.elts if isinstance(current.slice, ast.Tuple) else [current.slice]
+            if head == "Union":
+                current = _only_class(items)
+            else:
+                current = items[-1 if head in _MAPPING_COLLECTIONS else 0] if items else None
+        else:
+            return current if mapped and isinstance(current, (ast.Name, ast.Attribute)) else None
+    return None
+
+
+def _only_class(items: list[ast.expr]) -> ast.expr | None:
+    """합집합 항목에서 None을 뺀 하나를 돌려준다.
+
+    Args:
+        items: 항목 식.
+
+    Returns:
+        남은 하나, 둘 이상이거나 없으면 None.
+    """
+    kept = [item for item in items if not (isinstance(item, ast.Constant) and item.value is None)]
+    return kept[0] if len(kept) == 1 else None
 
 
 def _owned(column: SaColumn, owner: str) -> SaColumn:

@@ -160,7 +160,7 @@ dynamic이고 `django-app-label-unresolved:`로 센다. 명시 `db_table`은 라
 |---|---|
 | `select`·`insert`·`update`·`delete`·`aliased`·`exists` 인자, `.query`·`.join`·`.outerjoin`·`.select_from`·`.with_entities`·`.add_columns` 인자, `.get(M, …)`·`db.get_or_404(M, …)` 첫 인자가 매핑 클래스·그 컬럼 속성·Core 테이블 | 관계 사실(조인 상속이면 조상 테이블도) |
 | `Model.column` | 컬럼 사실 |
-| `Model.relationship`(조인·로더 옵션 등) | 대상과 `secondary` 테이블 관계 사실 |
+| `Model.relationship`(조인·로더 옵션 등) | 대상과 `secondary` 테이블 관계 사실. `relationship()`에 대상 인자가 없으면 `Mapped[…]` 주석(컬렉션·`Optional`·`\| None`·문자열을 벗긴 클래스)에서 읽고, 대상을 풀지 못하면 dynamic 사실이다 |
 | Flask-SQLAlchemy `Model.query`, `Model.__table__`, Core `table.select()` 등 | 관계 사실 |
 | `table.c.name` | 컬럼 사실 |
 | `filter_by(**kw)` | 마지막 조인 대상(없으면 첫 엔터티)의 컬럼 사실 |
@@ -217,6 +217,16 @@ SQLAlchemy 함수(`select` 등) 인자의 풀지 못한 이름(`select(model)`)�
 - 세 경우는 관계 자리가 아니라서 그 자리의 플레이스홀더(`IS DISTINCT FROM %s`, `EXTRACT(EPOCH FROM ?)`)도 dynamic 사실로
   세지 않는다. 세 규칙이 알아보는 단어(`WITH`·`RECURSIVE`·`AS`·`NOT`·`MATERIALIZED`·`IS`·`DISTINCT`와 하위 질의
   머리)는 strict 모드에서도 대소문자를 가리지 않는다. 규칙이 관계를 빼기만 하기 때문이다.
+
+그 밖의 자리는 다음과 같이 읽는다.
+
+- 이름의 일부가 비었으면(`orders_{}`, `sales.{}`, `"orders_{}"`, 붙어 있는 `?`) 앞부분을 테이블로 확정하지 않고 dynamic
+  사실로 낸다. 인용 식별자에 실제로 `{…}`나 `?`가 든 이름도 플레이스홀더와 구별하지 못해 dynamic이다.
+- 공유 벡터가 아직 정하지 않은 관계 자리는 이름을 내지 않고 dynamic 사실로 센다: `DELETE … USING t`·`MERGE … USING t`,
+  괄호 조인의 첫 이름(`FROM (a JOIN b …)`의 `a`), 조인 조건 뒤 쉼표의 테이블, `STRAIGHT_JOIN t`, `COPY t …`(`FROM STDIN`의
+  `STDIN`은 테이블이 아니다). 하위 질의와 CTE 이름은 잃는 이름이 없어 세지 않는다.
+- PostgreSQL 달러 인용 문자열(`$$ … $$`, `$tag$ … $tag$`)은 문자열이라 읽지 않는다. `AS`·`DO`·`LANGUAGE x` 뒤의 함수·블록
+  본문은 코드라 계속 읽는다.
 
 ## 한계 접두사
 

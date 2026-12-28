@@ -201,6 +201,10 @@ class SqlAlchemyQueries:
             )
         if target is not None:
             self._emit_model(target, node)
+        else:
+            self.extraction.add_dynamic(
+                expression_text(node), location, symbol, "{count} relationship targets could not be resolved"
+            )
 
     def _call(self, node: ast.Call) -> None:
         """엔터티 자리·`filter_by`·생성자·SQL 텍스트·외래 키 호출을 사실로 낸다.
