@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-30
+
 ### Fixed
 
 - schema(SQL): 플레이스홀더가 붙은 이름(`f"… FROM orders_{year}"`, `sales.{table}`, `"orders_{year}"`)의 앞부분을 정적 테이블로
