@@ -20,9 +20,18 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 
-from pythograph.routes.class_body import statement_irregular_names
 from pythograph.routes.class_writes import changed_outside_body
-from pythograph.routes.classes import ClassInfo, analyze_class, attribute_literal
+from pythograph.routes.classes import ClassInfo, analyze_class, attribute_literal, body_facts
+from pythograph.routes.django.dispatch import (
+    ALWAYS,
+    NEVER,
+    UNKNOWN_REACH,
+    ClassScope,
+    DispatchFacts,
+    Place,
+    Restriction,
+    dispatch_reach,
+)
 from pythograph.source.evaluate import Evaluator
 from pythograph.source.symbols import (
     ExternalSymbol,
@@ -52,8 +61,35 @@ _RESTRICTING_DECORATORS: dict[str, tuple[str, ...] | None] = {
 #: 함수 장식자를 메서드에 다는 Django 장식자다.
 _METHOD_DECORATOR = "django.utils.decorators.method_decorator"
 
-#: 장식자 별칭을 따라가는 최대 단계다(서로를 가리키는 대입에서 멈춘다).
-_MAX_ALIAS_DEPTH = 8
+#: 함수 정의 노드다.
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+#: 접은 장식자 항목의 키다: (식 id, 평가하는 자리).
+_WrappedKey = tuple[int, Place]
+
+
+@dataclass(frozen=True)
+class _Wrapped:
+    """`method_decorator`가 감싸는 장식자 목록의 항목.
+
+    Attributes:
+        place: 항목(목록이면 그 원소)을 평가하는 자리.
+        node: 목록 리터럴이나 장식자 식.
+        elements: 목록이면 원소 식, 장식자 하나면 None.
+    """
+
+    place: Place
+    node: ast.expr
+    elements: tuple[ast.expr, ...] | None
+
+    @property
+    def key(self) -> _WrappedKey:
+        """접은 결과를 기억할 키다.
+
+        Returns:
+            키.
+        """
+        return id(self.node), self.place
 
 
 @dataclass(frozen=True)
@@ -96,8 +132,16 @@ class ViewResolver:
         """
         self.symbols = symbols
         self.evaluator = evaluator
-        # 모듈 변수 (경로, 이름) → 값에 동사 제한 장식자가 있는지다. 같은 별칭을 단 뷰마다 값을 다시 훑지 않는다.
-        self._restricting_values: dict[tuple[str, str], bool] = {}
+        # 모듈 변수 (경로, 이름) → 별칭을 끝까지 벗긴 값 식이다.
+        self._aliases: dict[tuple[str, str], tuple[Place, ast.expr]] = {}
+        # (값 식 id, 자리) → 그 안에 동사 제한 장식자가 있는지다. 같은 별칭을 단 뷰마다 값을 다시 훑지 않는다.
+        self._hidden: dict[tuple[int, Place], bool] = {}
+        # `method_decorator` 인자의 목록·장식자 → 접은 제한이다.
+        self._folded: dict[_WrappedKey, Restriction] = {}
+        # 클래스 정의 id → `dispatch`에 더하는 것이다.
+        self._dispatches: dict[int, DispatchFacts] = {}
+        # 위 표의 키로 쓴 id가 다른 노드에 다시 쓰이지 않게 붙잡아 두는 노드다.
+        self._kept: list[ast.expr] = []
 
     def resolve(self, path: str, expr: ast.expr) -> ViewResolution:
         """URLconf의 뷰 인자를 푼다.
@@ -109,132 +153,183 @@ class ViewResolver:
         Returns:
             해석 결과. 풀지 못하면 `ANY` 하나와 uncertain.
         """
+        return _head_as_get(self._view(path, expr))
+
+    def _view(self, path: str, expr: ast.expr) -> ViewResolution:
+        """`resolve`의 본체다. 바깥 제한이 GET만 뺄 수 있어 HEAD를 GET으로 줄이지 않은 결과를 돌려준다.
+
+        Args:
+            path: 모듈 경로.
+            expr: 뷰 식.
+
+        Returns:
+            HEAD를 남긴 해석 결과.
+        """
         if isinstance(expr, ast.Call):
             return self._call_view(path, expr)
         symbol = self.symbols.resolve_expr(path, expr)
         if isinstance(symbol, ProjectSymbol) and isinstance(symbol.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            return self.function_view(symbol)
+            return self._function_view(symbol)
         return _unknown(_describe(symbol))
 
-    def function_view(self, symbol: ProjectSymbol, restriction: tuple[str, ...] | None = None) -> ViewResolution:
+    def _function_view(self, symbol: ProjectSymbol) -> ViewResolution:
         """함수 뷰의 method를 장식자로 정한다.
 
         Args:
             symbol: 함수 정의.
-            restriction: 호출 감싸기(`require_POST(view)`)로 이미 좁힌 동사.
 
         Returns:
-            해석 결과.
+            HEAD를 남긴 해석 결과.
         """
         node = symbol.node
         assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        allowed = restriction
-        uncertain = False
+        restriction = Restriction()
         for decorator in node.decorator_list:
-            methods = self._decorator_methods(symbol.path, decorator)
-            if isinstance(methods, tuple):
-                allowed = methods if allowed is None else tuple(item for item in allowed if item in methods)
-            elif methods is not None:
-                uncertain = True
-        return ViewResolution(_function_handlers(symbol, allowed), uncertain)
+            restriction = restriction.and_(self._decorator(Place(symbol.path), decorator))
+        return ViewResolution(_function_handlers(symbol, restriction.allowed), restriction.uncertain)
 
-    def _decorator_methods(self, path: str, decorator: ast.expr) -> tuple[str, ...] | None | object:
+    def _decorator(self, place: Place, decorator: ast.expr) -> Restriction:
         """장식자 하나가 좁히는 동사를 구한다.
 
         Args:
-            path: 모듈 경로.
+            place: 장식자 식을 평가하는 자리.
             decorator: 장식자 식.
 
         Returns:
-            동사 튜플, 좁히지 않으면 None, 좁히지만 인자를 읽지 못하면 `...`.
+            제한. 좁히지만 인자를 읽지 못하거나 클래스 본문이 값을 모르게 묶은 이름이면 uncertain.
         """
-        value_path, value = self._unaliased(path, decorator)
-        methods = self._direct_methods(value_path, value)
-        if methods is None and self._hides_restriction(path, decorator):
-            return ...
-        return methods
+        found = self._direct(*self._unaliased(place, decorator))
+        if found.narrows() or not self._hides_restriction(place, decorator):
+            return found
+        return Restriction(uncertain=True)
 
-    def _unaliased(self, path: str, expr: ast.expr) -> tuple[str, ast.expr]:
-        """모듈 변수 이름을 정적 값 하나로 증명된 대입의 값 식으로 바꾼다(`only = require_POST`).
+    def _unaliased(self, place: Place, expr: ast.expr) -> tuple[Place, ast.expr]:
+        """변수 이름을 정적 값 하나로 증명된 대입의 값 식으로 바꾼다(`only = require_POST`).
+
+        클래스 본문에서 평가하는 식은 본문이 앞서 묶은 이름을 먼저 읽는다. 끝까지 따라간 모듈 변수는 그 답을 기억해
+        긴 별칭 사슬을 뷰마다 다시 걷지 않는다.
 
         Args:
-            path: 식이 있는 모듈 경로.
+            place: 식을 평가하는 자리.
             expr: 식.
 
         Returns:
-            (값 식의 모듈 경로, 값 식). 변수가 아니거나 증명되지 않으면 받은 그대로.
+            (값 식의 자리, 값 식). 변수가 아니거나 증명되지 않으면 받은 그대로.
         """
-        for _ in range(_MAX_ALIAS_DEPTH):
-            if not isinstance(expr, (ast.Name, ast.Attribute)):
-                break
-            symbol = self.symbols.resolve_expr(path, expr)
+        followed: dict[tuple[str, str], None] = {}
+        while isinstance(expr, (ast.Name, ast.Attribute)):
+            local = place.local(expr)
+            if local is not None:
+                if not isinstance(expr, ast.Name) or local.value is None:
+                    break
+                place, expr = Place(place.path, place.scope, local.position), local.value
+                continue
+            symbol = self.symbols.resolve_expr(place.path, expr)
             if not isinstance(symbol, ValueSymbol) or not self.symbols.proven(symbol):
                 break
-            path, expr = symbol.path, symbol.node
-        return path, expr
+            key = (symbol.path, symbol.name)
+            if key in self._aliases:
+                place, expr = self._aliases[key]
+                break
+            if key in followed:
+                break  # 서로를 가리키는 대입이다.
+            followed[key] = None
+            place, expr = Place(symbol.path), symbol.node
+        for key in followed:
+            self._aliases[key] = (place, expr)
+        return place, expr
 
-    def _external_name(self, path: str, expr: ast.expr) -> str | None:
+    def _external_name(self, place: Place, expr: ast.expr) -> str | None:
         """식이 (별칭을 거쳐) 가리키는 외부 점 경로를 구한다.
 
         Args:
-            path: 모듈 경로.
+            place: 식을 평가하는 자리.
             expr: 식.
 
         Returns:
             점 경로, 외부 이름이 아니면 None.
         """
-        resolved = self.symbols.resolve_expr(*self._unaliased(path, expr))
+        place, expr = self._unaliased(place, expr)
+        if place.local(expr) is not None:
+            return None
+        resolved = self.symbols.resolve_expr(place.path, expr)
         return resolved.dotted if isinstance(resolved, ExternalSymbol) else None
 
-    def _hides_restriction(self, path: str, decorator: ast.expr) -> bool:
-        """좁히지 않는다고 읽은 장식자가 모듈 변수이고 그 값 안에 동사 제한 장식자가 있는지 본다.
+    def _hides_restriction(self, place: Place, decorator: ast.expr) -> bool:
+        """좁히지 않는다고 읽은 장식자가 변수이고 그 값 안에 동사 제한 장식자가 있을 수 있는지 본다.
 
         두 번 묶인 이름이나 `compose(require_POST, …)`처럼 풀지 못한 값을 투명하다고 보면 405인 동사가 사실이 된다.
+        클래스 본문이 값을 모르게 묶은 이름은 같은 이름의 모듈 변수로 대신하지 않고 숨긴다고 본다.
 
         Args:
-            path: 모듈 경로.
+            place: 식을 평가하는 자리.
             decorator: 장식자 식.
 
         Returns:
-            있으면 True.
+            있을 수 있으면 True.
         """
         target = decorator.func if isinstance(decorator, ast.Call) else decorator
-        symbol = self.symbols.resolve_expr(path, target)
-        if not isinstance(symbol, ValueSymbol):
+        value_place, value = self._unaliased(place, target)
+        local = value_place.local(value)
+        if local is not None:
+            # 본문이 정의한 함수·클래스는 모듈의 프로젝트 함수처럼 투명하게 본다.
+            return local.definition is None or not isinstance(value, ast.Name)
+        symbol = self.symbols.resolve_expr(value_place.path, value)
+        if isinstance(symbol, ValueSymbol):
+            value_place, value = Place(symbol.path), symbol.node
+        elif value is target:
             return False
-        key = (symbol.path, symbol.name)
-        if key not in self._restricting_values:
-            self._restricting_values[key] = any(
+        key = (id(value), value_place)
+        if key not in self._hidden:
+            self._hidden[key] = any(
                 isinstance(item, (ast.Name, ast.Attribute))
-                and self._external_name(symbol.path, item) in _RESTRICTING_DECORATORS
-                for item in ast.walk(symbol.node)
+                and self._external_name(value_place, item) in _RESTRICTING_DECORATORS
+                for item in ast.walk(value)
             )
-        return self._restricting_values[key]
+            self._kept.append(value)
+        return self._hidden[key]
 
-    def _direct_methods(self, path: str, decorator: ast.expr) -> tuple[str, ...] | None | object:
+    def _direct(self, place: Place, decorator: ast.expr) -> Restriction:
         """별칭을 벗긴 장식자 식이 좁히는 동사를 구한다.
 
         Args:
-            path: 모듈 경로.
+            place: 식을 평가하는 자리.
             decorator: 장식자 식.
 
         Returns:
-            `_decorator_methods`와 같다.
+            제한.
         """
         call = decorator if isinstance(decorator, ast.Call) else None
-        dotted = self._external_name(path, call.func if call else decorator)
+        dotted = self._external_name(place, call.func if call else decorator)
         if dotted not in _RESTRICTING_DECORATORS:
-            return None
+            return Restriction()
         fixed = _RESTRICTING_DECORATORS[dotted]
         if fixed is not None:
-            return fixed if call is None else ...
+            return Restriction(fixed) if call is None else Restriction(uncertain=True)
         if call is None:
-            return ...
+            return Restriction(uncertain=True)
         if dotted == "rest_framework.decorators.api_view" and not call.args and not call.keywords:
-            return ("GET",)
+            return Restriction(("GET",))
         argument = call.args[0] if call.args else (call.keywords[0].value if call.keywords else None)
-        methods = self.evaluator.string_list(path, argument)
-        return ... if methods is None else tuple(method.upper() for method in methods)
+        methods = self._methods_argument(place, argument) if argument is not None else None
+        if methods is None:
+            return Restriction(uncertain=True)
+        return Restriction(tuple(dict.fromkeys(method.upper() for method in methods)))
+
+    def _methods_argument(self, place: Place, argument: ast.expr) -> list[str] | None:
+        """`require_http_methods(…)`의 동사 목록 인자를 읽는다.
+
+        Args:
+            place: 식을 평가하는 자리.
+            argument: 인자 식.
+
+        Returns:
+            동사 목록, 읽지 못하거나 클래스 본문의 이름을 품은 식이면 None.
+        """
+        place, argument = self._unaliased(place, argument)
+        if any(isinstance(item, ast.Name) and place.local(item) is not None for item in ast.walk(argument)):
+            return None
+        return self.evaluator.string_list(place.path, argument)
 
     def _call_view(self, path: str, call: ast.Call) -> ViewResolution:
         """호출 식 뷰(`X.as_view()`, `csrf_exempt(view)`)를 푼다.
@@ -244,18 +339,16 @@ class ViewResolver:
             call: 호출 식.
 
         Returns:
-            해석 결과.
+            HEAD를 남긴 해석 결과.
         """
         if isinstance(call.func, ast.Attribute) and call.func.attr == "as_view":
             owner = self.symbols.resolve_expr(path, call.func.value)
-            return self.class_view(owner, path, call)
+            return self._class_view(owner, path, call)
         if len(call.args) == 1 and not call.keywords:
-            inner = self.resolve(path, call.args[0])
-            restriction = self._decorator_methods(path, call.func)
-            return _restrict(inner, restriction)
+            return _restrict(self._view(path, call.args[0]), self._decorator(Place(path), call.func))
         return _unknown("an unrecognized call")
 
-    def class_view(self, owner: Symbol | None, path: str, call: ast.Call) -> ViewResolution:
+    def _class_view(self, owner: Symbol | None, path: str, call: ast.Call) -> ViewResolution:
         """클래스 뷰(`X.as_view(...)`)의 method와 핸들러를 정한다.
 
         Args:
@@ -264,7 +357,7 @@ class ViewResolver:
             call: `as_view` 호출.
 
         Returns:
-            해석 결과.
+            HEAD를 남긴 해석 결과.
         """
         info = analyze_class(self.symbols, owner)
         if info is None:
@@ -274,17 +367,12 @@ class ViewResolver:
         names = self._method_names(info, path, call)
         if names is None:
             return _unknown(_NAMES_UNKNOWN)
-        allowed, uncertain = self._dispatch_methods(info)
-        uncertain = uncertain or info.unknown_bases or _binds_in_block(info, names)
+        restriction = self._dispatch_restriction(info)
+        uncertain = restriction.uncertain or info.unknown_bases or _binds_in_block(info, names)
         if not _bound_members(info, names):
-            return _restrict(_unknown("the class defines no handler"), allowed)
-        bound = _bound_members(info, _allowed_names(names, allowed))
-        resolved = tuple(
-            _class_handler(info, member, verb.upper())
-            for verb, member in bound
-            if not (verb == "head" and any(other == "get" for other, _ in bound))
-        )
-        return ViewResolution(resolved, uncertain)
+            return _restrict(_unknown("the class defines no handler"), restriction)
+        bound = _bound_members(info, _allowed_names(names, restriction.allowed))
+        return ViewResolution(tuple(_class_handler(info, member, verb.upper()) for verb, member in bound), uncertain)
 
     def viewset_view(
         self, info: ClassInfo, mapping: tuple[tuple[str, str], ...], names: list[str] | None
@@ -299,89 +387,201 @@ class ViewResolver:
         Returns:
             해석 결과.
         """
-        allowed, uncertain = self._dispatch_methods(info)
+        return _head_as_get(self._viewset(info, mapping, names))
+
+    def _viewset(
+        self, info: ClassInfo, mapping: tuple[tuple[str, str], ...], names: list[str] | None
+    ) -> ViewResolution:
+        """`viewset_view`의 본체다.
+
+        Args:
+            info: viewset 분석 결과.
+            mapping: (소문자 동사, action 이름) 목록.
+            names: 허용 동사(소문자), 모르면 None.
+
+        Returns:
+            HEAD를 남긴 해석 결과.
+        """
+        restriction = self._dispatch_restriction(info)
         if names is None:
-            return _restrict(viewset_resolution(info, mapping, None), allowed)
+            return _restrict(viewset_resolution(info, mapping, None), restriction)
         mapped = {method for method, _ in mapping}
         hidden = _binds_in_block(info, [name for name in names if name not in mapped])
-        resolution = viewset_resolution(info, mapping, _allowed_names(names, allowed))
-        return ViewResolution(resolution.handlers, resolution.uncertain or uncertain or hidden)
+        resolution = viewset_resolution(info, mapping, _allowed_names(names, restriction.allowed))
+        return ViewResolution(resolution.handlers, resolution.uncertain or restriction.uncertain or hidden)
 
-    def _dispatch_methods(self, info: ClassInfo) -> tuple[tuple[str, ...] | None, bool]:
+    def _dispatch_restriction(self, info: ClassInfo) -> Restriction:
         """클래스 뷰의 `dispatch`에 단 장식자가 좁히는 동사를 구한다.
 
         `@method_decorator(X, name="dispatch")`는 그 클래스가 보는 `dispatch`를 감싼 새 속성을 만들고, 하위 클래스는 그
         속성을 물려받는다. 그래서 사슬 앞에서부터 클래스 장식자와 본문 `dispatch`의 장식자를 모은다. 본문 `dispatch`가
-        `super()`를 부르지 않으면 뒤 클래스의 `dispatch`에 닿지 않으므로 멈춘다.
+        부모의 `dispatch`를 부르지 않으면 멈추고, 일부 요청만 부모로 보낼 수 있으면 부모의 제한으로 동사를 빼지 않고
+        불확실로 둔다.
 
         Args:
             info: 클래스 분석 결과.
 
         Returns:
-            (허용 동사, 좁히지 않으면 None / 좁히지만 읽지 못한 장식자가 있는지).
+            제한.
         """
-        found: list[object] = []
+        total = Restriction()
+        certain = True
         for entry in info.chain:
             if not isinstance(entry, ProjectSymbol) or not isinstance(entry.node, ast.ClassDef):
                 continue
-            for decorator in entry.node.decorator_list:
-                found.extend(self._method_decorator(entry.path, decorator, on_class=True))
-            own = [
-                statement
-                for statement in entry.node.body
-                if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name == "dispatch"
-            ]
-            for decorator in own[-1].decorator_list if own else ():
-                found.extend(self._method_decorator(entry.path, decorator, on_class=False))
-            if own and not any(isinstance(item, ast.Name) and item.id == "super" for item in ast.walk(own[-1])):
+            facts = self._dispatch_facts(entry, entry.node)
+            if certain:
+                total = total.and_(facts.restriction)
+            elif facts.restriction.narrows():
+                return Restriction(total.allowed, True)
+            if facts.reach == NEVER:
                 break
-        allowed: tuple[str, ...] | None = None
-        for methods in found:
-            if isinstance(methods, tuple):
-                allowed = methods if allowed is None else tuple(item for item in allowed if item in methods)
-        return allowed, any(methods is ... for methods in found)
+            certain = certain and facts.reach == ALWAYS
+        return total
 
-    def _method_decorator(self, path: str, decorator: ast.expr, on_class: bool) -> list[object]:
+    def _dispatch_facts(self, owner: ProjectSymbol, node: ast.ClassDef) -> DispatchFacts:
+        """클래스 하나가 `dispatch`에 더하는 제한과 부모에 이르는 정도를 구한다(클래스마다 기억한다).
+
+        Args:
+            owner: 클래스.
+            node: 클래스 정의.
+
+        Returns:
+            제한과 도달 정도.
+        """
+        remembered = self._dispatches.get(id(node))
+        if remembered is None:
+            restriction, reach = self._own_dispatch(owner, node)
+            for decorator in node.decorator_list:
+                # 클래스 장식자는 클래스를 만든 뒤 바깥 범위에서 평가한다.
+                restriction = self._method_decorator(Place(owner.path), decorator, on_class=True).and_(restriction)
+            remembered = self._dispatches[id(node)] = DispatchFacts(restriction, reach, node)
+        return remembered
+
+    def _own_dispatch(self, owner: ProjectSymbol, node: ast.ClassDef) -> tuple[Restriction, str]:
+        """클래스 본문이 묶은 `dispatch`의 제한과 부모에 이르는 정도를 구한다.
+
+        Args:
+            owner: 클래스.
+            node: 클래스 정의.
+
+        Returns:
+            (장식자가 좁히는 동사, 도달 정도). 본문이 `dispatch`를 묶지 않으면 (제한 없음, `ALWAYS`)다.
+        """
+        scope = ClassScope(node)
+        binding = scope.read("dispatch", len(node.body))
+        if binding is None:
+            return Restriction(), ALWAYS
+        own = [item for item in node.body if isinstance(item, _FUNCTIONS) and item.name == "dispatch"]
+        restriction = Restriction()
+        for decorator in own[-1].decorator_list if own else ():
+            place = Place(owner.path, scope, node.body.index(own[-1]))
+            restriction = restriction.and_(self._method_decorator(place, decorator, on_class=False))
+        if not isinstance(binding.definition, _FUNCTIONS):
+            # 정의 뒤에 다시 묶었거나 블록 안에서 묶었다: 어느 `dispatch`가 남는지 모른다.
+            return Restriction(uncertain=restriction.narrows()), UNKNOWN_REACH
+        reach = dispatch_reach(
+            binding.definition,
+            node.name,
+            lambda expr: isinstance(self.symbols.resolve_expr(owner.path, expr), ExternalSymbol),
+        )
+        return restriction, reach
+
+    def _method_decorator(self, place: Place, decorator: ast.expr, on_class: bool) -> Restriction:
         """`method_decorator(X, …)` 하나가 `dispatch`에서 좁히는 동사를 구한다.
 
         Args:
-            path: 모듈 경로.
+            place: 장식자 식을 평가하는 자리.
             decorator: 장식자 식.
             on_class: 클래스 장식자인지(그러면 `name`이 `dispatch`일 때만 본다).
 
         Returns:
-            감싼 장식자마다의 `_decorator_methods` 결과(None은 뺀다).
+            감싼 장식자들의 제한.
         """
-        path, call = self._unaliased(path, decorator)
-        if not isinstance(call, ast.Call) or self._external_name(path, call.func) != _METHOD_DECORATOR:
-            return []
+        place, call = self._unaliased(place, decorator)
+        target_place, target = self._unaliased(place, call.func if isinstance(call, ast.Call) else call)
+        if not isinstance(call, ast.Call) or self._external_name(target_place, target) != _METHOD_DECORATOR:
+            # 클래스 본문이 값을 모르게 묶은 이름은 무엇을 감싸는지 모른다. 그 밖의 장식자는 투명하다.
+            local = target_place.local(target)
+            return Restriction(uncertain=local is not None and local.definition is None)
         options = {keyword.arg: keyword.value for keyword in call.keywords}
         wrapped = call.args[0] if call.args else options.get("decorator")
         if wrapped is None:
-            return []
-        found = [methods for methods in self._wrapped_methods(path, wrapped, 0) if methods is not None]
-        if not on_class:
+            return Restriction()
+        found = self._wrapped(place, wrapped)
+        if not on_class or not found.narrows():
             return found
-        name = self.evaluator.string(path, call.args[1] if len(call.args) > 1 else options.get("name"))
+        name = self.evaluator.string(place.path, call.args[1] if len(call.args) > 1 else options.get("name"))
         if name is None:
-            return [... for _ in found]
-        return found if name == "dispatch" else []
+            return Restriction(uncertain=True)
+        return found if name == "dispatch" else Restriction()
 
-    def _wrapped_methods(self, path: str, expr: ast.expr, depth: int) -> list[object]:
+    def _wrapped(self, place: Place, expr: ast.expr) -> Restriction:
         """`method_decorator`의 첫 인자(장식자 하나나 그 목록)가 좁히는 동사를 구한다.
 
+        목록은 항목을 펼치지 않고 접은 제한 하나로 바꿔 기억한다. 같은 목록을 여러 목록이나 여러 뷰가 거듭 참조해도
+        목록마다 한 번만 접으므로 소스에 적힌 항목 수에 비례해 끝난다. 재귀 대신 스택을 쓰므로 중첩 깊이에도 상한이
+        없다.
+
         Args:
-            path: 모듈 경로.
+            place: 인자 식을 평가하는 자리.
             expr: 인자 식.
-            depth: 목록을 푼 깊이.
 
         Returns:
-            장식자마다의 `_decorator_methods` 결과.
+            합친 제한. 서로를 담은 목록이면 uncertain.
         """
-        value_path, value = self._unaliased(path, expr.value if isinstance(expr, ast.Starred) else expr)
-        if isinstance(value, (ast.List, ast.Tuple)) and depth < _MAX_ALIAS_DEPTH:
-            return [found for item in value.elts for found in self._wrapped_methods(value_path, item, depth + 1)]
-        return [self._decorator_methods(path, expr)]
+        root = self._wrapped_item(place, expr)
+        pending = [root]
+        opened: set[_WrappedKey] = set()
+        while pending:
+            item = pending[-1]
+            if item.key in self._folded:
+                pending.pop()
+                continue
+            children = [self._wrapped_item(item.place, child) for child in item.elements or ()]
+            waiting = [child for child in children if child.key not in self._folded]
+            if waiting and item.key not in opened:
+                opened.add(item.key)
+                pending.extend(waiting)
+                continue
+            self._folded[item.key] = self._fold(item, children)
+            self._kept.append(item.node)
+            pending.pop()
+        return self._folded[root.key]
+
+    def _wrapped_item(self, place: Place, expr: ast.expr) -> _Wrapped:
+        """장식자 목록의 항목 하나를 별칭을 벗긴 목록이나 장식자 하나로 읽는다.
+
+        Args:
+            place: 항목 식을 평가하는 자리.
+            expr: 항목 식(`*목록` 포함).
+
+        Returns:
+            항목.
+        """
+        value_place, value = self._unaliased(place, expr.value if isinstance(expr, ast.Starred) else expr)
+        if isinstance(value, (ast.List, ast.Tuple)):
+            return _Wrapped(value_place, value, tuple(value.elts))
+        return _Wrapped(place, expr, None)
+
+    def _fold(self, item: _Wrapped, children: list[_Wrapped]) -> Restriction:
+        """항목 하나의 제한을 구한다.
+
+        Args:
+            item: 항목.
+            children: 목록이면 그 안의 항목(제한을 이미 구했거나 서로를 담아 구할 수 없다).
+
+        Returns:
+            제한.
+        """
+        if item.elements is None:
+            if isinstance(item.node, ast.Starred):
+                return Restriction(uncertain=True)  # 무엇이 들었는지 모르는 목록을 풀어 넣었다.
+            return self._decorator(item.place, item.node)
+        total = Restriction()
+        for key in dict.fromkeys(child.key for child in children):
+            total = total.and_(self._folded.get(key, Restriction(uncertain=True)))
+        return total
 
     def _method_names(self, info: ClassInfo, path: str, call: ast.Call) -> list[str] | None:
         """`http_method_names`를 정한다. `as_view(http_method_names=…)`가 클래스 속성보다 앞선다.
@@ -426,7 +626,7 @@ class ViewResolver:
             if method is None or action is None:
                 return _unknown("the viewset action mapping is not literal")
             mapping.append((method.lower(), action))
-        return self.viewset_view(info, tuple(mapping), self._method_names(info, path, call))
+        return self._viewset(info, tuple(mapping), self._method_names(info, path, call))
 
 
 def _allowed_names(names: list[str], allowed: tuple[str, ...] | None) -> list[str]:
@@ -457,11 +657,9 @@ def _binds_in_block(info: ClassInfo, names: list[str]) -> bool:
     """
     missing = {name for name in names if name not in info.names}
     return any(
-        not missing.isdisjoint(statement_irregular_names(statement))
+        not missing.isdisjoint(body_facts(entry.node).irregular)
         for entry in info.chain
         if isinstance(entry, ProjectSymbol) and isinstance(entry.node, ast.ClassDef)
-        for statement in entry.node.body
-        if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Delete))
     )
 
 
@@ -527,10 +725,7 @@ def defines_method(info: ClassInfo, name: str) -> bool:
     return any(
         isinstance(entry, ProjectSymbol)
         and isinstance(entry.node, ast.ClassDef)
-        and any(
-            isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name == name
-            for statement in entry.node.body
-        )
+        and name in body_facts(entry.node).functions
         for entry in info.chain
     )
 
@@ -550,7 +745,8 @@ def viewset_resolution(
     없어도 `dispatch`가 부른다. 연결이 덮지 않은 허용 동사도 클래스가 그 이름의 메서드를 갖고 있으면 `dispatch`의
     `getattr(self, request.method.lower())`가 그 메서드를 부른다(`list`와 `post`만 구현한 viewset을
     `as_view({"get": "list"})`로 연결해도 POST는 200이다). `as_view`는 `View.setup`을 부르지 않으므로 `get` 메서드가
-    HEAD를 대신 받지는 않는다. 그 다음 허용 동사로 거르고, 남은 것에 GET이 있을 때만 HEAD를 줄인다(`head-as-get`).
+    HEAD를 대신 받지는 않는다. 그 다음 허용 동사로 거르고, 남은 것에 GET이 있을 때만 부르는 쪽이 HEAD를 줄인다
+    (`_head_as_get`).
     GET이 걸러졌거나 HEAD만 연결한 action은 GET으로 대신 맞출 수 없으므로 HEAD를 남긴다. 사전의 키 순서와 무관하다.
 
     Args:
@@ -572,11 +768,7 @@ def viewset_resolution(
         if verb != "options" and verb in info.names:
             bound.setdefault(verb, verb)
     kept = {method: action for method, action in bound.items() if method in allowed}
-    handlers = tuple(
-        _class_handler(info, action, method.upper())
-        for method, action in kept.items()
-        if not (method == "head" and "get" in kept)
-    )
+    handlers = tuple(_class_handler(info, action, method.upper()) for method, action in kept.items())
     return ViewResolution(handlers, info.unknown_bases)
 
 
@@ -599,7 +791,7 @@ def _class_handler(info: ClassInfo, member: str, method: str) -> Handler:
 
 
 def _function_handlers(symbol: ProjectSymbol, allowed: tuple[str, ...] | None) -> tuple[Handler, ...]:
-    """함수 뷰의 핸들러 목록을 만든다. HEAD는 GET이 있으면 뺀다.
+    """함수 뷰의 핸들러 목록을 만든다(HEAD를 남긴다).
 
     Args:
         symbol: 함수 정의.
@@ -610,7 +802,7 @@ def _function_handlers(symbol: ProjectSymbol, allowed: tuple[str, ...] | None) -
     """
     if allowed is None:
         return (Handler("ANY", symbol.id, symbol.id),)
-    return tuple(Handler(method, symbol.id, symbol.id) for method in emitted_methods(allowed))
+    return tuple(Handler(method, symbol.id, symbol.id) for method in allowed)
 
 
 def emitted_methods(methods: tuple[str, ...] | list[str]) -> list[str]:
@@ -631,29 +823,43 @@ def emitted_methods(methods: tuple[str, ...] | list[str]) -> list[str]:
     return unique
 
 
-def _restrict(inner: ViewResolution, restriction: object) -> ViewResolution:
+def _head_as_get(resolution: ViewResolution) -> ViewResolution:
+    """GET을 받는 뷰에서 HEAD를 뺀다. 모든 제한을 적용한 뒤에 부른다.
+
+    먼저 줄이면 HEAD만 허용하는 바깥 제한(`require_http_methods(["HEAD"])(V.as_view())`)이 남은 GET까지 걸러 유효한
+    경로가 사라진다.
+
+    Args:
+        resolution: HEAD를 남긴 해석 결과.
+
+    Returns:
+        낼 해석 결과.
+    """
+    if not any(handler.method == "GET" for handler in resolution.handlers):
+        return resolution
+    return ViewResolution(tuple(item for item in resolution.handlers if item.method != "HEAD"), resolution.uncertain)
+
+
+def _restrict(inner: ViewResolution, restriction: Restriction) -> ViewResolution:
     """호출로 감싼 뷰에 감싸기 함수의 동사 제한을 적용한다.
 
     Args:
         inner: 감싼 뷰의 해석 결과.
-        restriction: 감싸기 함수가 좁히는 동사, None, 또는 `...`(읽지 못함).
+        restriction: 감싸기 함수의 제한.
 
     Returns:
-        제한을 적용한 결과.
+        제한을 적용한 결과(HEAD를 남긴다).
     """
-    if restriction is None:
-        return inner
-    if not isinstance(restriction, tuple):
-        return ViewResolution(inner.handlers, True)
-    handlers: list[Handler] = []
-    for handler in inner.handlers:
-        if handler.method == "ANY":
-            handlers.extend(
-                Handler(method, handler.usr, handler.qualified_name) for method in emitted_methods(restriction)
-            )
-        elif handler.method in restriction:
-            handlers.append(handler)
-    return ViewResolution(tuple(handlers), inner.uncertain)
+    allowed = restriction.allowed
+    handlers = inner.handlers
+    if allowed is not None:
+        handlers = tuple(
+            Handler(method, handler.usr, handler.qualified_name) if handler.method == "ANY" else handler
+            for handler in inner.handlers
+            for method in (allowed if handler.method == "ANY" else (handler.method,))
+            if method in allowed
+        )
+    return ViewResolution(handlers, inner.uncertain or restriction.uncertain)
 
 
 def _unknown(reason: str) -> ViewResolution:

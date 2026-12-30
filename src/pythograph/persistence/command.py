@@ -42,6 +42,10 @@ _DB_PACKAGES = frozenset(
     }
 )  # fmt: skip
 
+#: 한 방언만 쓰는 DB 패키지다. 달러 인용 문자열이 있는지를 이것으로 정한다.
+_SQLITE_PACKAGES = frozenset({"sqlite3", "aiosqlite"})
+_POSTGRES_PACKAGES = frozenset({"psycopg", "psycopg2", "asyncpg"})
+
 #: SQL 텍스트를 받는 DB-API 메서드다.
 _EXECUTE_METHODS = frozenset({"execute", "executemany", "executescript"})
 
@@ -158,11 +162,11 @@ def _scan_module(
     if index is None:
         return
     scopes = ModuleScopes(index)
-    sql = SqlText(extraction, scopes, Evaluator(symbols))
+    packages = _imported_packages(scopes.nodes)
+    sql = SqlText(extraction, scopes, Evaluator(symbols), _dollar_strings(packages))
     DjangoDeclarations(django, scopes, extraction).run()
     DjangoQueries(django, symbols, scopes, extraction, sql).run()
     SqlAlchemyQueries(sqlalchemy, scopes, extraction, sql).run()
-    packages = _imported_packages(scopes.nodes)
     if packages & _DB_PACKAGES:
         for node in scopes.nodes:
             if (
@@ -177,6 +181,21 @@ def _scan_module(
         extraction.add_gap("unsupported-db-packages:", f"{{count}} files import {package}, which is not interpreted")
     for package in sorted(packages & _NON_RELATIONAL):
         extraction.add_gap("non-relational-stores:", f"{{count}} files import {package}, a non-relational store")
+
+
+def _dollar_strings(packages: set[str]) -> bool | None:
+    """모듈이 import하는 DB 패키지로 SQL 텍스트에 달러 인용 문자열이 있는지 정한다.
+
+    Args:
+        packages: import하는 최상위 패키지.
+
+    Returns:
+        SQLite 드라이버만 쓰면 False(`$p$`는 바인딩), PostgreSQL 드라이버만 쓰면 True, 섞였거나 모르면 None.
+    """
+    used = packages & (_DB_PACKAGES | _UNSUPPORTED_PACKAGES)
+    if used and used <= _SQLITE_PACKAGES:
+        return False
+    return True if used and used <= _POSTGRES_PACKAGES else None
 
 
 def _imported_packages(nodes: Iterable[ast.AST]) -> set[str]:

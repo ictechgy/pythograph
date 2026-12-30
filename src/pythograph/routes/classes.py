@@ -78,6 +78,29 @@ AttributeBinding = tuple[str, ast.expr | None]
 _BODY_VALUES: weakref.WeakKeyDictionary[ast.ClassDef, Mapping[str, ast.expr | None]] = weakref.WeakKeyDictionary()
 
 
+@dataclass(frozen=True)
+class BodyFacts:
+    """클래스 본문을 한 번 훑어 얻는 사실. 본문을 물려받은 뷰마다 다시 훑지 않게 클래스마다 기억한다.
+
+    Attributes:
+        names: 본문이 끝났을 때 남는 맨 위 함수·대입 이름.
+        functions: 맨 위 함수 정의의 이름(뒤에 지운 것 포함).
+        decorated: 지워지지 않은, 장식자가 있는 맨 위 함수 정의와 그것이 클래스 사전에 남는지.
+        values: `class_body_values`에서 지운 이름을 뺀 것.
+        irregular: 함수 정의·`del`이 아닌 문장이 블록·풀어 쓰는 대입·import 등으로 묶는 이름.
+    """
+
+    names: frozenset[str]
+    functions: frozenset[str]
+    decorated: tuple[tuple[ast.FunctionDef | ast.AsyncFunctionDef, bool], ...]
+    values: Mapping[str, ast.expr | None]
+    irregular: frozenset[str]
+
+
+#: 클래스 정의 → `body_facts` 결과다(`_BODY_VALUES`와 같은 이유의 약한 참조).
+_BODY_FACTS: weakref.WeakKeyDictionary[ast.ClassDef, BodyFacts] = weakref.WeakKeyDictionary()
+
+
 def _entry(kind: str, *names: str) -> _FrameworkClass:
     """표 항목을 만든다.
 
@@ -739,29 +762,68 @@ def _add_project(symbols: SymbolTable, info: ClassInfo, symbol: ProjectSymbol, s
     """
     node = symbol.node
     assert isinstance(node, ast.ClassDef)
-    final = _final_functions(node)
-    deleted = _deleted_names(node)
-    for statement in node.body:
-        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if statement.name in deleted:
-                # 본문 끝에서 `del post`로 지운 메서드는 이 클래스의 사전에 없다(기반 클래스의 같은 이름만 남는다).
-                continue
-            info.names.add(statement.name)
-            # 클래스 사전에 남는 정의만 action이다: 사슬의 앞 클래스가 같은 이름을 묶었거나(일반 메서드·새 action·대입)
-            # 같은 본문의 뒤 문장이 다시 묶었으면 이 정의는 속성 조회에 보이지 않는다.
-            if statement.name not in info.bound and final.get(statement.name) is statement:
-                action = _action_info(symbols, symbol, statement)
-                if action is not None:
-                    info.actions.append(action)
-            _merge_mapping(symbols, info, symbol, statement)
-        for name, _ in _class_assignments(statement):
-            if name not in deleted:
-                info.names.add(name)
-    values = {name: value for name, value in class_body_values(node).items() if name not in deleted}
+    facts = body_facts(node)
+    info.names.update(facts.names)
+    for statement, final in facts.decorated:
+        # 클래스 사전에 남는 정의만 action이다: 사슬의 앞 클래스가 같은 이름을 묶었거나(일반 메서드·새 action·대입)
+        # 같은 본문의 뒤 문장이 다시 묶었으면 이 정의는 속성 조회에 보이지 않는다.
+        if final and statement.name not in info.bound:
+            action = _action_info(symbols, symbol, statement)
+            if action is not None:
+                info.actions.append(action)
+        _merge_mapping(symbols, info, symbol, statement)
     if NAMESPACE_WRITES not in info.attributes:
-        for name, value in values.items():
+        for name, value in facts.values.items():
             info.attributes.setdefault(name, (symbol.path, None if shadowed else value))
-    info.bound.update(values)
+    info.bound.update(facts.values)
+
+
+def body_facts(node: ast.ClassDef) -> BodyFacts:
+    """클래스 본문의 사실을 돌려준다(클래스 정의마다 한 번만 훑는다).
+
+    Args:
+        node: 클래스 정의.
+
+    Returns:
+        본문 사실.
+    """
+    remembered = _BODY_FACTS.get(node)
+    if remembered is None:
+        remembered = _BODY_FACTS[node] = _read_body(node)
+    return remembered
+
+
+def _read_body(node: ast.ClassDef) -> BodyFacts:
+    """`body_facts`의 본체다(기억하지 않고 본문을 훑는다).
+
+    Args:
+        node: 클래스 정의.
+
+    Returns:
+        본문 사실.
+    """
+    final = _final_functions(node)
+    # 본문 끝에서 `del post`로 지운 메서드는 이 클래스의 사전에 없다(기반 클래스의 같은 이름만 남는다).
+    deleted = _deleted_names(node)
+    functions = [item for item in node.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    assigned = {name for statement in node.body for name, _ in _class_assignments(statement)}
+    defined = frozenset(function.name for function in functions)
+    return BodyFacts(
+        names=(defined | assigned) - deleted,
+        functions=defined,
+        decorated=tuple(
+            (function, final.get(function.name) is function)
+            for function in functions
+            if function.decorator_list and function.name not in deleted
+        ),
+        values={name: value for name, value in class_body_values(node).items() if name not in deleted},
+        irregular=frozenset(
+            name
+            for statement in node.body
+            if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Delete))
+            for name in statement_irregular_names(statement)
+        ),
+    )
 
 
 def _deleted_names(node: ast.ClassDef) -> frozenset[str]:

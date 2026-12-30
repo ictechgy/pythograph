@@ -147,7 +147,7 @@ class SqlRelationsResult:
     unresolved: int
 
 
-def lex_sql(text: str) -> list[SqlToken]:
+def lex_sql(text: str, dollar_strings: bool = True) -> list[SqlToken]:
     """SQL 텍스트를 어휘로 나눈다.
 
     인용 식별자는 내용을 보존하고, 그 밖에는 식별자와 단일 기호 토큰만 만든다. 주석과 문자열 리터럴은
@@ -155,12 +155,13 @@ def lex_sql(text: str) -> list[SqlToken]:
 
     Args:
         text: SQL 텍스트.
+        dollar_strings: 달러 인용 문자열이 있는 방언인지. SQLite의 `$p$`는 이름이 `p$`인 바인딩이다.
 
     Returns:
         어휘 목록.
     """
     tokens: list[SqlToken] = []
-    dollar_pairs = _dollar_pairs(text)
+    dollar_pairs = _dollar_pairs(text) if dollar_strings else {}
     code_closers: set[int] = set()
     index = 0
     while index < len(text):
@@ -327,7 +328,7 @@ def looks_like_sql(text: str, strict: bool = False) -> bool:
     return False
 
 
-def sql_relations(text: str, strict: bool = False) -> SqlRelationsResult:
+def sql_relations(text: str, strict: bool = False, dollar_strings: bool | None = True) -> SqlRelationsResult:
     """SQL 텍스트에서 관계 이름을 읽는다.
 
     한정 이름(`schema.table`)은 그대로 두고, 이름 자체에 점이 있는 인용 식별자(`"a.b"`)는 한 세그먼트로
@@ -336,11 +337,53 @@ def sql_relations(text: str, strict: bool = False) -> SqlRelationsResult:
     Args:
         text: SQL 텍스트.
         strict: 관계 키워드와 동사가 대문자일 때만 발화할지.
+        dollar_strings: 달러 인용 문자열이 있는 방언인지(SQLite는 False). 모르면 None이고, 달러 인용이 바인딩 이름일
+            수도 있으면서 그렇게 읽으면 관계가 늘어날 때 미해석을 하나 더한다.
 
     Returns:
         관계 목록과 미해석 피연산자 수.
     """
-    tokens = lex_sql(text)
+    if dollar_strings is False:
+        return _scan_relations(lex_sql(text, False), strict)
+    result = _scan_relations(lex_sql(text), strict)
+    if dollar_strings or not _may_bind_dollar(text):
+        return result
+    bound = _scan_relations(lex_sql(text, False), strict)
+    known = {relation.name for relation in result.relations}
+    hidden = bound.unresolved > result.unresolved or any(item.name not in known for item in bound.relations)
+    return SqlRelationsResult(result.relations, result.unresolved + hidden)
+
+
+def _may_bind_dollar(text: str) -> bool:
+    """달러 인용의 양쪽 구분자가 모두 독립된 단어라 SQLite 바인딩(`$p$`)일 수도 있는지 본다.
+
+    문자열이면 내용이 구분자에 붙는 것이 보통이고(`$$it's$$`), 바인딩이면 양쪽이 공백·괄호·쉼표로 끊긴다.
+
+    Args:
+        text: SQL 텍스트.
+
+    Returns:
+        그런 짝이 있으면 True.
+    """
+    alone = {
+        match.start()
+        for match in _DOLLAR_DELIMITER.finditer(text)
+        if not _is_ident_part(text[match.end() : match.end() + 1] or " ")
+        and not (match.start() and _is_ident_part(text[match.start() - 1]))
+    }
+    return any(start in alone and end in alone for start, end in _dollar_pairs(text).items())
+
+
+def _scan_relations(tokens: list[SqlToken], strict: bool) -> SqlRelationsResult:
+    """어휘 목록에서 관계 이름을 읽는다.
+
+    Args:
+        tokens: 어휘 목록.
+        strict: 대문자 게이트 여부.
+
+    Returns:
+        관계 목록과 미해석 피연산자 수.
+    """
     scan = _RelationScan(tokens, strict)
     for index in range(len(tokens)):
         scan.visit_keyword(index)
@@ -940,8 +983,19 @@ class _RelationScan:
         Returns:
             이름을 확정할 수 없으면 True.
         """
-        if any(token.quoted and _QUOTED_HOLE.search(token.text) for token in self.tokens[start:after_name]):
-            return True
+        return self._hole_follows(after_name) or any(
+            token.quoted and _QUOTED_HOLE.search(token.text) is not None for token in self.tokens[start:after_name]
+        )
+
+    def _hole_follows(self, after_name: int) -> bool:
+        """읽은 이름 바로 뒤에 플레이스홀더가 붙어 이름이 어디서 끝나는지 모르는지 본다(`orders_{}`·`sales.{}`).
+
+        Args:
+            after_name: 이름 다음 위치.
+
+        Returns:
+            그렇다면 True.
+        """
         if after_name >= len(self.tokens):
             return False
         if self._is_symbol(after_name, "."):
@@ -1077,7 +1131,8 @@ class _RelationScan:
             self.unresolved += 1
             for consumed in range(index, after_name):
                 self.consumed[consumed] = True
-            return None
+            # 빈 곳이 인용 부호 안에만 있으면 이름의 끝이 분명하다. 뒤의 별칭과 쉼표 목록은 그대로 읽는다.
+            return None if self._hole_follows(after_name) else after_name
         # FROM/JOIN의 함수는 관계 신원이 아니다. INSERT의 컬럼 목록은 그대로 읽는다.
         if keyword.text.lower() in {"from", "join"} and self._is_symbol(after_name, "("):
             self.unresolved += 1

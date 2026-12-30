@@ -85,8 +85,39 @@ def class_scope_reads(node: ast.ClassDef) -> frozenset[str]:
     Returns:
         이름 집합.
     """
+    return _scope_reads(list(node.body))
+
+
+def undecorated_scope_reads(node: ast.ClassDef) -> frozenset[str]:
+    """`class_scope_reads`와 같되 본문 맨 위 정의의 장식자가 읽는 이름은 뺀다.
+
+    장식자로 넘긴 값은 장식자가 바꾸지 않는다고 본다. 그 밖의 읽기는 값을 제자리에서 바꿀 수 있다.
+
+    Args:
+        node: 클래스 정의.
+
+    Returns:
+        이름 집합.
+    """
+    parts: list[ast.AST] = []
+    for statement in node.body:
+        if isinstance(statement, _DEFINITIONS):
+            parts.extend(_outer_parts(statement)[len(statement.decorator_list) :])
+        else:
+            parts.append(statement)
+    return _scope_reads(parts)
+
+
+def _scope_reads(pending: list[ast.AST]) -> frozenset[str]:
+    """노드들이 둘러싼 범위에서 읽는 이름을 모은다(안쪽 범위의 본문 제외).
+
+    Args:
+        pending: 시작 노드(비운다).
+
+    Returns:
+        이름 집합.
+    """
     found: set[str] = set()
-    pending: list[ast.AST] = list(node.body)
     while pending:
         current = pending.pop()
         if isinstance(current, ast.Name):

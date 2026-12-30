@@ -44,6 +44,9 @@ MAX_CLASS_DEPTH = 32
 #: 값을 모르는 `__table_args__` 자리표시다(dict·tuple이 아니라 `_schema`가 스키마를 모르는 것으로 읽는다).
 _UNKNOWN_TABLE_ARGS = ast.Constant(value=...)
 
+#: 인자는 있지만 값을 모르는 관계 인자 자리표시다(이름·문자열이 아니라 대상·연결 테이블로 풀리지 않는다).
+_UNREADABLE = ast.Constant(value=...)
+
 #: Declarative 기반 클래스의 외부 점 경로다.
 _DECLARATIVE_BASES = frozenset(
     {
@@ -178,6 +181,19 @@ _Previous = dict[str, tuple[ast.Call | None, bool]]
 _Env = dict[str, "ast.expr | None"]
 
 
+@dataclass(frozen=True)
+class _Spread:
+    """`relationship(**사전)`이 넘기는 인자.
+
+    Attributes:
+        values: 인자 이름 → 값 식(값을 모르면 `_UNREADABLE`).
+        complete: 넘기는 인자를 모두 읽었는지.
+    """
+
+    values: dict[str, ast.expr]
+    complete: bool
+
+
 @dataclass
 class _ClassBody:
     """클래스 본문에서 읽은 매핑 재료."""
@@ -225,6 +241,8 @@ class SqlAlchemyCatalog:
         self.unknown_tablenames = 0
         self.unsupported: set[str] = set()
         self._bodies: dict[str, _ClassBody] = {}
+        # 모듈 변수 (경로, 이름) → `relationship(**변수)`가 넘기는 인자다.
+        self._spreads: dict[tuple[str, str], _Spread] = {}
         self._import_targets: dict[str, dict[str, list[str]]] = {}
         # 믹스인 클래스의 선형화다((클래스, 깊이) → 자기와 프로젝트 조상의 MRO 순서). 다이아몬드 상속에서 같은
         # 조상을 경로마다 다시 펴지 않게 기억한다. 깊이를 키에 넣어 깊이 상한에서 잘린 결과가 메모 없는 결과와 같다.
@@ -1375,17 +1393,91 @@ class SqlAlchemyCatalog:
         Returns:
             관계 이름, 없으면 None, 모르면 `...`.
         """
+        path, value, _ = self._relationship_keyword(path, call, env, "secondary")
+        if value is None:
+            return None
+        text = self.evaluator.string(path, value) if isinstance(value, ast.Constant) else None
+        if text is not None:
+            return RelationName(tuple(text.split(".")))
+        resolved = self.symbols.resolve_expr(path, value) if isinstance(value, (ast.Name, ast.Attribute)) else None
+        table = self.table_for_symbol(resolved)
+        return table.name if table is not None and table.name is not None else ...
+
+    def _relationship_keyword(
+        self, path: str, call: ast.Call, env: _Env, name: str
+    ) -> tuple[str, ast.expr | None, bool]:
+        """관계 호출의 키워드 인자 하나를 `**사전`까지 풀어 읽는다.
+
+        Args:
+            path: 모듈 경로.
+            call: 관계 호출.
+            env: 관계 문장을 실행할 때까지 클래스 본문이 묶은 이름.
+            name: 인자 이름.
+
+        Returns:
+            (값 식을 읽을 모듈 경로, 값 식, 인자를 모두 읽었는지). 인자가 없으면 값 식은 None이고, 풀지 못한 `**`가 그
+            인자를 가질 수 있으면 셋째 값이 False다. 값을 모르는 이름이면 값 식은 `_UNREADABLE`이다.
+        """
+        complete = True
         for keyword in call.keywords:
-            if keyword.arg != "secondary":
+            if keyword.arg == name:
+                return path, _class_scoped(keyword.value, env) or _UNREADABLE, True
+        for keyword in call.keywords:
+            if keyword.arg is not None:
                 continue
-            value = _class_scoped(keyword.value, env)
-            text = self.evaluator.string(path, value) if isinstance(value, ast.Constant) else None
-            if text is not None:
-                return RelationName(tuple(text.split(".")))
-            resolved = self.symbols.resolve_expr(path, value) if isinstance(value, (ast.Name, ast.Attribute)) else None
-            table = self.table_for_symbol(resolved)
-            return table.name if table is not None and table.name is not None else ...
-        return None
+            origin, spread = self._spread(path, keyword.value, env)
+            if name in spread.values:
+                return origin, spread.values[name], True
+            complete = complete and spread.complete
+        return path, None, complete
+
+    def _spread(self, path: str, value: ast.expr, env: _Env) -> tuple[str, _Spread]:
+        """`**` 뒤의 식을 인자로 푼다(그 자리의 사전이나 정적 값 하나로 증명된 모듈 변수).
+
+        클래스 본문이 묶은 이름은 관계 문장 전에 제자리에서 바뀔 수 있어 풀지 않는다. 모듈 변수의 사전은 여러 관계가
+        함께 쓰므로 한 번만 읽는다.
+
+        Args:
+            path: 모듈 경로.
+            value: `**` 뒤의 식.
+            env: 관계 문장을 실행할 때까지 클래스 본문이 묶은 이름.
+
+        Returns:
+            (사전을 적은 모듈 경로, 인자). 풀지 못하면 불완전한 빈 인자다.
+        """
+        if isinstance(value, ast.Dict):
+            return path, self._spread_arguments(path, value, env)
+        if isinstance(value, (ast.Name, ast.Attribute)) and _class_scoped(value, env) is value:
+            symbol = self.symbols.resolve_expr(path, value)
+            if isinstance(symbol, ValueSymbol) and isinstance(symbol.node, ast.Dict) and self.symbols.proven(symbol):
+                key = (symbol.path, symbol.name)
+                if key not in self._spreads:
+                    self._spreads[key] = self._spread_arguments(symbol.path, symbol.node, {})
+                return symbol.path, self._spreads[key]
+        return path, _Spread({}, False)
+
+    def _spread_arguments(self, path: str, node: ast.Dict, env: _Env) -> _Spread:
+        """사전 리터럴의 키를 인자 이름으로 읽는다. 같은 키는 마지막 값이다.
+
+        Args:
+            path: 사전을 적은 모듈 경로.
+            node: 사전 리터럴.
+            env: 사전 안의 식이 볼 클래스 본문 이름.
+
+        Returns:
+            인자. 풀지 못한 키나 안쪽 `**`가 있으면 앞서 적은 값이 덮일 수 있어 그 뒤에 적은 값만 믿는다.
+        """
+        values: dict[str, ast.expr] = {}
+        complete = True
+        for key, value in zip(node.keys, node.values, strict=True):
+            scoped = _class_scoped(key, env) if key is not None else None
+            name = self.evaluator.string(path, scoped)
+            if name is None:
+                values.clear()
+                complete = False
+            else:
+                values[name] = _class_scoped(value, env) or _UNREADABLE
+        return _Spread(values, complete)
 
     def _link_relationships(self, model: SaModel) -> None:
         """관계의 대상 클래스를 푼다(클래스 이름 문자열·클래스·람다).
@@ -1410,8 +1502,10 @@ class SqlAlchemyCatalog:
 
         호출 인자는 클래스를 만드는 동안 평가되므로 클래스 본문이 앞서 묶은 이름을 먼저 읽는다(`User = Account` 뒤의
         `relationship(User)`는 `Account`다). 람다 본문은 나중에 평가되고 클래스 이름공간을 보지 않으므로
-        (`relationship(lambda: User)`) 모듈에서 읽는다. 대상 인자가 없으면 SQLAlchemy 2.0처럼 `Mapped[…]`
-        주석에서 읽는다.
+        (`relationship(lambda: User)`) 모듈에서 읽는다. `**사전`에 적은 `argument`도 대상 인자이고, 풀지 못한 `**`는 그
+        인자를 가질 수 있어 대상을 모른다. 대상 인자가 없으면 SQLAlchemy 2.0처럼 `Mapped[…]` 주석에서 읽는다. 주석의
+        문자열 전방 참조(`from __future__ import annotations`의 모든 주석 포함)는 클래스 본문의 이름이 아니라 모듈의
+        이름이나 매핑 클래스 이름이다.
 
         Args:
             path: 모듈 경로.
@@ -1422,17 +1516,19 @@ class SqlAlchemyCatalog:
         Returns:
             클래스 키 또는 None.
         """
-        argument = (
-            call.args[0]
-            if call.args
-            else next((keyword.value for keyword in call.keywords if keyword.arg == "argument"), None)
-        )
-        if argument is None:
-            argument = _mapped_class(annotation)
+        complete = True
+        if call.args:
+            argument = _class_scoped(call.args[0], env)
+        else:
+            origin, argument, complete = self._relationship_keyword(path, call, env, "argument")
+            path = origin
+        if argument is None and not call.args and complete:
+            argument, quoted = _mapped_class(annotation)
             # 주석의 이름은 매퍼를 구성할 때 읽는다. `TYPE_CHECKING` import처럼 모듈에서 풀리지 않으면 클래스 이름이다.
             if isinstance(argument, (ast.Name, ast.Attribute)) and (self.symbols.resolve_expr(path, argument) is None):
-                argument = ast.Constant(ast.unparse(argument))
-        argument = _class_scoped(argument, env) if argument is not None else None
+                argument, quoted = ast.Constant(ast.unparse(argument)), True
+            if argument is not None and not quoted and not self._postponed_annotations(path):
+                argument = _class_scoped(argument, env)
         if isinstance(argument, ast.Lambda):
             argument = argument.body
         if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
@@ -1443,6 +1539,24 @@ class SqlAlchemyCatalog:
             return self.model_for_symbol(self.symbols.resolve_expr(path, argument))
         return None
 
+    def _postponed_annotations(self, path: str) -> bool:
+        """모듈이 `from __future__ import annotations`로 모든 주석을 문자열로 두는지 본다.
+
+        Args:
+            path: 모듈 경로.
+
+        Returns:
+            그렇다면 True.
+        """
+        index = self.symbols.index(path)
+        for statement in index.module.tree.body if index is not None else ():
+            if isinstance(statement, ast.ImportFrom) and statement.module == "__future__":
+                if any(alias.name == "annotations" for alias in statement.names):
+                    return True
+            elif not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)):
+                return False  # `__future__` import는 docstring 뒤 맨 앞에만 올 수 있다.
+        return False
+
 
 #: 관계 주석의 바깥 이름이다(`sqlalchemy.orm`).
 _MAPPED_NAMES = frozenset({"Mapped", "WriteOnlyMapped", "DynamicMapped"})
@@ -1451,26 +1565,27 @@ _MAPPED_NAMES = frozenset({"Mapped", "WriteOnlyMapped", "DynamicMapped"})
 _MAPPING_COLLECTIONS = frozenset({"dict", "Dict", "Mapping", "MutableMapping", "OrderedDict", "defaultdict"})
 
 
-def _mapped_class(annotation: ast.expr | None) -> ast.expr | None:
+def _mapped_class(annotation: ast.expr | None) -> tuple[ast.expr | None, bool]:
     """`Mapped[…]` 주석에서 컬렉션·`Optional`·`| None`·문자열을 벗겨 관계 대상 클래스 식을 구한다.
 
     Args:
         annotation: 관계 속성의 주석.
 
     Returns:
-        클래스를 가리키는 이름·속성 식. `Mapped` 주석이 아니거나 클래스가 하나로 정해지지 않으면 None.
+        (클래스를 가리키는 이름·속성 식, 문자열 안에 적혔는지). `Mapped` 주석이 아니거나 클래스가 하나로 정해지지
+        않으면 식이 None이다.
     """
-    mapped = False
+    mapped = quoted = False
     current = annotation
     while current is not None:
         if isinstance(current, ast.Constant) and isinstance(current.value, str):
-            current = parse_annotation(current.value)
+            current, quoted = parse_annotation(current.value), True
         elif isinstance(current, ast.BinOp) and isinstance(current.op, ast.BitOr):
             current = _only_class([current.left, current.right])
         elif isinstance(current, ast.Subscript):
             head = current.value.attr if isinstance(current.value, ast.Attribute) else getattr(current.value, "id", "")
             if not mapped and head not in _MAPPED_NAMES:
-                return None
+                return None, quoted
             mapped = True
             items = current.slice.elts if isinstance(current.slice, ast.Tuple) else [current.slice]
             if head == "Union":
@@ -1478,8 +1593,8 @@ def _mapped_class(annotation: ast.expr | None) -> ast.expr | None:
             else:
                 current = items[-1 if head in _MAPPING_COLLECTIONS else 0] if items else None
         else:
-            return current if mapped and isinstance(current, (ast.Name, ast.Attribute)) else None
-    return None
+            return (current if mapped and isinstance(current, (ast.Name, ast.Attribute)) else None), quoted
+    return None, quoted
 
 
 def _only_class(items: list[ast.expr]) -> ast.expr | None:

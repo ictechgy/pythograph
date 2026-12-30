@@ -927,7 +927,8 @@ class _ProgramVisitor(ast.NodeVisitor):
             definition: 생성하는 클래스.
         """
         member = self.resolver.linearizer.lookup(definition, "__init__")
-        if member.kind == "method" and member.definition is not None:
+        if member.kind in ("method", "rebound") and member.definition is not None:
+            # 본문이 다시 묶은 `__init__`도 옛 정의를 부를 수 있다. 빼면 그 매개변수로 오는 값을 놓친다.
             self.facts.add_site(member.definition, CallSite(self.scope, node, 1, self._hidden()))
 
     def _explicit_init(self, node: ast.Call, value: MethodValue) -> None:

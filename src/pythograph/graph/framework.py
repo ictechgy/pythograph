@@ -48,10 +48,12 @@ class Closure:
     Attributes:
         hooks: 프로젝트 메서드 멤버(이름 순, 중복 없음).
         attributes: 프로젝트 클래스 속성 멤버(이름 순, 중복 없음).
+        rebound: 정의 뒤에 본문이 이름을 다시 묶어 무엇을 부르는지 모르는 훅 수.
     """
 
     hooks: list[Member] = field(default_factory=list)
     attributes: list[Member] = field(default_factory=list)
+    rebound: int = 0
 
 
 def framework_closure(resolver: Resolver, receiver: Definition, names: list[str], after: str | None = None) -> Closure:
@@ -71,6 +73,7 @@ def framework_closure(resolver: Resolver, receiver: Definition, names: list[str]
     """
     hooks: dict[str, Member] = {}
     attributes: dict[str, Member] = {}
+    rebound: set[str] = set()
     visited: set[tuple[str, str | None, bool]] = set()
     pending: list[tuple[str, str | None, bool]] = [(name, after, True) for name in reversed(names)]
     while pending:
@@ -87,9 +90,13 @@ def framework_closure(resolver: Resolver, receiver: Definition, names: list[str]
         elif member.kind == "method" and member.definition is not None:
             if called or _is_property(resolver, member.definition, name):
                 hooks.setdefault(name, member)
+        elif member.kind == "rebound" and member.definition is not None:
+            if called or _is_property(resolver, member.definition, name):
+                rebound.add(name)
         elif member.kind == "attribute":
             attributes.setdefault(name, member)
-    return Closure([hooks[key] for key in sorted(hooks)], [attributes[key] for key in sorted(attributes)])
+    found = [attributes[key] for key in sorted(attributes)]
+    return Closure([hooks[key] for key in sorted(hooks)], found, len(rebound))
 
 
 def _entry_names(entry: dict[str, Any], owner: str) -> list[tuple[str, str | None, bool]]:
