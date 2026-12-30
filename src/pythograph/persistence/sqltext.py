@@ -21,7 +21,7 @@ from collections.abc import Iterable
 from pythograph.persistence.location import fact_location
 from pythograph.persistence.model import PersistenceExtraction, RelationUse
 from pythograph.persistence.scope import ModuleScopes
-from pythograph.persistence.sql import looks_like_sql, sql_relations
+from pythograph.persistence.sql import SqlRelationsResult, looks_like_sql, sql_relations
 from pythograph.routes.model import Location
 from pythograph.source.evaluate import MAX_EVALUATED_LENGTH, MAX_MEMO_LENGTH, Evaluator
 from pythograph.source.symbols import ValueSymbol
@@ -39,14 +39,22 @@ MAX_EXPRESSION_LENGTH = 200
 class SqlText:
     """모듈 하나의 SQL 텍스트 사실을 모은다."""
 
-    def __init__(self, extraction: PersistenceExtraction, scopes: ModuleScopes, evaluator: Evaluator) -> None:
+    def __init__(
+        self,
+        extraction: PersistenceExtraction,
+        scopes: ModuleScopes,
+        evaluator: Evaluator,
+        dollar_strings: bool | None = None,
+    ) -> None:
         """수집기를 만든다.
 
         Args:
             extraction: 결과를 채울 추출 결과.
             scopes: 모듈 범위 도우미.
             evaluator: 모듈 상수 평가기.
+            dollar_strings: 모듈의 DB가 달러 인용 문자열을 읽는지, 모르면 None(`sql_relations`).
         """
+        self.dollar_strings = dollar_strings
         self.extraction = extraction
         self.scopes = scopes
         self.evaluator = evaluator
@@ -110,7 +118,7 @@ class SqlText:
             node: 위치로 쓸 노드.
             strict: 대문자 게이트 여부.
         """
-        result = sql_relations(replace_parameters(text, "?"), strict)
+        result = self._relations(text, strict)
         location = self._location(node)
         symbol = self.scopes.symbol_for(node)
         for relation in result.relations:
@@ -124,6 +132,18 @@ class SqlText:
             self.extraction.add_dynamic(
                 channel, location, symbol, "{count} SQL relation operands are not literal names"
             )
+
+    def _relations(self, text: str, strict: bool) -> SqlRelationsResult:
+        """파라미터 표기를 바꾼 텍스트의 관계를 이 모듈의 방언으로 읽는다.
+
+        Args:
+            text: SQL 텍스트.
+            strict: 대문자 게이트 여부.
+
+        Returns:
+            관계 추출 결과.
+        """
+        return sql_relations(replace_parameters(text, "?"), strict, self.dollar_strings)
 
     def text(self, node: ast.expr, depth: int = 0) -> str | None:
         """식을 SQL 텍스트로 바꾼다. 모르는 조각은 `{}`다. 전체를 모르면 None이다.
@@ -297,10 +317,22 @@ class SqlText:
                 continue
             if looks_like_sql(text, strict=True):
                 self.emit(text, node, strict=True)
-            elif looks_like_sql(text) and sql_relations(replace_parameters(text, "?")).relations:
+            elif looks_like_sql(text) and self._names_relation(text):
                 self.extraction.add_gap(
                     "skipped-sql-literals:", "{count} lowercase SQL-looking string literals were not read"
                 )
+
+    def _names_relation(self, text: str) -> bool:
+        """읽지 않을 소문자 SQL이 관계를 쓰는지 본다. 이름을 확정하지 못한 관계(`orders_{}`)도 빠진 관계다.
+
+        Args:
+            text: SQL 텍스트.
+
+        Returns:
+            관계 자리가 있으면 True.
+        """
+        result = self._relations(text, strict=False)
+        return bool(result.relations) or result.unresolved > 0
 
     def _consume(self, node: ast.AST) -> None:
         """노드와 그 하위 문자열을 대문자 리터럴 스캔에서 뺀다.

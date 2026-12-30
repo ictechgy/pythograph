@@ -184,6 +184,10 @@ def _add_view_handlers(builder: GraphBuilder, definition: Definition) -> None:
         builder.handlers.add(handler)
         builder.add_edges(handler, targets)
         builder.add_extra(handler, "framework-callback", callbacks)
+        builder.add_extra(handler, "dynamic-attribute", closure.rebound)
+        if handler in builder.records and builder.resolver.linearizer.lookup(definition, name).kind == "rebound":
+            # 자기 정의를 본문이 다시 묶었다: 요청이 그 정의 본문으로 간다고 볼 수 없다(상속은 `_add_inherited`가 센다).
+            builder.add_extra(handler, "dynamic-attribute", 1)
 
 
 def _handler_node(builder: GraphBuilder, definition: Definition, name: str) -> str | None:
@@ -198,7 +202,8 @@ def _handler_node(builder: GraphBuilder, definition: Definition, name: str) -> s
         정점 id, 멤버가 없으면 None.
     """
     member = builder.resolver.linearizer.lookup(definition, name)
-    if member.kind == "method" and member.definition is not None:
+    if member.kind in ("method", "rebound") and member.definition is not None:
+        # 다시 묶은 핸들러도 routes가 이 클래스 기준 id로 내므로 정점은 있어야 한다.
         return builder.calls.exact_member(definition, member.definition)
     if member.kind == "framework-method":
         return builder.calls.framework_member(definition, name)
@@ -296,6 +301,11 @@ def _add_inherited(builder: GraphBuilder, request: InheritedRequest) -> None:
     if member.kind == "method" and member.definition is not None:
         builder.add_edges(request.id, [Target(member.definition.id, "inherit")])
         builder.add_edges(request.id, _exact_self_targets(builder, request.receiver, member.definition))
+        rebound = _rebound_self_uses(builder, request.receiver, member.definition)
+        builder.add_extra(request.id, "dynamic-attribute", rebound)
+    elif member.kind == "rebound":
+        # 부모 본문이 정의 뒤에 이름을 다시 묶었다: 옛 정의로 잇지 않고 구현을 모른다고 센다.
+        builder.add_extra(request.id, "dynamic-attribute", 1)
     elif member.kind == "framework-method":
         _add_framework_member(builder, request)
     else:
@@ -324,6 +334,25 @@ def _exact_self_targets(builder: GraphBuilder, receiver: Definition, method: Def
         elif member.kind == "attribute" and member.owner is not None:
             targets.append(Target(member.owner.key, "attribute"))
     return targets
+
+
+def _rebound_self_uses(builder: GraphBuilder, receiver: Definition, method: Definition) -> int:
+    """물려받은 메서드 본문의 `self.X` 가운데 정확한 수신자에서 다시 묶인 메서드라 잇지 못한 사용 수다.
+
+    Args:
+        builder: 조립 상태.
+        receiver: 정확한 수신자 클래스.
+        method: 물려받은 메서드 정의.
+
+    Returns:
+        사용 수(이름과 호출 여부마다 하나).
+    """
+    count = 0
+    for name, is_call in self_attribute_uses(method):
+        member = builder.resolver.linearizer.lookup(receiver, name)
+        if member.kind == "rebound" and member.definition is not None:
+            count += is_call or _is_property(builder, member.definition, name)
+    return count
 
 
 def _is_property(builder: GraphBuilder, method: Definition, name: str) -> bool:
@@ -360,6 +389,7 @@ def _add_framework_member(builder: GraphBuilder, request: InheritedRequest) -> N
     builder.add_edges(request.id, targets)
     callbacks = sum(1 for member in closure.attributes if is_callback_attribute(builder.resolver, member))
     builder.add_extra(request.id, "framework-callback", callbacks)
+    builder.add_extra(request.id, "dynamic-attribute", closure.rebound)
 
 
 def definition_location(index: DefinitionIndex, definition: Definition) -> NodeLocation:

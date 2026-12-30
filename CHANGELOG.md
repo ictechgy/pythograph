@@ -19,6 +19,20 @@
 - graph: 클래스 본문이 정의 뒤에 다시 묶거나 지운 메서드(`m = staticmethod(other)`, `del m`)로 `direct` 간선을 내지 않고
   `dynamic-attribute`로 센다. `m = decorator(m)`은 그대로 정의에 잇는다.
 - 0.4.0에서 생긴 이차 시간을 없앴다. 한 함수의 문장 수(schema)와 Flask URL 맵 설정 쓰기 수(routes)에 선형에 가깝게 든다.
+- graph: 본문이 다시 묶은 뷰 핸들러(`get = actual`)의 정점과 `dispatch` 간선을 지켜, `routes` 문서를 넘긴 `reach`·`impact`가
+  `root-not-found:`와 64로 끝나지 않는다. 옛 정의로 잇지 않고 `dynamic-attribute`로 세며, 다시 묶은 프레임워크 훅과 물려받은
+  본문의 `self.X()`도 센다.
+- routes(Django): 재정의한 `dispatch`가 일부 요청만 부모로 보내면 부모에 단 동사 제한으로 유효한 동사를 빼지 않고 아는 동사와
+  `route-coverage:`를 낸다. `dispatch`에 단 장식자는 클래스 본문이 묶은 이름을 같은 이름의 모듈 변수보다 먼저 읽는다.
+  HEAD만 허용하는 바깥 제한(`require_http_methods(["HEAD"])(V.as_view())`)의 경로가 사라지지 않는다.
+- routes(Django): `method_decorator`에 넘긴 장식자 목록을 목록마다 한 번만 접어, 겹친 목록의 지수 시간과 공유 목록의 이차 시간을
+  없앤다. 중첩이나 별칭이 깊어도 제한을 잃지 않고, 풀지 못한 `*목록`은 불확실로 남긴다. 물려받은 클래스 본문도 뷰마다 다시
+  훑지 않는다.
+- schema(SQLAlchemy): `relationship(**opts)`의 `argument`·`secondary`를 읽어 주석보다 앞세우고, 풀지 못한 `**`는 dynamic 사실로
+  남긴다. 문자열 전방 참조(`Mapped[list["Post"]]`)를 클래스 본문의 별칭으로 바꾸지 않는다.
+- schema(SQL): SQLite 모듈의 `$p$` 바인딩을 달러 인용 문자열로 읽어 `FROM`을 잃지 않고, 방언을 모르면 가려진 관계를 dynamic으로
+  센다. 인용된 동적 이름 뒤의 테이블(`FROM "orders_{year}", customers`)을 계속 읽고, 관계 이름이 미해석인 소문자 SQL도
+  `skipped-sql-literals:`로 센다.
 
 ## [0.4.0] - 2026-12-27
 

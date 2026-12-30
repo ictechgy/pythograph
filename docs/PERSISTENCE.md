@@ -160,7 +160,7 @@ dynamic이고 `django-app-label-unresolved:`로 센다. 명시 `db_table`은 라
 |---|---|
 | `select`·`insert`·`update`·`delete`·`aliased`·`exists` 인자, `.query`·`.join`·`.outerjoin`·`.select_from`·`.with_entities`·`.add_columns` 인자, `.get(M, …)`·`db.get_or_404(M, …)` 첫 인자가 매핑 클래스·그 컬럼 속성·Core 테이블 | 관계 사실(조인 상속이면 조상 테이블도) |
 | `Model.column` | 컬럼 사실 |
-| `Model.relationship`(조인·로더 옵션 등) | 대상과 `secondary` 테이블 관계 사실. `relationship()`에 대상 인자가 없으면 `Mapped[…]` 주석(컬렉션·`Optional`·`\| None`·문자열을 벗긴 클래스)에서 읽고, 대상을 풀지 못하면 dynamic 사실이다 |
+| `Model.relationship`(조인·로더 옵션 등) | 대상과 `secondary` 테이블 관계 사실. `relationship()`에 대상 인자가 없으면 `Mapped[…]` 주석(컬렉션·`Optional`·`\| None`·문자열을 벗긴 클래스)에서 읽고, 대상을 풀지 못하면 dynamic 사실이다. `**사전`의 `argument`·`secondary`도 인자이고(그 자리의 사전이나 증명된 모듈 변수), 풀지 못한 `**`가 `argument`를 가질 수 있으면 주석을 쓰지 않는다. 주석의 문자열 전방 참조(`from __future__ import annotations`의 모든 주석 포함)는 클래스 본문의 별칭이 아니라 모듈 이름이나 매핑 클래스 이름이다 |
 | Flask-SQLAlchemy `Model.query`, `Model.__table__`, Core `table.select()` 등 | 관계 사실 |
 | `table.c.name` | 컬럼 사실 |
 | `filter_by(**kw)` | 마지막 조인 대상(없으면 첫 엔터티)의 컬럼 사실 |
@@ -191,7 +191,7 @@ SQLAlchemy 함수(`select` 등) 인자의 풀지 못한 이름(`select(model)`)�
 - 명시 ORM sink의 읽지 못한 인자는 dynamic 사실, 일반 `execute`의 읽지 못한 이름 인자는
   `unresolved-sql-arguments:`로 센다(`select(...)` 같은 호출·그 대입은 SQL 텍스트가 아니라 세지 않는다).
 - 그 밖의 문자열 리터럴은 SQL 동사와 관계 키워드가 대문자일 때만 읽는다(가족 strict 규칙). docstring은 읽지 않는다.
-  소문자라 읽지 않은 SQL 모양 리터럴은 `skipped-sql-literals:`로 센다.
+  소문자라 읽지 않은 SQL 모양 리터럴은 관계 이름을 확정하지 못해도(`orders_{}`) `skipped-sql-literals:`로 센다.
 - f-string·`+`로 이어 붙인 텍스트가 64 KiB를 넘으면 읽지 않고 식마다 `skipped-sql-literals:`("string expressions longer
   than 64 KiB were not read as SQL")로 센다. 그 식을 조각으로 쓰는 바깥 텍스트에서는 알 수 없는 조각 `{}`다. 같은 상수를
   여러 번 참조하는 사슬(`B = f"{A}{A}…"`)이 짧은 소스로도 길이를 단계마다 곱으로 늘리기 때문이다. 같은 상수는 한 번만
@@ -221,12 +221,15 @@ SQLAlchemy 함수(`select` 등) 인자의 풀지 못한 이름(`select(model)`)�
 그 밖의 자리는 다음과 같이 읽는다.
 
 - 이름의 일부가 비었으면(`orders_{}`, `sales.{}`, `"orders_{}"`, 붙어 있는 `?`) 앞부분을 테이블로 확정하지 않고 dynamic
-  사실로 낸다. 인용 식별자에 실제로 `{…}`나 `?`가 든 이름도 플레이스홀더와 구별하지 못해 dynamic이다.
+  사실로 낸다. 인용 식별자에 실제로 `{…}`나 `?`가 든 이름도 플레이스홀더와 구별하지 못해 dynamic이다. 빈 곳이 인용 부호
+  안에만 있으면 이름의 끝이 분명하므로 뒤의 쉼표 목록(`FROM "orders_{}", customers`의 `customers`)을 계속 읽는다.
 - 공유 벡터가 아직 정하지 않은 관계 자리는 이름을 내지 않고 dynamic 사실로 센다: `DELETE … USING t`·`MERGE … USING t`,
   괄호 조인의 첫 이름(`FROM (a JOIN b …)`의 `a`), 조인 조건 뒤 쉼표의 테이블, `STRAIGHT_JOIN t`, `COPY t …`(`FROM STDIN`의
   `STDIN`은 테이블이 아니다). 하위 질의와 CTE 이름은 잃는 이름이 없어 세지 않는다.
 - PostgreSQL 달러 인용 문자열(`$$ … $$`, `$tag$ … $tag$`)은 문자열이라 읽지 않는다. `AS`·`DO`·`LANGUAGE x` 뒤의 함수·블록
-  본문은 코드라 계속 읽는다.
+  본문은 코드라 계속 읽는다. SQLite 드라이버(`sqlite3`·`aiosqlite`)만 import한 모듈에서는 `$p$`가 바인딩 이름이라 달러 인용을
+  찾지 않는다. PostgreSQL 드라이버만 쓰는지도 알 수 없으면, 양쪽 구분자가 독립된 단어(`$p$ … $p$`)이고 바인딩으로 읽을 때
+  관계가 늘어나는 텍스트에 dynamic 사실을 하나 더한다.
 
 ## 한계 접두사
 

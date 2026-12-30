@@ -317,6 +317,8 @@ class CallResolver:
             if hook.definition
         ]
         targets.extend(Target(member.owner.key, "attribute") for member in closure.attributes if member.owner)
+        if closure.rebound:
+            return CallOutcome("partial" if targets else "unresolved", targets, reason=reason_name("rebound-attribute"))
         return CallOutcome("resolved", targets) if targets else CallOutcome("external")
 
     def instantiate(self, value: ClassValue) -> CallOutcome:
@@ -374,7 +376,7 @@ class CallResolver:
             return member.id
         name = getattr(member.node, "name", "")
         found = self.resolver.linearizer.lookup(receiver, name)
-        if found.kind != "method" or found.definition is not member:
+        if found.kind not in ("method", "rebound") or found.definition is not member:
             return member.id
         return self._request(receiver, name)
 
