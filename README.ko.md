@@ -297,7 +297,8 @@ bridge-facts v1 문서(`platform: "python"`, `target: "persistence"`, 사실이 
 ```sh
 pythograph graph  --project <root> [--include-tests] [--revision <id>] [--generated-at <timestamp>]
 pythograph reach  --project <root> [--dispatch direct|bound|candidates] [--max-depth <n>] [--max-reached <n>]
-                  [--roots-from <file|->] [--include-tests] [--revision <id>] [--generated-at <timestamp>] [--] <id>...
+                  [--roots-from <file|->] [--include-tests] [--revision <id>] [--generated-at <timestamp>]
+                  [--format json|agent] [--] <id>...
 pythograph impact (reach와 같은 옵션)
 ```
 
@@ -305,6 +306,8 @@ pythograph impact (reach와 같은 옵션)
 `reach`는 root가 기대는 심볼(`dependencies`), `impact`는 root에 기대는 심볼(`dependents`)을 isthmus
 [`language-traversal` v1](https://github.com/ictechgy/isthmus/blob/main/docs/LANGUAGE-TRAVERSAL.md)로 낸다. id는 `routes`·
 `schema`의 `symbol.usr`와 같은 문자열이다. 전체 규칙은 [docs/GRAPH.md](docs/GRAPH.md)에 있다.
+`--format agent`는 JSON 문서 대신 코딩 에이전트용 압축 텍스트를 쓴다. 심볼마다 한 줄(최대 20줄, 생략한 수 표시)과 한계 수를
+싣는다. isthmus 입력이 아니며 기본값은 `json`이다.
 
 - **정점**: 모듈(`<경로>#<module>`), 함수·메서드·클래스·중첩 정의, 상속 멤버(`<등록 클래스>.<멤버>`, 뷰 핸들러와 정확한
   수신자의 물려받은 멤버).

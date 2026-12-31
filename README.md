@@ -374,7 +374,8 @@ facts), and one `relation-use` fact per observed relation or column reference. i
 ```sh
 pythograph graph  --project <root> [--include-tests] [--revision <id>] [--generated-at <timestamp>]
 pythograph reach  --project <root> [--dispatch direct|bound|candidates] [--max-depth <n>] [--max-reached <n>]
-                  [--roots-from <file|->] [--include-tests] [--revision <id>] [--generated-at <timestamp>] [--] <id>...
+                  [--roots-from <file|->] [--include-tests] [--revision <id>] [--generated-at <timestamp>]
+                  [--format json|agent] [--] <id>...
 pythograph impact (same options as reach)
 ```
 
@@ -383,6 +384,8 @@ Builds the project's Python call graph with the standard-library `ast`. `graph` 
 depend on them (`dependents`) as isthmus
 [`language-traversal` v1](https://github.com/ictechgy/isthmus/blob/main/docs/LANGUAGE-TRAVERSAL.md). Ids are the same
 strings as `symbol.usr` in `routes` and `schema`. The full rules are in [docs/GRAPH.md](https://github.com/ictechgy/pythograph/blob/main/docs/GRAPH.md) (Korean).
+`--format agent` writes a compact text summary for coding agents instead of the JSON document: one line per symbol (at
+most 20, with the omitted count) and the number of limitations. It is not an isthmus input; `json` stays the default.
 
 - **Nodes**: modules (`<path>#<module>`), functions, methods, classes, nested definitions, and inherited members
   (`<registered class>.<member>`, for view handlers and for inherited members called on exact receivers).
