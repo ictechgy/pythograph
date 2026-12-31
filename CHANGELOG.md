@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `reach`·`impact`: 심볼마다 한 줄(최대 20줄)로 줄여 쓰는 `--format agent`를 더한다. 기본값 `--format json`의 출력은 그대로다.
+
 ## [0.4.1] - 2026-12-30
 
 ### Fixed

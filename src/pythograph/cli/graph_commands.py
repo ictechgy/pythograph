@@ -16,6 +16,7 @@ from typing import TextIO
 from pythograph import __version__
 from pythograph.cli.common import InputError, UsageError, parse_timestamp, resolve_project
 from pythograph.exchange.document import DocumentEncodingError, DocumentLimitError, encode_document
+from pythograph.graph.agent_format import format_agent_traversal
 from pythograph.graph.build import build_graph
 from pythograph.graph.document import (
     MAX_SNAPSHOT_LENGTH,
@@ -70,7 +71,8 @@ _TRAVERSAL_OPTIONS = """Options:
   --revision <id>            Source revision to record (default: git HEAD when the work tree is clean
                              and has no submodules)
   --generated-at <timestamp> Fixed generatedAt (YYYY-MM-DDTHH:MM:SS.sssZ) for byte-identical output
-  --format json              Output format (json is the only format)
+  --format json|agent        Output format: json (default, isthmus contract) or agent (compact text, one
+                             line per symbol, at most 20 symbols; not an isthmus input)
 
 Ids that are not graph nodes are listed without symbol (root-not-found); the document is still
 written and the command exits 64. Exit codes: 0 success, 2 unreadable project or oversized output,
@@ -81,7 +83,7 @@ REACH_USAGE = (
     """Usage: pythograph reach --project <root> [options] [--] <id>...
 
 Write the symbols the roots depend on (direction "dependencies") as an isthmus language-traversal
-v1 document.
+v1 document (or, with --format agent, as compact text).
 
 """
     + _TRAVERSAL_OPTIONS
@@ -91,7 +93,7 @@ IMPACT_USAGE = (
     """Usage: pythograph impact --project <root> [options] [--] <id>...
 
 Write the symbols that depend on the roots (direction "dependents") as an isthmus
-language-traversal v1 document.
+language-traversal v1 document (or, with --format agent, as compact text).
 
 """
     + _TRAVERSAL_OPTIONS
@@ -102,6 +104,9 @@ _GRAPH_VALUES = ("--project", "--format", "--generated-at", "--revision")
 
 #: reach·impact 명령의 값 옵션이다.
 _TRAVERSAL_VALUES = (*_GRAPH_VALUES, "--dispatch", "--max-depth", "--max-reached", "--roots-from")
+
+#: reach·impact가 받는 `--format` 값이다(graph는 json만 받는다).
+_TRAVERSAL_FORMATS = ("json", "agent")
 
 #: 불리언 옵션이다.
 _FLAGS = ("--include-tests", "--help")
@@ -251,7 +256,7 @@ def run_traversal(arguments: list[str], direction: str, stdin: TextIO | None = N
         stdin: 표준 입력(`--roots-from -`, 테스트 주입용).
 
     Returns:
-        JSON 문서.
+        JSON 문서 또는 `--format agent`의 압축 텍스트.
 
     Raises:
         UsageError: 사용법 오류.
@@ -271,20 +276,21 @@ def run_traversal(arguments: list[str], direction: str, stdin: TextIO | None = N
         requested = collect_roots(line.positional, line.values.get("--roots-from"), stdin or sys.stdin)
     except RootsError as error:
         raise UsageError(str(error)) from error
-    project, header = _common(line, usage)
+    project, header = _common(line, usage, _TRAVERSAL_FORMATS)
     graph = build_graph(project, "--include-tests" in line.flags)
     request = TraversalRequest(requested, direction, max_depth, max_reached, dispatch)
-    document, missing = traversal_document(graph, header, request)
-    text = _encode(document)
-    if missing:
-        raise RootNotFoundExit(text, missing)
+    data = traversal_input(graph, header, request)
+    if line.values.get("--format") == "agent":
+        text = format_agent_traversal(data, project.read_text)
+    else:
+        text = _encode(build_traversal_document(data))
+    if data.missing:
+        raise RootNotFoundExit(text, len(data.missing))
     return text
 
 
-def traversal_document(
-    graph: CallGraph, header: GraphHeader, request: TraversalRequest
-) -> tuple[dict[str, object], int]:
-    """정점인 root로만 순회하고, root 인덱스를 요청 순서로 옮겨 문서를 만든다.
+def traversal_input(graph: CallGraph, header: GraphHeader, request: TraversalRequest) -> TraversalInput:
+    """정점인 root로만 순회하고, root 인덱스를 요청 순서로 옮겨 출력 조립 입력을 만든다.
 
     Args:
         graph: 호출 그래프.
@@ -292,7 +298,7 @@ def traversal_document(
         request: 요청 순서의 전체 root를 담은 순회 요청.
 
     Returns:
-        (문서, 정점이 아닌 root 수).
+        JSON 문서와 agent 텍스트가 함께 쓰는 조립 입력.
     """
     nodes = graph.node_map()
     resolved = tuple(root for root in request.root_ids if root in nodes)
@@ -300,8 +306,7 @@ def traversal_document(
     result = TraversalResult((), (), False, False)
     if resolved:
         result = remap_roots(traverse(graph, replace(request, root_ids=resolved)), resolved, request.root_ids)
-    data = TraversalInput(header, graph, request.direction, request.dispatch, request.root_ids, missing, result)
-    return build_traversal_document(data), len(missing)
+    return TraversalInput(header, graph, request.direction, request.dispatch, request.root_ids, missing, result)
 
 
 def remap_roots(result: TraversalResult, resolved: tuple[str, ...], requested: tuple[str, ...]) -> TraversalResult:
@@ -344,12 +349,13 @@ def _bounded(value: str | None, limit: int, name: str) -> int:
     return int(value)
 
 
-def _common(line: CommandLine, usage: str) -> tuple[Project, GraphHeader]:
+def _common(line: CommandLine, usage: str, formats: tuple[str, ...] = ("json",)) -> tuple[Project, GraphHeader]:
     """공통 인자(project·format·revision·generated-at)를 검증하고 머리 필드를 만든다.
 
     Args:
         line: 해석한 인자.
         usage: 사용법.
+        formats: 명령이 받는 `--format` 값.
 
     Returns:
         (연 프로젝트, 머리 필드).
@@ -357,8 +363,8 @@ def _common(line: CommandLine, usage: str) -> tuple[Project, GraphHeader]:
     Raises:
         UsageError: 사용법 오류.
     """
-    if line.values.get("--format", "json") != "json":
-        raise UsageError("--format supports only json.")
+    if line.values.get("--format", "json") not in formats:
+        raise UsageError(f"--format supports only {' or '.join(formats)}.")
     project_argument = line.values.get("--project")
     if project_argument is None:
         raise UsageError("--project <root> is required.\n" + usage)

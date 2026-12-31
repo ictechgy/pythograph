@@ -168,6 +168,9 @@ def verify_graph(executable: str) -> None:
         document = json.loads(first.stdout)
         verify(document["format"] == "language-traversal" and document["direction"] == direction, f"{command} shape")
         verify(first.stdout == run(executable, [command, *common, GRAPH_ROOT]).stdout, f"{command} determinism")
+        agent = run(executable, [command, *common, "--format", "agent", GRAPH_ROOT])
+        label = {"reach": "[REACH]", "impact": "[IMPACT]"}[command]
+        verify(agent.returncode == 0 and agent.stdout.startswith(label), f"{command} agent format")
     missing = run(executable, ["reach", *common, "nope#x", GRAPH_ROOT])
     verify(missing.returncode == 64 and json.loads(missing.stdout)["roots"][0] == {"id": "nope#x"}, "root-not-found")
 

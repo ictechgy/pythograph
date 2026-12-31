@@ -7,7 +7,8 @@ pythograph가 파이썬 프로젝트의 호출 그래프를 만들고 isthmus [`
 ```sh
 pythograph graph  --project <root> [--include-tests] [--revision <id>] [--generated-at <ts>] [--format json]
 pythograph reach  --project <root> [--dispatch direct|bound|candidates] [--max-depth <n>] [--max-reached <n>]
-                  [--roots-from <file|->] [--include-tests] [--revision <id>] [--generated-at <ts>] [--] <id>...
+                  [--roots-from <file|->] [--include-tests] [--revision <id>] [--generated-at <ts>]
+                  [--format json|agent] [--] <id>...
 pythograph impact (reach와 같은 옵션)
 ```
 
@@ -16,6 +17,10 @@ pythograph impact (reach와 같은 옵션)
   `statistics`, `direct` 모드 `limitations`(revision을 확인하지 않았으면 끝에 `revision-unverified:`), `graphRevision`,
   `revision`.
 - `reach`: root가 기대는 정점(`direction: "dependencies"`), `impact`: root에 기대는 정점(`"dependents"`).
+- `--format agent`(`reach`·`impact`만): 문서 대신 압축 텍스트를 쓴다(isthmus 입력이 아니다). 머리 줄(root 두 개까지, 도달 수,
+  관찰한 최대 깊이, 모드, 잘림 이유), 심볼마다 `d<깊이> <경로>:<줄> <이름> [<근거 등급>] | <소스 줄 72자까지>`(문서의 `reached`
+  순서로 최대 20줄, 나머지는 생략 수), 정점이 아닌 root의 `not-found:`, 한계 수의 `unknown:`(0이면 생략). 모듈 정점은 줄이 없어
+  경로만 쓴다. 정점마다의 `unresolvedCalls`와 한계 문구는 싣지 않으므로 필요하면 `json`을 쓴다. 종료 코드는 `json`과 같다.
 - 종료 코드: 0 성공, 2 읽을 수 없는 프로젝트·출력 상한 초과(부분 문서 없음 — `graph` 스냅샷 256 Mi 문자, `reach`·
   `impact` 16 Mi 문자), 64 사용법 오류(표준 출력 비어 있음) 또는 root-not-found(문서를 쓴 뒤 64). 1은 예약이다.
 - `--dispatch` 기본값은 `direct`다(아래 [기본 모드](#기본-모드-direct를-유지한-이유)).

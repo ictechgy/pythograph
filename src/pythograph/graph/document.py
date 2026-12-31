@@ -199,7 +199,7 @@ def build_traversal_document(data: TraversalInput) -> dict[str, object]:
         문서.
     """
     nodes = data.graph.node_map()
-    reasons = list(data.result.truncation_reasons) + (["root-not-found"] if data.missing else [])
+    reasons = truncation_reasons(data)
     document: dict[str, object] = {
         "format": "language-traversal",
         "version": 1,
@@ -213,15 +213,27 @@ def build_traversal_document(data: TraversalInput) -> dict[str, object]:
         "roots": [_root_json(root, nodes, data) for root in data.requested],
         "reached": [_reached_json(entry, nodes[entry.id], data.dispatch) for entry in data.result.reached],
         "truncated": bool(reasons),
-        "limitations": _traversal_limitations(data, nodes),
+        "limitations": traversal_limitations(data, nodes),
     }
     if data.header.revision is not None:
         document["revision"] = data.header.revision
     if data.result.roots_truncated:
         document["rootsTruncated"] = True
     if reasons:
-        document["truncationReasons"] = sorted(reasons)
+        document["truncationReasons"] = reasons
     return document
+
+
+def truncation_reasons(data: TraversalInput) -> list[str]:
+    """순회 문서의 잘림 이유다(정렬, 잘리지 않았으면 빈 목록).
+
+    Args:
+        data: 조립 입력.
+
+    Returns:
+        이유 목록.
+    """
+    return sorted([*data.result.truncation_reasons, *(["root-not-found"] if data.missing else [])])
 
 
 def _unresolved_field(node: GraphNode, dispatch: str) -> dict[str, int]:
@@ -283,7 +295,7 @@ def _reached_json(entry: ReachedSymbol, node: GraphNode, dispatch: str) -> dict[
     return result
 
 
-def _traversal_limitations(data: TraversalInput, nodes: dict[str, GraphNode]) -> list[str]:
+def traversal_limitations(data: TraversalInput, nodes: dict[str, GraphNode]) -> list[str]:
     """순회 문서 한계다: 모드의 그래프 한계, 정점이 아닌 root, 등급 근사, 미해석 수 상한, 확인하지 않은 revision.
 
     Args:
