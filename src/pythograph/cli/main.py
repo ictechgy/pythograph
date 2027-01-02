@@ -30,6 +30,7 @@ from pythograph.cli.graph_commands import (
     run_graph,
     run_traversal,
 )
+from pythograph.cli.mcp_server import MCP_USAGE, McpServerConfig, parse_mcp_arguments, run_mcp_stdio
 from pythograph.exchange.client_document import build_client_document
 from pythograph.exchange.document import DocumentHeader, DocumentLimitError, build_document, encode_document
 from pythograph.exchange.persistence import build_persistence_document
@@ -64,6 +65,7 @@ Commands:
   reach      Symbols the roots depend on (isthmus language-traversal v1)
   impact     Symbols that depend on the roots (isthmus language-traversal v1)
   change-impact Git base/head or working-tree changes with separate before/after paths
+  mcp        Serve pythograph analysis tools over MCP stdio (v1 standard)
   help       Show help for a command
 
 Options:
@@ -210,6 +212,15 @@ def _main(argv: Sequence[str] | None, stdout: TextIO | None, stderr: TextIO | No
     raw = None if stdout is not None else _stdout_raw(out)
     err = stderr or sys.stderr
     source = stdin or sys.stdin
+    if arguments and arguments[0] == "mcp":
+        kind, payload = parse_mcp_arguments(arguments[1:])
+        if kind == "help":
+            return _write(out, err, MCP_USAGE, EXIT_OK, raw)
+        if kind == "error":
+            _report(err, str(payload))
+            return EXIT_USAGE
+        assert isinstance(payload, McpServerConfig)
+        return run_mcp_stdio(payload, lambda sub_argv, sub_out, sub_err: main(sub_argv, sub_out, sub_err), source, out)
     try:
         text = run_on_parse_stack(lambda: run(arguments, source))
     except RootNotFoundExit as partial:
@@ -429,7 +440,13 @@ def _help(rest: list[str]) -> str:
         return ROUTES_USAGE
     if rest == ["schema"]:
         return SCHEMA_USAGE
-    topics = {"graph": GRAPH_USAGE, "reach": REACH_USAGE, "impact": IMPACT_USAGE, "change-impact": CHANGE_USAGE}
+    topics = {
+        "graph": GRAPH_USAGE,
+        "reach": REACH_USAGE,
+        "impact": IMPACT_USAGE,
+        "change-impact": CHANGE_USAGE,
+        "mcp": MCP_USAGE,
+    }
     if len(rest) == 1 and rest[0] in topics:
         return topics[rest[0]]
     raise UsageError("unknown command for help.\n" + MAIN_USAGE)
