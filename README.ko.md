@@ -108,7 +108,7 @@ npm의 `isthmus-cli`는 0.10.0부터 이 Python 문서를 받습니다. `graph` 
 
 Linux, macOS, Windows에서 Python 3.10 이상을 사용하세요. 분석할 코드의 문법을 지원하는 버전이 필요합니다.
 설치한 버전은 `pythograph --version`으로 확인하세요. GitHub 릴리스를 지정하려면
-`uv tool install git+https://github.com/ictechgy/pythograph@v0.5.0`을 실행하세요.
+`uv tool install git+https://github.com/ictechgy/pythograph@v0.6.0`을 실행하세요.
 
 <details>
 <summary>출력 형식, 경로, 종료 코드</summary>
