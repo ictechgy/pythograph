@@ -371,9 +371,7 @@ def _run_traversal(
     command: str, arguments: dict[str, Any], config: McpServerConfig, invoker: CliInvoker
 ) -> dict[str, Any]:
     allowed = (
-        {"target", "depth", "limit", "dispatch"}
-        if command == "reach"
-        else {"symbols", "depth", "limit", "dispatch"}
+        {"target", "depth", "limit", "dispatch"} if command == "reach" else {"symbols", "depth", "limit", "dispatch"}
     )
     key_err = _check_allowed_keys(arguments, allowed)
     if key_err:
