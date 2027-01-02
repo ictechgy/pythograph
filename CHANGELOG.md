@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-02
+
+### Added
+
+- `pythograph mcp`: zero-dependency MCP stdio server conforming to the 9-tool v1 standard (`summary`, `query`, `impact`, `change_impact`, `routes`, `schema` with 4-version negotiation and dual `structuredContent` output).
+
 ## [0.5.0] - 2027-01-01
 
 ### Added

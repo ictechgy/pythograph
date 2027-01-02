@@ -109,7 +109,7 @@ See the [client → Django → SQL example](https://github.com/ictechgy/pythogra
 
 Use Python 3.10 or later on Linux, macOS or Windows. Pick a version that understands your project’s syntax.
 Check the installed version with `pythograph --version`. To pin a GitHub release, run
-`uv tool install git+https://github.com/ictechgy/pythograph@v0.5.0`.
+`uv tool install git+https://github.com/ictechgy/pythograph@v0.6.0`.
 
 <details>
 <summary>Output, paths and exit codes</summary>
